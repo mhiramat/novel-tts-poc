@@ -119,6 +119,7 @@ async function main() {
 
   const cleanup = () => {
     jobs.cancelCurrentJob();
+    pipeline.cancelAllEpisodeFetches();
     tts.dispose();
     try {
       webServer.close();

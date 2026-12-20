@@ -1,10 +1,11 @@
 import path from "node:path";
 import type { LocalLlmClient } from "../llm/client.js";
-import type { PluginRegistry } from "../plugins/base.js";
+import type { FetchMoreEpisodesResult, PluginRegistry } from "../plugins/base.js";
 import { applyReadingDict } from "../reading_dict.js";
 import type { WorkStore } from "../store.js";
 import type { IrodoriClient } from "../tts/irodori.js";
 import type {
+  EpisodeFetchStatus,
   JobPhase,
   NormalizedWork,
   ReadingDictSuggestion,
@@ -78,7 +79,25 @@ function throwIfAborted(signal?: AbortSignal): void {
   }
 }
 
+export class EpisodeFetchBusyError extends Error {
+  constructor(public readonly activeStatus: EpisodeFetchStatus) {
+    super(
+      `この作品（${activeStatus.workKey}）は現在続きをダウンロード中です: ${activeStatus.message}`,
+    );
+    this.name = "EpisodeFetchBusyError";
+  }
+}
+
 export class NovelPreprocessPipeline {
+  private activeEpisodeFetches = new Map<
+    string,
+    {
+      controller: AbortController;
+      status: EpisodeFetchStatus;
+      promise: Promise<FetchMoreEpisodesResult>;
+    }
+  >();
+
   constructor(
     private readonly deps: {
       plugins: PluginRegistry;
@@ -93,6 +112,139 @@ export class NovelPreprocessPipeline {
     const work = await plugin.fetchWork(input);
     await this.deps.store.saveWork(work);
     return work;
+  }
+
+  canFetchMoreEpisodes(work: NormalizedWork): boolean {
+    const plugin = this.deps.plugins.get(work.sourceId);
+    return Boolean(plugin?.canFetchMore?.(work) && plugin.fetchMoreEpisodes);
+  }
+
+  getActiveEpisodeFetch(workKey: string): EpisodeFetchStatus | null {
+    const active = this.activeEpisodeFetches.get(workKey);
+    return active ? { ...active.status } : null;
+  }
+
+  cancelEpisodeFetch(workKey: string): {
+    cancelled: boolean;
+    status: EpisodeFetchStatus | null;
+  } {
+    const active = this.activeEpisodeFetches.get(workKey);
+    if (!active) {
+      return { cancelled: false, status: null };
+    }
+    active.controller.abort(new Error("続きのダウンロードが中止されました"));
+    return { cancelled: true, status: { ...active.status } };
+  }
+
+  cancelAllEpisodeFetches(): void {
+    for (const active of this.activeEpisodeFetches.values()) {
+      active.controller.abort(new Error("サーバ停止によりダウンロードを中止しました"));
+    }
+  }
+
+  /**
+   * LLM前処理・音声合成ジョブ（JobManager）とは独立して、指定作品の続きエピソードを並行ダウンロードする。
+   * 同一作品に対する二重ダウンロードのみ排他制御する。
+   */
+  async startFetchMoreEpisodes(params: {
+    workKey: string;
+    count?: number;
+  }): Promise<{
+    status: EpisodeFetchStatus;
+    promise: Promise<FetchMoreEpisodesResult>;
+  }> {
+    const existing = this.activeEpisodeFetches.get(params.workKey);
+    if (existing) {
+      throw new EpisodeFetchBusyError(existing.status);
+    }
+
+    const work = await this.deps.store.loadWork(params.workKey);
+    const plugin = this.deps.plugins.get(work.sourceId);
+    if (!plugin?.fetchMoreEpisodes || !plugin.canFetchMore?.(work)) {
+      throw new Error(
+        `作品 "${work.title}" のソース (${work.sourceId}) は続きの追加取得に対応していません。`,
+      );
+    }
+
+    const now = new Date().toISOString();
+    const controller = new AbortController();
+    const status: EpisodeFetchStatus = {
+      workKey: work.workKey,
+      running: true,
+      phase: "fetching",
+      completed: 0,
+      total: params.count && params.count > 0 ? params.count : 1,
+      addedCount: 0,
+      totalEpisodes: work.episodes.length,
+      totalRemoteEpisodes: work.totalRemoteEpisodes,
+      message: "作品の目次を確認しています...",
+      startedAt: now,
+      updatedAt: now,
+    };
+
+    const emitStatus = () => {
+      status.updatedAt = new Date().toISOString();
+      this.deps.store.emitEvent({
+        type: "episode_fetch_updated",
+        status: { ...status },
+      });
+    };
+
+    const promise = (async (): Promise<FetchMoreEpisodesResult> => {
+      try {
+        const res = await plugin.fetchMoreEpisodes!({
+          work,
+          count: params.count,
+          signal: controller.signal,
+          onProgress: (p) => {
+            status.completed = p.completed;
+            status.total = p.total;
+            status.addedCount = p.addedCount;
+            status.message = p.message;
+            emitStatus();
+          },
+        });
+
+        await this.deps.store.saveWork(res.updatedWork);
+
+        status.running = false;
+        status.addedCount = res.addedEpisodes.length;
+        status.totalEpisodes = res.updatedWork.episodes.length;
+        status.totalRemoteEpisodes = res.totalRemoteEpisodes;
+
+        if (res.cancelled) {
+          status.phase = "cancelled";
+          status.message =
+            res.addedEpisodes.length > 0
+              ? `取得を中止しました（途中までの ${res.addedEpisodes.length} 話を追加保存済み・計 ${status.totalEpisodes}/${res.totalRemoteEpisodes} 話）`
+              : "続きの取得を中止しました";
+        } else {
+          status.phase = "done";
+          status.completed = status.total;
+          status.message =
+            res.addedEpisodes.length > 0
+              ? `続きを ${res.addedEpisodes.length} 話追加しました（計 ${status.totalEpisodes} / ${res.totalRemoteEpisodes} 話）`
+              : `未取得の新しいエピソードはありません（全 ${res.totalRemoteEpisodes} 話取得済み）`;
+        }
+        emitStatus();
+        return res;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        status.running = false;
+        status.phase = "error";
+        status.error = msg;
+        status.message = `取得エラー: ${msg}`;
+        emitStatus();
+        throw err;
+      } finally {
+        this.activeEpisodeFetches.delete(work.workKey);
+      }
+    })();
+
+    this.activeEpisodeFetches.set(work.workKey, { controller, status, promise });
+    emitStatus();
+
+    return { status: { ...status }, promise };
   }
 
   /**

@@ -83,12 +83,65 @@ export function createNovelMcpServer(deps: {
         author: work.author,
         rubyDictCount: work.rubyDict.length,
         rubyDictSample: work.rubyDict.slice(0, 50),
+        totalFetchedEpisodes: work.episodes.length,
+        totalRemoteEpisodes: work.totalRemoteEpisodes ?? null,
         episodes: work.episodes.map((ep) => ({
           episodeId: ep.episodeId,
           title: ep.title,
           charCount: ep.plainText.length,
         })),
         playerUrl: `${deps.playerBaseUrl}/?work=${work.workKey}&ep=${work.episodes[0]?.episodeId ?? "ep_001"}`,
+      });
+    },
+  );
+
+  // 3.5. 既存作品の続きエピソード追加取得（カクヨム等の連載作品・新着更新に対応）
+  server.tool(
+    "fetch_more_episodes",
+    "取得済みの連載作品（カクヨム等）の目次を確認し、未取得の続きエピソードや新着更新分を追加ダウンロードして保存する",
+    {
+      workKey: z.string().min(1).describe("対象作品キー（例: kakuyomu_16818093076769027116）"),
+      count: z
+        .number()
+        .int()
+        .min(0)
+        .max(200)
+        .default(5)
+        .describe("追加取得する話数（既定: 5話。0を指定すると未取得の残り全話を一括取得）"),
+    },
+    async ({ workKey, count }) => {
+      let res;
+      if (deps.pipeline) {
+        const { promise } = await deps.pipeline.startFetchMoreEpisodes({ workKey, count });
+        res = await promise;
+      } else {
+        const work = await deps.store.loadWork(workKey);
+        const plugin = deps.plugins.get(work.sourceId);
+        if (!plugin?.fetchMoreEpisodes || !plugin.canFetchMore?.(work)) {
+          throw new Error(
+            `作品 "${work.title}" のソース (${work.sourceId}) は続きの追加取得に対応していません。`,
+          );
+        }
+        res = await plugin.fetchMoreEpisodes({ work, count });
+        await deps.store.saveWork(res.updatedWork);
+      }
+
+      const firstAddedEpId = res.addedEpisodes[0]?.episodeId;
+      return jsonResult({
+        workKey: res.updatedWork.workKey,
+        title: res.updatedWork.title,
+        author: res.updatedWork.author,
+        addedCount: res.addedEpisodes.length,
+        addedEpisodes: res.addedEpisodes.map((ep) => ({
+          episodeId: ep.episodeId,
+          title: ep.title,
+          charCount: ep.plainText.length,
+        })),
+        totalFetchedEpisodes: res.updatedWork.episodes.length,
+        totalRemoteEpisodes: res.totalRemoteEpisodes,
+        remainingEpisodes: res.remainingEpisodes,
+        cancelled: res.cancelled,
+        playerUrl: `${deps.playerBaseUrl}/?work=${res.updatedWork.workKey}${firstAddedEpId ? `&ep=${firstAddedEpId}` : ""}`,
       });
     },
   );

@@ -11,7 +11,7 @@ import {
 } from "../audio/export.js";
 import { JobBusyError, type JobManager } from "../jobs/manager.js";
 import type { LocalLlmClient } from "../llm/client.js";
-import type { NovelPreprocessPipeline } from "../preprocess/pipeline.js";
+import { EpisodeFetchBusyError, type NovelPreprocessPipeline } from "../preprocess/pipeline.js";
 import { applyReadingDict } from "../reading_dict.js";
 import type { WorkStore } from "../store.js";
 import type { ReadingDictScope } from "../types.js";
@@ -19,6 +19,10 @@ import type { ReadingDictScope } from "../types.js";
 const FetchWorkBodySchema = z.object({
   input: z.string().min(1),
   sourceId: z.string().min(1).optional(),
+});
+
+const FetchMoreBodySchema = z.object({
+  count: z.number().int().min(0).max(200).optional(),
 });
 
 const PreprocessBodySchema = z.object({
@@ -87,7 +91,7 @@ const DismissSuggestionBodySchema = z.object({
 });
 
 function errorStatusFor(err: unknown): 400 | 404 | 409 | 500 {
-  if (err instanceof JobBusyError) return 409;
+  if (err instanceof JobBusyError || err instanceof EpisodeFetchBusyError) return 409;
   if (err instanceof z.ZodError) return 400;
   return 500;
 }
@@ -192,11 +196,43 @@ export function createWebApp(deps: {
         title: work.title,
         author: work.author,
         episodeId: work.episodes[0]?.episodeId ?? "ep_001",
+        totalEpisodes: work.episodes.length,
+        totalRemoteEpisodes: work.totalRemoteEpisodes ?? null,
+        canFetchMore: pipeline.canFetchMoreEpisodes(work),
         episodes: work.episodes.map((e) => ({ episodeId: e.episodeId, title: e.title })),
       });
     } catch (err) {
       return c.json({ error: errorMessageFor(err) }, errorStatusFor(err));
     }
+  });
+
+  // 既存作品の続きエピソード追加ダウンロード起動・中止API（LLM/TTSジョブ稼働中でも並行実行可）
+  app.post("/api/works/:workKey/fetch-more", async (c) => {
+    if (!pipeline) {
+      return c.json({ error: "Preprocess pipeline is not configured" }, 503);
+    }
+    const { workKey } = c.req.param();
+    try {
+      const body = FetchMoreBodySchema.parse(await c.req.json().catch(() => ({})));
+      const { status, promise } = await pipeline.startFetchMoreEpisodes({
+        workKey,
+        count: body.count,
+      });
+      promise.catch((err) => {
+        console.error(`[web] fetch-more (${workKey}) failed:`, err);
+      });
+      return c.json({ status: "started", episodeFetch: status }, 202);
+    } catch (err) {
+      return c.json({ error: errorMessageFor(err) }, errorStatusFor(err));
+    }
+  });
+
+  app.post("/api/works/:workKey/fetch-more/cancel", (c) => {
+    if (!pipeline) {
+      return c.json({ cancelled: false, status: null });
+    }
+    const { workKey } = c.req.param();
+    return c.json(pipeline.cancelEpisodeFetch(workKey));
   });
 
   // 作品・キャスト・エピソード台本・辞書・辞書候補取得API
@@ -216,10 +252,14 @@ export function createWebApp(deps: {
       return c.json({
         workKey: work.workKey,
         sourceId: work.sourceId,
+        sourceUrl: work.sourceUrl,
         title: work.title,
         author: work.author,
         episodeId: epId,
         episodeTitle: currentEpisode?.title ?? epId,
+        totalEpisodes: work.episodes.length,
+        totalRemoteEpisodes: work.totalRemoteEpisodes ?? null,
+        canFetchMore: pipeline ? pipeline.canFetchMoreEpisodes(work) : false,
         episodes: work.episodes.map((e) => ({
           episodeId: e.episodeId,
           title: e.title,
@@ -232,6 +272,7 @@ export function createWebApp(deps: {
         },
         readingSuggestions,
         currentJob: jobs?.getCurrentJob() ?? null,
+        episodeFetchStatus: pipeline?.getActiveEpisodeFetch(work.workKey) ?? null,
       });
     } catch {
       return c.json({ error: "Work not found" }, 404);
