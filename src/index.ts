@@ -108,7 +108,7 @@ async function main() {
   const jobs = new JobManager(store);
 
   // 1. ローカルWebプレイヤー起動（MCP stdio通信を壊さないようログは必ず stderr へ）
-  const webApp = createWebApp({ store, publicDir: PUBLIC_DIR });
+  const webApp = createWebApp({ store, publicDir: PUBLIC_DIR, llm, pipeline, jobs });
   const { server: webServer, baseUrl: playerBaseUrl } =
     await startWebServerWithFallback(webApp, HOST, PREFERRED_PORT, STRICT_PORT);
 
