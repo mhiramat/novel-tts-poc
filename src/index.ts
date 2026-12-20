@@ -6,6 +6,9 @@ import { PluginRegistry } from "./plugins/base.js";
 import { AozoraPlugin } from "./plugins/aozora.js";
 import { LocalFilePlugin } from "./plugins/local_file.js";
 import { IrodoriClient } from "./tts/irodori.js";
+import { LocalLlmClient } from "./llm/client.js";
+import { NovelPreprocessPipeline } from "./preprocess/pipeline.js";
+import { JobManager } from "./jobs/manager.js";
 import { WorkStore } from "./store.js";
 import { createNovelMcpServer } from "./mcp/server.js";
 import { createWebApp } from "./web/server.js";
@@ -100,6 +103,9 @@ async function main() {
   plugins.register(new LocalFilePlugin());
 
   const tts = new IrodoriClient();
+  const llm = new LocalLlmClient();
+  const pipeline = new NovelPreprocessPipeline({ plugins, store, tts, llm });
+  const jobs = new JobManager(store);
 
   // 1. ローカルWebプレイヤー起動（MCP stdio通信を壊さないようログは必ず stderr へ）
   const webApp = createWebApp({ store, publicDir: PUBLIC_DIR });
@@ -110,6 +116,7 @@ async function main() {
   console.error(`[novel-tts-mcp] Data directory: ${DATA_DIR}`);
 
   const cleanup = () => {
+    jobs.cancelCurrentJob();
     tts.dispose();
     try {
       webServer.close();
@@ -137,6 +144,9 @@ async function main() {
     plugins,
     tts,
     store,
+    llm,
+    pipeline,
+    jobs,
     playerBaseUrl,
   });
   const transport = new StdioServerTransport();

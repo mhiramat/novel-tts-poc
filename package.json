@@ -8,8 +8,10 @@
     "typecheck": "tsc --noEmit",
     "dev": "tsx src/index.ts",
     "dev:web": "tsx src/index.ts --web-only",
+    "preprocess": "tsx src/cli/preprocess.ts",
     "start": "node dist/index.js",
-    "start:web": "node dist/index.js --web-only"
+    "start:web": "node dist/index.js --web-only",
+    "start:preprocess": "node dist/cli/preprocess.js"
   },
   "engines": {
     "node": ">=20.0.0"

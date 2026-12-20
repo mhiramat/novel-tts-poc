@@ -1,7 +1,10 @@
 import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import type { JobManager } from "../jobs/manager.js";
+import type { LocalLlmClient } from "../llm/client.js";
 import type { PluginRegistry } from "../plugins/base.js";
+import type { NovelPreprocessPipeline } from "../preprocess/pipeline.js";
 import type { IrodoriClient } from "../tts/irodori.js";
 import type { WorkStore } from "../store.js";
 import type { ScriptSegment, SpeakerProfile } from "../types.js";
@@ -22,6 +25,9 @@ export function createNovelMcpServer(deps: {
   plugins: PluginRegistry;
   tts: IrodoriClient;
   store: WorkStore;
+  llm?: LocalLlmClient;
+  pipeline?: NovelPreprocessPipeline;
+  jobs?: JobManager;
   playerBaseUrl: string;
 }): McpServer {
   const server = new McpServer({
@@ -153,6 +159,7 @@ export function createNovelMcpServer(deps: {
         .describe("話者モデル抽出・ブラウザ試聴用のサンプル発話テキスト"),
     },
     async (args) => {
+      await deps.llm?.unloadModel();
       const voiceDir = deps.store.getVoiceDir(args.workKey);
       const sampleWavPath = path.join(voiceDir, `${args.speakerId}_sample.wav`);
       const voiceGgufPath = path.join(voiceDir, `${args.speakerId}.voice.gguf`);
@@ -284,6 +291,7 @@ export function createNovelMcpServer(deps: {
         .describe("すでに音声生成済みのセグメントを再生成するか"),
     },
     async ({ workKey, episodeId, fromId, toId, overwrite }) => {
+      await deps.llm?.unloadModel();
       const speakers = await deps.store.loadSpeakers(workKey);
       const speakerMap = new Map(speakers.map((s) => [s.id, s]));
       const segments = await deps.store.loadScript(workKey, episodeId);
@@ -500,7 +508,131 @@ export function createNovelMcpServer(deps: {
     },
   );
 
-  // 13. Antigravity向け 下ごしらえワークフロープロンプト
+  // 13. ローカルLLMによるハイブリッド前処理＋音声合成
+  server.tool(
+    "preprocess_episode_local",
+    "ローカルLLM（Ollama/OpenAI互換API）を使って作品取得・キャスト設計・台本注釈・音声合成を段階的または一括で実行する",
+    {
+      input: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("青空文庫XHTML URLまたはローカルファイルパス（既存作品なら省略しworkKeyを指定）"),
+      workKey: z.string().min(1).optional().describe("既存作品キー"),
+      episodeId: z.string().optional().describe("対象エピソードID（既定: ep_001）"),
+      step: z
+        .enum(["prepare", "cast", "script", "synthesize"])
+        .default("prepare")
+        .describe("実行段階: prepare=一通り下ごしらえ, cast=話者設計のみ, script=台本注釈のみ, synthesize=音声合成のみ"),
+      model: z.string().optional().describe("共通ローカルLLMモデル名の上書き"),
+      castModel: z.string().optional().describe("キャスト設計用モデル名の上書き"),
+      scriptModel: z.string().optional().describe("台本注釈用モデル名の上書き"),
+      initialSegmentLimit: z
+        .number()
+        .int()
+        .positive()
+        .default(5)
+        .describe("prepare時に最初に合成するセグメント数"),
+      synthesizeAll: z.boolean().default(false).describe("全セグメントを一括合成するか"),
+      overwriteAudio: z.boolean().default(false).describe("既存音声を上書き再合成するか"),
+      autoApproveWorkDict: z
+        .boolean()
+        .default(false)
+        .describe("LLMが見つけた読み補正を自動で作品辞書(work)へ登録するか"),
+    },
+    async (args) => {
+      if (!deps.pipeline || !deps.jobs) {
+        throw new Error("ローカルLLM前処理パイプラインが初期化されていません。");
+      }
+      const { promise } = deps.jobs.startJob(
+        {
+          kind: `mcp:${args.step}`,
+          workKey: args.workKey,
+          episodeId: args.episodeId,
+          initialPhase: args.input ? "fetch" : args.step === "synthesize" ? "synthesize" : "cast",
+          initialMessage: `ローカルLLM前処理を開始 (${args.step})`,
+        },
+        ({ signal, report }) =>
+          deps.pipeline!.run({
+            input: args.input,
+            workKey: args.workKey,
+            episodeId: args.episodeId,
+            step: args.step,
+            model: args.model,
+            castModel: args.castModel,
+            scriptModel: args.scriptModel,
+            initialSegmentLimit: args.initialSegmentLimit,
+            synthesizeAll: args.synthesizeAll,
+            overwriteAudio: args.overwriteAudio,
+            autoApproveWorkDict: args.autoApproveWorkDict,
+            signal,
+            onProgress: report,
+          }),
+      );
+
+      const res = await promise;
+      return jsonResult({
+        ...res,
+        playerUrl: `${deps.playerBaseUrl}/?work=${res.workKey}&ep=${res.episodeId}`,
+      });
+    },
+  );
+
+  // 14. ローカルLLMの読み辞書候補一覧取得
+  server.tool(
+    "list_reading_suggestions",
+    "ローカルLLM前処理で抽出された未承認の読み辞書候補一覧を取得する",
+    {
+      workKey: z.string().min(1),
+    },
+    async ({ workKey }) => {
+      const suggestions = await deps.store.loadReadingSuggestions(workKey);
+      return jsonResult({ workKey, count: suggestions.length, suggestions });
+    },
+  );
+
+  // 15. 読み辞書候補の承認または却下
+  server.tool(
+    "resolve_reading_suggestions",
+    "読み辞書候補を永続カスタム読み辞書(work/author/global)へ承認登録、または却下する",
+    {
+      workKey: z.string().min(1),
+      action: z.enum(["approve", "dismiss"]),
+      surface: z.string().min(1),
+      scope: z.enum(["work", "author", "global"]).default("work"),
+      reading: z.string().optional().describe("承認時に読みを上書きする場合に指定"),
+      note: z.string().optional(),
+    },
+    async ({ workKey, action, surface, scope, reading, note }) => {
+      if (action === "dismiss") {
+        const res = await deps.store.removeReadingSuggestions(workKey, [surface]);
+        return jsonResult({
+          status: "dismissed",
+          workKey,
+          surface,
+          removedCount: res.removedCount,
+          remainingCount: res.suggestions.length,
+        });
+      }
+
+      const res = await deps.store.approveReadingSuggestion({
+        workKey,
+        surface,
+        scope,
+        reading,
+        note,
+      });
+      return jsonResult({
+        status: "approved",
+        workKey,
+        scope,
+        approved: res.approved,
+        remainingCount: res.remainingSuggestions.length,
+      });
+    },
+  );
+
+  // 16. Antigravity向け 下ごしらえワークフロープロンプト
   server.prompt(
     "prepare_novel_reading",
     "青空文庫などの小説を取得し、話者設計・地の文/会話文分離・感情タグ付与・音声合成までを順に実行するための手順書",
