@@ -16,6 +16,42 @@ export interface ResolvedReadingDictEntry extends ReadingDictEntry {
   scope: ReadingDictScope;
 }
 
+export interface ReadingDictSuggestion {
+  surface: string;
+  reading: string;
+  suggestedScope: ReadingDictScope;
+  note?: string;
+  episodeId?: string;
+  segmentIds: number[];
+  createdAt: string;
+}
+
+export type JobPhase =
+  | "idle"
+  | "fetch"
+  | "cast"
+  | "script"
+  | "synthesize"
+  | "speaker_regenerate"
+  | "done"
+  | "cancelled"
+  | "error";
+
+export interface JobStatus {
+  id: string;
+  kind: string;
+  workKey?: string;
+  episodeId?: string;
+  phase: JobPhase;
+  message: string;
+  completed: number;
+  total: number;
+  running: boolean;
+  startedAt: string;
+  updatedAt: string;
+  error?: string;
+}
+
 export interface EpisodeChunk {
   episodeId: string;
   title: string;
@@ -66,6 +102,15 @@ export type PlayerEvent =
       workKey?: string;
       author?: string;
       count: number;
+    }
+  | {
+      type: "reading_suggestions_updated";
+      workKey: string;
+      count: number;
+    }
+  | {
+      type: "job_updated";
+      job: JobStatus;
     }
   | {
       type: "segment_ready";

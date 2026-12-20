@@ -5,6 +5,7 @@ import type {
   PlayerEvent,
   ReadingDictEntry,
   ReadingDictScope,
+  ReadingDictSuggestion,
   ResolvedReadingDictEntry,
   ScriptSegment,
   SpeakerProfile,
@@ -74,6 +75,10 @@ export class WorkStore {
 
   private getWorkDictPath(workKey: string): string {
     return path.join(this.getWorkDir(workKey), "reading_dict.json");
+  }
+
+  private getReadingSuggestionsPath(workKey: string): string {
+    return path.join(this.getWorkDir(workKey), "reading_suggestions.json");
   }
 
   private async writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
@@ -341,5 +346,141 @@ export class WorkStore {
     const scoped: ScopedReadingDicts = { global, author, work };
     const merged = mergeReadingDicts(scoped);
     return { author: resolvedAuthor, scoped, merged };
+  }
+
+  async loadReadingSuggestions(workKey: string): Promise<ReadingDictSuggestion[]> {
+    try {
+      const raw = await fs.readFile(this.getReadingSuggestionsPath(workKey), "utf-8");
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? (parsed as ReadingDictSuggestion[]) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async saveReadingSuggestions(
+    workKey: string,
+    suggestions: ReadingDictSuggestion[],
+  ): Promise<void> {
+    await this.writeJsonAtomic(this.getReadingSuggestionsPath(workKey), suggestions);
+    this.emitEvent({
+      type: "reading_suggestions_updated",
+      workKey,
+      count: suggestions.length,
+    });
+  }
+
+  async upsertReadingSuggestions(
+    workKey: string,
+    incoming: Array<{
+      surface: string;
+      reading: string;
+      suggestedScope?: ReadingDictScope;
+      note?: string;
+      episodeId?: string;
+      segmentIds?: number[];
+    }>,
+  ): Promise<ReadingDictSuggestion[]> {
+    const existingDict = await this.loadScopedReadingDicts({ workKey });
+    const existingDictMap = new Map(
+      existingDict.merged.map((e) => [e.surface, e.reading]),
+    );
+
+    const current = await this.loadReadingSuggestions(workKey);
+    const bySurface = new Map<string, ReadingDictSuggestion>(
+      current.map((s) => [s.surface, s]),
+    );
+    const now = new Date().toISOString();
+
+    for (const item of incoming) {
+      const surface = item.surface.trim();
+      const reading = item.reading.trim();
+      if (!surface || !reading || surface === reading) continue;
+      // 既に永続辞書に同じ読みで登録済みなら候補に出さない
+      if (existingDictMap.get(surface) === reading) continue;
+
+      const prev = bySurface.get(surface);
+      const mergedIds = [
+        ...new Set([...(prev?.segmentIds ?? []), ...(item.segmentIds ?? [])]),
+      ].sort((a, b) => a - b);
+
+      bySurface.set(surface, {
+        surface,
+        reading,
+        suggestedScope: item.suggestedScope ?? prev?.suggestedScope ?? "work",
+        note: item.note ?? prev?.note,
+        episodeId: item.episodeId ?? prev?.episodeId,
+        segmentIds: mergedIds,
+        createdAt: prev?.createdAt ?? now,
+      });
+    }
+
+    const updated = [...bySurface.values()].sort(
+      (a, b) => b.surface.length - a.surface.length || a.surface.localeCompare(b.surface, "ja"),
+    );
+    await this.saveReadingSuggestions(workKey, updated);
+    return updated;
+  }
+
+  async removeReadingSuggestions(
+    workKey: string,
+    surfaces: string[],
+  ): Promise<{ removedCount: number; suggestions: ReadingDictSuggestion[] }> {
+    const removeSet = new Set(surfaces.map((s) => s.trim()).filter(Boolean));
+    const current = await this.loadReadingSuggestions(workKey);
+    const updated = current.filter((s) => !removeSet.has(s.surface));
+    const removedCount = current.length - updated.length;
+    if (removedCount > 0) {
+      await this.saveReadingSuggestions(workKey, updated);
+    }
+    return { removedCount, suggestions: updated };
+  }
+
+  async approveReadingSuggestion(params: {
+    workKey: string;
+    surface: string;
+    scope: ReadingDictScope;
+    reading?: string;
+    note?: string;
+  }): Promise<{
+    approved: ReadingDictEntry;
+    remainingSuggestions: ReadingDictSuggestion[];
+  }> {
+    const current = await this.loadReadingSuggestions(params.workKey);
+    const target = current.find((s) => s.surface === params.surface.trim());
+    const finalReading = (params.reading ?? target?.reading ?? "").trim();
+    if (!finalReading) {
+      throw new Error(`辞書候補 "${params.surface}" の読みが指定されていません。`);
+    }
+
+    let author: string | undefined;
+    if (params.scope === "author") {
+      const work = await this.loadWork(params.workKey);
+      author = work.author?.trim();
+      if (!author) {
+        throw new Error(`作品 "${params.workKey}" に作者名が設定されていないため author 辞書へ登録できません。`);
+      }
+    }
+
+    const updatedDict = await this.upsertReadingDict({
+      scope: params.scope,
+      workKey: params.scope === "work" ? params.workKey : undefined,
+      author,
+      entries: [
+        {
+          surface: params.surface.trim(),
+          reading: finalReading,
+          note: params.note ?? target?.note,
+        },
+      ],
+    });
+    const approved = updatedDict.find((e) => e.surface === params.surface.trim())!;
+
+    const { suggestions: remainingSuggestions } = await this.removeReadingSuggestions(
+      params.workKey,
+      [params.surface],
+    );
+
+    return { approved, remainingSuggestions };
   }
 }
