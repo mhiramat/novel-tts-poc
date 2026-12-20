@@ -12,6 +12,8 @@ export interface LocalLlmConfig {
   timeoutMs?: number;
   keepAlive?: string;
   numCtx?: number;
+  numGpu?: number;
+  numThread?: number;
 }
 
 export interface ChatMessage {
@@ -37,6 +39,7 @@ export interface ChatJsonRequest {
   temperature?: number;
   maxTokens?: number;
   numCtx?: number;
+  numGpu?: number;
   signal?: AbortSignal;
   onStreamProgress?: (info: LlmStreamProgress) => void;
 }
@@ -60,6 +63,15 @@ export interface LocalLlmPublicConfig {
   scriptModel: string;
   think: boolean;
   timeoutMs: number;
+  numGpu?: number;
+  numThread?: number;
+}
+
+function parseOptionalIntEnv(val: string | undefined, min = 0): number | undefined {
+  if (val === undefined || val.trim() === "") return undefined;
+  const n = Number(val.trim());
+  if (!Number.isInteger(n) || n < min) return undefined;
+  return n;
 }
 
 function parseBoolEnv(val: string | undefined, fallback: boolean): boolean {
@@ -130,6 +142,8 @@ export class LocalLlmClient {
   private readonly timeoutMs: number;
   private readonly keepAlive: string;
   private readonly numCtx: number;
+  private readonly numGpu?: number;
+  private readonly numThread?: number;
   private lastLoadedModel: string | null = null;
   private noThinkParamModels = new Set<string>();
 
@@ -161,6 +175,8 @@ export class LocalLlmClient {
       config?.timeoutMs ?? Number(process.env.LOCAL_LLM_TIMEOUT_MS ?? 300000);
     this.keepAlive = config?.keepAlive ?? process.env.LOCAL_LLM_KEEP_ALIVE ?? "5m";
     this.numCtx = config?.numCtx ?? Number(process.env.LOCAL_LLM_NUM_CTX ?? 4096);
+    this.numGpu = config?.numGpu ?? parseOptionalIntEnv(process.env.LOCAL_LLM_NUM_GPU, 0);
+    this.numThread = config?.numThread ?? parseOptionalIntEnv(process.env.LOCAL_LLM_NUM_THREAD, 1);
   }
 
   getPublicConfig(): LocalLlmPublicConfig {
@@ -172,6 +188,8 @@ export class LocalLlmClient {
       scriptModel: this.resolveModel("script"),
       think: this.think,
       timeoutMs: this.timeoutMs,
+      numGpu: this.numGpu,
+      numThread: this.numThread,
     };
   }
 
@@ -409,6 +427,7 @@ export class LocalLlmClient {
     const tracker = this.createStreamTracker(req.onStreamProgress);
 
     const sendRequest = async (includeThink: boolean): Promise<Response> => {
+      const numGpu = req.numGpu ?? this.numGpu;
       const body: Record<string, unknown> = {
         model,
         messages: req.messages,
@@ -419,6 +438,8 @@ export class LocalLlmClient {
           temperature: req.temperature ?? 0.2,
           num_ctx: req.numCtx ?? this.numCtx,
           ...(req.maxTokens ? { num_predict: req.maxTokens } : {}),
+          ...(numGpu !== undefined ? { num_gpu: numGpu } : {}),
+          ...(this.numThread !== undefined ? { num_thread: this.numThread } : {}),
         },
       };
       if (includeThink) {

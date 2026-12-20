@@ -414,6 +414,7 @@ export class NovelPreprocessPipeline {
           });
           const dictSurfaces = scopedDict.merged.map((e) => e.surface);
           const dictSurfaceSet = new Set(dictSurfaces);
+          const knownRubySurfaces = new Set(work.rubyDict.map((r) => r.surface));
 
           const annRes = await annotateDraftSegmentsWithLocalLlm({
             llm: this.deps.llm,
@@ -422,6 +423,7 @@ export class NovelPreprocessPipeline {
             speakers: combinedSpeakers,
             drafts,
             knownDictSurfaces: dictSurfaces,
+            knownRubySurfaces,
             chunkSize: params.chunkSize,
             model: scriptModel,
             signal: params.signal,

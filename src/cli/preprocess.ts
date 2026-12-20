@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { LocalLlmClient } from "../llm/client.js";
 import { AozoraPlugin } from "../plugins/aozora.js";
+import { KakuyomuPlugin } from "../plugins/kakuyomu.js";
 import { PluginRegistry } from "../plugins/base.js";
 import { LocalFilePlugin } from "../plugins/local_file.js";
 import { NovelPreprocessPipeline } from "../preprocess/pipeline.js";
@@ -32,7 +33,7 @@ function printHelp(): void {
   --model <name>            共通ローカルLLMモデル名（例: qwen3:8b）
   --cast-model <name>       キャスト設計用モデル名
   --script-model <name>     台本注釈用モデル名
-  --chunk-size <N>          台本注釈の1チャンクあたりのセグメント数（既定: 6）
+  --chunk-size <N>          台本注釈の1チャンクあたりのセグメント数（既定: 10）
   --approve-work-dict       LLMの読み提案を自動で作品辞書(work)へ登録する
   --source <sourceId>       小説ソースプラグインを明示指定
   -h, --help                このヘルプを表示
@@ -83,6 +84,7 @@ async function main(): Promise<void> {
 
   const store = new WorkStore(dataDir);
   const plugins = new PluginRegistry(new AozoraPlugin());
+  plugins.register(new KakuyomuPlugin());
   plugins.register(new LocalFilePlugin());
   const tts = new IrodoriClient();
   const llm = new LocalLlmClient();

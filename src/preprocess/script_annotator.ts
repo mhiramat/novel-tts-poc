@@ -28,7 +28,7 @@ const RawPatchSchema = z.object({
 
 const RawAnnotationSchema = z.object({
   id: z.number().int().positive(),
-  speakerId: z.string().min(1),
+  speakerId: z.string().min(1).optional(),
   instructions: z.string().optional().default(""),
   pauseAfterMs: z.number().int().min(0).max(5000).optional(),
   emotionTag: z.string().optional(),
@@ -39,49 +39,64 @@ const AnnotateChunkResponseSchema = z.object({
   annotations: z.array(RawAnnotationSchema),
 });
 
-const ANNOTATE_JSON_SCHEMA: Record<string, unknown> = {
-  type: "object",
-  additionalProperties: false,
-  required: ["annotations"],
-  properties: {
-    annotations: {
-      type: "array",
-      items: {
-        type: "object",
-        additionalProperties: false,
-        required: ["id", "speakerId", "instructions", "pauseAfterMs"],
-        properties: {
-          id: { type: "integer" },
-          speakerId: { type: "string" },
-          instructions: { type: "string" },
-          pauseAfterMs: { type: "integer" },
-          emotionTag: { type: "string" },
-          readingPatches: {
-            type: "array",
-            items: {
-              type: "object",
-              additionalProperties: false,
-              required: ["surface", "reading"],
-              properties: {
-                surface: { type: "string" },
-                reading: { type: "string" },
-                suggestedScope: { type: "string", enum: ["work", "author", "global"] },
-                note: { type: "string" },
+const ALLOWED_INLINE_TAGS_LIST = [
+  "[笑い]",
+  "[pause]",
+  "[soft breathy giggle]",
+  "[sharp gasp]",
+] as const;
+
+const ALLOWED_INLINE_TAGS = new Set<string>(ALLOWED_INLINE_TAGS_LIST);
+
+function buildAnnotateJsonSchema(speakerIds: string[]): Record<string, unknown> {
+  const speakerProp: Record<string, unknown> =
+    speakerIds.length > 0
+      ? { type: "string", enum: speakerIds }
+      : { type: "string" };
+
+  return {
+    type: "object",
+    additionalProperties: false,
+    required: ["annotations"],
+    properties: {
+      annotations: {
+        type: "array",
+        items: {
+          type: "object",
+          additionalProperties: false,
+          required: ["id"],
+          properties: {
+            id: { type: "integer" },
+            speakerId: speakerProp,
+            instructions: { type: "string" },
+            pauseAfterMs: { type: "integer" },
+            emotionTag: { type: "string", enum: [...ALLOWED_INLINE_TAGS_LIST] },
+            readingPatches: {
+              type: "array",
+              items: {
+                type: "object",
+                additionalProperties: false,
+                required: ["surface", "reading"],
+                properties: {
+                  surface: { type: "string" },
+                  reading: { type: "string" },
+                  suggestedScope: { type: "string", enum: ["work", "author", "global"] },
+                  note: { type: "string" },
+                },
               },
             },
           },
         },
       },
     },
-  },
-};
+  };
+}
 
-const ALLOWED_INLINE_TAGS = new Set([
-  "[笑い]",
-  "[pause]",
-  "[soft breathy giggle]",
-  "[sharp gasp]",
-]);
+function computeDefaultPauseAfterMs(seg: DraftSegment): number {
+  if (seg.isParagraphEnd) return 600;
+  if (/[…―ー]{2,}[」』]?$/.test(seg.displayText)) return 500;
+  return 300;
+}
 
 function normalizeEmotionTag(raw?: string): string | undefined {
   if (!raw) return undefined;
@@ -92,13 +107,19 @@ function normalizeEmotionTag(raw?: string): string | undefined {
 }
 
 function resolveSpeakerId(
-  rawSpeakerId: string,
+  rawSpeakerId: string | undefined,
   segType: "narration" | "dialogue",
   speakers: SpeakerProfile[],
   narratorId: string,
 ): { speakerId: string; warning?: string } {
   if (segType === "narration") {
     return { speakerId: narratorId };
+  }
+  if (!rawSpeakerId || !rawSpeakerId.trim()) {
+    return {
+      speakerId: narratorId,
+      warning: `会話セグメントで speakerId が省略されたため "${narratorId}" にフォールバックしました`,
+    };
   }
   const byId = new Map(speakers.map((s) => [s.id.toLowerCase(), s.id]));
   const key = rawSpeakerId.trim().toLowerCase();
@@ -127,6 +148,7 @@ export async function annotateDraftSegmentsWithLocalLlm(params: {
   speakers: SpeakerProfile[];
   drafts: DraftSegment[];
   knownDictSurfaces: string[];
+  knownRubySurfaces?: Set<string>;
   chunkSize?: number;
   model?: string;
   signal?: AbortSignal;
@@ -136,12 +158,16 @@ export async function annotateDraftSegmentsWithLocalLlm(params: {
   annotations: Map<number, SegmentAnnotation>;
   warnings: string[];
 }> {
-  const chunkSize = Math.max(1, params.chunkSize ?? 6);
+  const chunkSize = Math.max(1, params.chunkSize ?? 10);
+  const contextWindow = 2;
   const narrator =
     params.speakers.find((s) => s.id === "narrator") ?? params.speakers[0];
   if (!narrator) {
     throw new Error("登録済み話者が存在しません。先にキャスト設計を行ってください。");
   }
+
+  const annotateJsonSchema = buildAnnotateJsonSchema(params.speakers.map((s) => s.id));
+  const numCtx = chunkSize <= 10 ? 2048 : chunkSize <= 18 ? 3072 : 4096;
 
   const speakerListText = params.speakers
     .map((s) => `- ${s.id}: ${s.name}（${s.attributes}）`)
@@ -153,18 +179,17 @@ export async function annotateDraftSegmentsWithLocalLlm(params: {
       : "なし";
 
   const systemPrompt = [
-    "あなたは日本語小説の朗読演出・台本注釈アシスタントです。",
-    "既に分割された各セグメント（id, type, text）に対して、発話者・演技指示・ポーズ長・難読語読み補正パッチのみを JSON で返してください。",
+    "あなたは日本語小説の朗読台本注釈アシスタントです。",
+    "対象チャンクの各セグメント（id, type, text）に対する最小限の注釈パッチのみを JSON で返してください。",
     "",
-    "ルール:",
-    "1. 対象チャンクの全セグメント id について漏れなく1件ずつ annotations に含めること。",
-    `2. type="narration" の speakerId は必ず "${narrator.id}" にすること。`,
-    "3. type=\"dialogue\" は文脈から発話者を特定し、登録済み話者の speakerId のいずれかを指定すること。",
-    "4. instructions はそのセグメントの感情・トーン・話速を簡潔な日本語で指定すること（例: 落ち着いて情景を描写する / 怒りを込めて力強く言う）。",
-    "5. pauseAfterMs は通常 300、場面転換・段落末・余韻は 600〜800 程度にすること。",
-    "6. emotionTag は本当に必要な箇所だけ [笑い] / [pause] / [soft breathy giggle] / [sharp gasp] から選び、不要なら空文字または省略すること。",
-    "7. readingPatches は、TTSが誤読しそうな難読漢字・古語・作者特有の表記ゆれがある場合のみ含め、漢字部分の読みはカタカナ表記にすること（例: 石工→イシク, 間近か→マヂカ）。一般的な語や既存辞書にある語は不要。",
-    "8. 原文の書き換えはせず、パッチ形式のみを返すこと。",
+    "ルール（不要キーは省略して簡潔に出力すること）:",
+    "1. 対象チャンクの全 id を1件ずつ annotations に含めること。",
+    "2. type=\"narration\" は speakerId を省略すること（自動的にナレーター扱い）。",
+    "3. type=\"dialogue\" は文脈から発話者を特定し、登録済み話者の speakerId を必ず指定すること。",
+    "4. instructions は感情・トーン・話速を短い日本語（5〜20文字程度）で指定すること。type=\"narration\" で既定の落ち着いた朗読のままでよい場合は省略してよい。",
+    "5. pauseAfterMs は通常省略すること（自動: 通常300ms / 三点リーダー500ms / 段落末600ms）。強い余韻(800〜1200)や掛け合い(100〜150)など変更したい時だけ指定する。",
+    "6. emotionTag は本当に必要な箇所だけ指定し、通常は省略すること。",
+    "7. readingPatches は漢字を含みTTSが誤読しそうな難読漢字・古語・作者特有の表記ゆれがある場合のみ指定（漢字部分の読みはカタカナ、例: 石工→イシク）。ひらがなのみの語や一般的な語には絶対に付けず、不要なら省略すること。",
   ].join("\n");
 
   const annotations = new Map<number, SegmentAnnotation>();
@@ -180,7 +205,7 @@ export async function annotateDraftSegmentsWithLocalLlm(params: {
 
     const start = c * chunkSize;
     const chunk = params.drafts.slice(start, start + chunkSize);
-    const contextSegs = params.drafts.slice(Math.max(0, start - 3), start);
+    const contextSegs = params.drafts.slice(Math.max(0, start - contextWindow), start);
 
     params.onProgress?.({
       completed: start,
@@ -230,8 +255,9 @@ export async function annotateDraftSegmentsWithLocalLlm(params: {
           model: params.model,
           messages,
           schemaName: "script_annotations",
-          jsonSchema: ANNOTATE_JSON_SCHEMA,
+          jsonSchema: annotateJsonSchema,
           temperature: 0.2,
+          numCtx,
           signal: params.signal,
           onStreamProgress: (p) => {
             if (p.stage === "prefill") {
@@ -279,6 +305,7 @@ export async function annotateDraftSegmentsWithLocalLlm(params: {
     }
 
     for (const seg of chunk) {
+      const defaultPause = computeDefaultPauseAfterMs(seg);
       const raw = parsedChunk?.get(seg.id);
       if (!raw) {
         const fallbackSpeaker = narrator;
@@ -286,7 +313,7 @@ export async function annotateDraftSegmentsWithLocalLlm(params: {
           id: seg.id,
           speakerId: fallbackSpeaker.id,
           instructions: fallbackSpeaker.defaultInstructions,
-          pauseAfterMs: seg.isParagraphEnd ? 600 : 300,
+          pauseAfterMs: defaultPause,
           readingPatches: [],
         });
         continue;
@@ -299,6 +326,7 @@ export async function annotateDraftSegmentsWithLocalLlm(params: {
       const speakerObj =
         params.speakers.find((s) => s.id === resolved.speakerId) ?? narrator;
 
+      const inlineRubySet = new Set(seg.inlineRubies.map((r) => r.surface));
       const patches: ReadingPatch[] = (raw.readingPatches ?? [])
         .map((p) => ({
           surface: p.surface.trim(),
@@ -306,7 +334,16 @@ export async function annotateDraftSegmentsWithLocalLlm(params: {
           suggestedScope: (p.suggestedScope ?? "work") as ReadingDictScope,
           note: p.note?.trim() || undefined,
         }))
-        .filter((p) => p.surface && p.reading && p.surface !== p.reading && seg.displayText.includes(p.surface));
+        .filter(
+          (p) =>
+            p.surface &&
+            p.reading &&
+            p.surface !== p.reading &&
+            /[\u4E00-\u9FFF々ヶヵ]/.test(p.surface) &&
+            seg.displayText.includes(p.surface) &&
+            !inlineRubySet.has(p.surface) &&
+            !params.knownRubySurfaces?.has(p.surface),
+        );
 
       annotations.set(seg.id, {
         id: seg.id,
@@ -315,9 +352,7 @@ export async function annotateDraftSegmentsWithLocalLlm(params: {
         pauseAfterMs:
           raw.pauseAfterMs !== undefined
             ? Math.min(5000, Math.max(0, raw.pauseAfterMs))
-            : seg.isParagraphEnd
-              ? 600
-              : 300,
+            : defaultPause,
         emotionTag: normalizeEmotionTag(raw.emotionTag),
         readingPatches: patches,
       });
