@@ -375,6 +375,13 @@ export class NovelPreprocessPipeline {
             existingSpeakers,
             model: castModel,
             signal: params.signal,
+            onProgress: (info) =>
+              params.onProgress?.({
+                phase: "cast",
+                message: info.message,
+                completed: info.completed,
+                total: info.total,
+              }),
           });
           modelsUsed.cast = castRes.model;
           designedNewSpeakers = castRes.newSpeakers;

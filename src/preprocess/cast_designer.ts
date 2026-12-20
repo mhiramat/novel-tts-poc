@@ -107,6 +107,20 @@ function buildExcerptForCastDesign(plainText: string, maxChars = 4200): string {
   return `${head}\n...(中略・会話抜粋)...\n${selected.join("\n")}`;
 }
 
+function extractPartialNames(jsonText: string): string[] {
+  const names: string[] = [];
+  const seen = new Set<string>();
+  const re = /"name"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"/g;
+  for (const m of jsonText.matchAll(re)) {
+    const val = m[1].trim();
+    if (val && !seen.has(val)) {
+      seen.add(val);
+      names.push(val);
+    }
+  }
+  return names;
+}
+
 export async function designCastWithLocalLlm(params: {
   llm: LocalLlmClient;
   title: string;
@@ -115,6 +129,7 @@ export async function designCastWithLocalLlm(params: {
   existingSpeakers: SpeakerProfile[];
   model?: string;
   signal?: AbortSignal;
+  onProgress?: (info: { completed: number; total: number; message: string }) => void;
 }): Promise<{ model: string; newSpeakers: DesignedSpeaker[] }> {
   const existingIds = new Set(params.existingSpeakers.map((s) => s.id));
   const existingNames = new Set(params.existingSpeakers.map((s) => s.name));
@@ -161,6 +176,7 @@ export async function designCastWithLocalLlm(params: {
 
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
+      const targetModel = params.llm.resolveModel("cast", params.model);
       const res = await params.llm.chatJson({
         task: "cast",
         model: params.model,
@@ -169,6 +185,24 @@ export async function designCastWithLocalLlm(params: {
         jsonSchema: CAST_JSON_SCHEMA,
         temperature: 0.25,
         signal: params.signal,
+        onStreamProgress: (p) => {
+          if (p.stage === "prefill") {
+            params.onProgress?.({
+              completed: 0,
+              total: 1,
+              message: `キャスト設計中 (${targetModel}): 本文を読み込み中... (${p.elapsedSec}秒)`,
+            });
+            return;
+          }
+          const names = extractPartialNames(p.accumulatedText);
+          const namesPart = names.length > 0 ? ` [${names.join("・")}]` : "";
+          const speedPart = p.tokensPerSec ? ` / ${p.tokensPerSec} tok/s` : "";
+          params.onProgress?.({
+            completed: 0,
+            total: 1,
+            message: `キャスト設計中 (${targetModel}): 生成中${namesPart} (${p.chars}文字${speedPart} / ${p.elapsedSec}秒)`,
+          });
+        },
       });
       usedModel = res.model;
       const parsed = CastResponseSchema.parse(res.data);

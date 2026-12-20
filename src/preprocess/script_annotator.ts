@@ -223,6 +223,8 @@ export async function annotateDraftSegmentsWithLocalLlm(params: {
 
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
+        const targetModel = params.llm.resolveModel("script", params.model);
+        const chunkIds = new Set(chunk.map((s) => s.id));
         const res = await params.llm.chatJson({
           task: "script",
           model: params.model,
@@ -231,6 +233,27 @@ export async function annotateDraftSegmentsWithLocalLlm(params: {
           jsonSchema: ANNOTATE_JSON_SCHEMA,
           temperature: 0.2,
           signal: params.signal,
+          onStreamProgress: (p) => {
+            if (p.stage === "prefill") {
+              params.onProgress?.({
+                completed: start,
+                total: params.drafts.length,
+                message: `台本注釈中 (${c + 1}/${totalChunks}, ${targetModel}): 文脈を読み込み中... (${p.elapsedSec}秒)`,
+              });
+              return;
+            }
+            const seenIds = new Set<number>();
+            for (const m of p.accumulatedText.matchAll(/"id"\s*:\s*(\d+)/g)) {
+              const id = Number(m[1]);
+              if (chunkIds.has(id)) seenIds.add(id);
+            }
+            const speedPart = p.tokensPerSec ? ` / ${p.tokensPerSec} tok/s` : "";
+            params.onProgress?.({
+              completed: Math.min(params.drafts.length, start + seenIds.size),
+              total: params.drafts.length,
+              message: `台本注釈中 (${c + 1}/${totalChunks}, ${targetModel}): ${seenIds.size}/${chunk.length}件生成 (${p.chars}文字${speedPart} / ${p.elapsedSec}秒)`,
+            });
+          },
         });
         usedModel = res.model;
         const parsed = AnnotateChunkResponseSchema.parse(res.data);

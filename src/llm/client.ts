@@ -19,6 +19,15 @@ export interface ChatMessage {
   content: string;
 }
 
+export interface LlmStreamProgress {
+  stage: "prefill" | "generating";
+  elapsedSec: number;
+  chars: number;
+  chunks: number;
+  tokensPerSec?: number;
+  accumulatedText: string;
+}
+
 export interface ChatJsonRequest {
   task?: LocalLlmTask;
   model?: string;
@@ -27,7 +36,9 @@ export interface ChatJsonRequest {
   jsonSchema: Record<string, unknown>;
   temperature?: number;
   maxTokens?: number;
+  numCtx?: number;
   signal?: AbortSignal;
+  onStreamProgress?: (info: LlmStreamProgress) => void;
 }
 
 export interface ChatJsonResult<T = unknown> {
@@ -83,7 +94,6 @@ export function extractJsonFromLlmText(rawText: string): unknown {
   try {
     return JSON.parse(cleaned);
   } catch {
-    // 先頭の { または [ から末尾の対応括弧までを切り出して再試行
     const firstObj = cleaned.indexOf("{");
     const firstArr = cleaned.indexOf("[");
     let start = -1;
@@ -100,6 +110,12 @@ export function extractJsonFromLlmText(rawText: string): unknown {
     }
     throw new Error(`ローカルLLMの出力をJSONとして解析できませんでした: ${cleaned.slice(0, 240)}`);
   }
+}
+
+interface IdleTimeoutController {
+  signal: AbortSignal;
+  touch: () => void;
+  cleanup: () => void;
 }
 
 export class LocalLlmClient {
@@ -165,14 +181,23 @@ export class LocalLlmClient {
     return this.defaultModel;
   }
 
-  private buildSignal(external?: AbortSignal): {
-    signal: AbortSignal;
-    cleanup: () => void;
-  } {
+  /**
+   * 無応答（アイドル）タイムアウト付き AbortSignal を構築する。
+   * ストリーミング中はチャンク受信ごとに touch() を呼ぶことでタイマーを延長する。
+   */
+  private buildIdleSignal(external?: AbortSignal): IdleTimeoutController {
     const controller = new AbortController();
-    const timer = setTimeout(() => {
-      controller.abort(new Error(`ローカルLLMリクエストがタイムアウトしました (${this.timeoutMs}ms)`));
-    }, this.timeoutMs);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const resetTimer = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        controller.abort(
+          new Error(`ローカルLLMから応答がありません (${this.timeoutMs}ms タイムアウト)`),
+        );
+      }, this.timeoutMs);
+    };
+    resetTimer();
 
     const onExternalAbort = () => {
       controller.abort(external?.reason ?? new Error("処理がキャンセルされました"));
@@ -187,8 +212,9 @@ export class LocalLlmClient {
 
     return {
       signal: controller.signal,
+      touch: resetTimer,
       cleanup: () => {
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         if (external) {
           external.removeEventListener("abort", onExternalAbort);
         }
@@ -205,7 +231,7 @@ export class LocalLlmClient {
     models: AvailableModelInfo[];
     error?: string;
   }> {
-    const { signal: combined, cleanup } = this.buildSignal(signal);
+    const { signal: combined, cleanup } = this.buildIdleSignal(signal);
     try {
       if (this.backend === "ollama") {
         const res = await fetch(`${this.ollamaOrigin}/api/tags`, { signal: combined });
@@ -247,7 +273,6 @@ export class LocalLlmClient {
 
   /**
    * Ollama バックエンド利用時に指定モデル（省略時は直近ロードモデル）を RAM から即時アンロードする。
-   * irodori-cpu とのメモリ競合を避けるために使用する。
    */
   async unloadModel(modelName?: string): Promise<void> {
     if (this.backend !== "ollama") return;
@@ -282,8 +307,8 @@ export class LocalLlmClient {
   }
 
   /**
-   * 構造化 JSON 出力を要求してローカル LLM へ問い合わせる。
-   * タスク間でモデルが変わる場合は前の Ollama モデルを先にアンロードして RAM を節約する。
+   * 構造化 JSON 出力をストリーミング受信でローカル LLM へ問い合わせる。
+   * prefill 待機中の経過時間および生成中の進捗を onStreamProgress へ逐次通知する。
    */
   async chatJson<T = unknown>(req: ChatJsonRequest): Promise<ChatJsonResult<T>> {
     const model = this.resolveModel(req.task ?? "default", req.model);
@@ -294,27 +319,105 @@ export class LocalLlmClient {
 
     const rawText =
       this.backend === "ollama"
-        ? await this.callOllamaChat(model, req)
-        : await this.callOpenAiChat(model, req);
+        ? await this.callOllamaChatStream(model, req)
+        : await this.callOpenAiChatStream(model, req);
 
     this.lastLoadedModel = model;
     const data = extractJsonFromLlmText(rawText) as T;
     return { model, rawText, data };
   }
 
-  private async callOllamaChat(model: string, req: ChatJsonRequest): Promise<string> {
-    const { signal, cleanup } = this.buildSignal(req.signal);
+  private createStreamTracker(onProgress?: (info: LlmStreamProgress) => void) {
+    const startedAt = Date.now();
+    let firstTokenAt: number | null = null;
+    let lastEmitAt = 0;
+    let chunks = 0;
+    let accumulated = "";
+
+    const prefillTicker = onProgress
+      ? setInterval(() => {
+          if (firstTokenAt !== null) return;
+          const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
+          onProgress({
+            stage: "prefill",
+            elapsedSec,
+            chars: 0,
+            chunks: 0,
+            accumulatedText: "",
+          });
+        }, 1000)
+      : null;
+
+    if (onProgress) {
+      onProgress({
+        stage: "prefill",
+        elapsedSec: 0,
+        chars: 0,
+        chunks: 0,
+        accumulatedText: "",
+      });
+    }
+
+    return {
+      pushDelta(delta: string) {
+        if (!delta) return;
+        const now = Date.now();
+        if (firstTokenAt === null) {
+          firstTokenAt = now;
+        }
+        chunks++;
+        accumulated += delta;
+
+        if (onProgress && now - lastEmitAt >= 400) {
+          lastEmitAt = now;
+          const genSec = Math.max(0.1, (now - firstTokenAt) / 1000);
+          onProgress({
+            stage: "generating",
+            elapsedSec: Math.floor((now - startedAt) / 1000),
+            chars: accumulated.length,
+            chunks,
+            tokensPerSec: Number((chunks / genSec).toFixed(1)),
+            accumulatedText: accumulated,
+          });
+        }
+      },
+      finish(): string {
+        if (prefillTicker) clearInterval(prefillTicker);
+        if (onProgress && accumulated.length > 0) {
+          const now = Date.now();
+          const genSec = Math.max(0.1, (now - (firstTokenAt ?? startedAt)) / 1000);
+          onProgress({
+            stage: "generating",
+            elapsedSec: Math.floor((now - startedAt) / 1000),
+            chars: accumulated.length,
+            chunks,
+            tokensPerSec: Number((chunks / genSec).toFixed(1)),
+            accumulatedText: accumulated,
+          });
+        }
+        return accumulated;
+      },
+      stop() {
+        if (prefillTicker) clearInterval(prefillTicker);
+      },
+    };
+  }
+
+  private async callOllamaChatStream(model: string, req: ChatJsonRequest): Promise<string> {
+    const idle = this.buildIdleSignal(req.signal);
+    const tracker = this.createStreamTracker(req.onStreamProgress);
+
     try {
       const body: Record<string, unknown> = {
         model,
         messages: req.messages,
-        stream: false,
+        stream: true,
         format: req.jsonSchema,
         think: this.think,
         keep_alive: this.keepAlive,
         options: {
           temperature: req.temperature ?? 0.2,
-          num_ctx: this.numCtx,
+          num_ctx: req.numCtx ?? this.numCtx,
           ...(req.maxTokens ? { num_predict: req.maxTokens } : {}),
         },
       };
@@ -323,7 +426,7 @@ export class LocalLlmClient {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
-        signal,
+        signal: idle.signal,
       });
 
       if (!res.ok) {
@@ -333,84 +436,181 @@ export class LocalLlmClient {
         );
       }
 
-      const json = (await res.json()) as {
-        message?: { content?: string };
-        error?: string;
-      };
-      if (json.error) {
-        throw new Error(`Ollama エラー (${model}): ${json.error}`);
+      if (!res.body) {
+        const json = (await res.json()) as { message?: { content?: string }; error?: string };
+        if (json.error) throw new Error(`Ollama エラー (${model}): ${json.error}`);
+        tracker.pushDelta(json.message?.content ?? "");
+        const final = tracker.finish();
+        if (!final.trim()) throw new Error(`Ollama (${model}) から空の応答が返されました。`);
+        return final;
       }
-      const content = json.message?.content ?? "";
-      if (!content.trim()) {
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let lineBuf = "";
+
+      const handleLine = (line: string) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        const parsed = JSON.parse(trimmed) as {
+          message?: { content?: string };
+          error?: string;
+        };
+        if (parsed.error) {
+          throw new Error(`Ollama エラー (${model}): ${parsed.error}`);
+        }
+        if (parsed.message?.content) {
+          tracker.pushDelta(parsed.message.content);
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        idle.touch();
+        lineBuf += decoder.decode(value, { stream: true });
+        let nlIdx = lineBuf.indexOf("\n");
+        while (nlIdx >= 0) {
+          const line = lineBuf.slice(0, nlIdx);
+          lineBuf = lineBuf.slice(nlIdx + 1);
+          handleLine(line);
+          nlIdx = lineBuf.indexOf("\n");
+        }
+      }
+      lineBuf += decoder.decode();
+      if (lineBuf.trim()) {
+        handleLine(lineBuf);
+      }
+
+      const final = tracker.finish();
+      if (!final.trim()) {
         throw new Error(`Ollama (${model}) から空の応答が返されました。`);
       }
-      return content;
+      return final;
     } finally {
-      cleanup();
+      tracker.stop();
+      idle.cleanup();
     }
   }
 
-  private async callOpenAiChat(model: string, req: ChatJsonRequest): Promise<string> {
-    const makeRequest = async (useSchema: boolean): Promise<Response> => {
-      const { signal, cleanup } = this.buildSignal(req.signal);
-      try {
-        const body: Record<string, unknown> = {
-          model,
-          messages: req.messages,
-          temperature: req.temperature ?? 0.2,
-          response_format: useSchema
-            ? {
-                type: "json_schema",
-                json_schema: {
-                  name: req.schemaName,
-                  strict: true,
-                  schema: req.jsonSchema,
-                },
-              }
-            : { type: "json_object" },
-        };
-        if (req.maxTokens) {
-          body.max_tokens = req.maxTokens;
-        }
-
-        const headers: Record<string, string> = {
-          "Content-Type": "application/json",
-        };
-        if (this.apiKey) {
-          headers.Authorization = `Bearer ${this.apiKey}`;
-        }
-
-        return await fetch(`${this.baseUrl}/chat/completions`, {
-          method: "POST",
-          headers,
-          body: JSON.stringify(body),
-          signal,
-        });
-      } finally {
-        cleanup();
+  private async callOpenAiChatStream(model: string, req: ChatJsonRequest): Promise<string> {
+    const startFetch = async (
+      useSchema: boolean,
+      idle: IdleTimeoutController,
+    ): Promise<Response> => {
+      const body: Record<string, unknown> = {
+        model,
+        messages: req.messages,
+        temperature: req.temperature ?? 0.2,
+        stream: true,
+        response_format: useSchema
+          ? {
+              type: "json_schema",
+              json_schema: {
+                name: req.schemaName,
+                strict: true,
+                schema: req.jsonSchema,
+              },
+            }
+          : { type: "json_object" },
+      };
+      if (req.maxTokens) {
+        body.max_tokens = req.maxTokens;
       }
+
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+      };
+      if (this.apiKey) {
+        headers.Authorization = `Bearer ${this.apiKey}`;
+      }
+
+      return fetch(`${this.baseUrl}/chat/completions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal: idle.signal,
+      });
     };
 
-    let res = await makeRequest(true);
-    if (res.status === 400 || res.status === 422) {
-      // json_schema 非対応の OpenAI 互換サーバ向けフォールバック
-      res = await makeRequest(false);
-    }
+    const idle = this.buildIdleSignal(req.signal);
+    const tracker = this.createStreamTracker(req.onStreamProgress);
 
-    if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      throw new Error(
-        `OpenAI互換APIエラー (${res.status} ${res.statusText}, model=${model}): ${text.slice(0, 300)}`,
-      );
-    }
+    try {
+      let res = await startFetch(true, idle);
+      if (res.status === 400 || res.status === 422) {
+        res = await startFetch(false, idle);
+      }
 
-    const json = (await res.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
-    };
-    const content = json.choices?.[0]?.message?.content ?? "";
-    if (!content.trim()) {
-      throw new Error(`ローカルLLM (${model}) から空の応答が返されました。`);
+      if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        throw new Error(
+          `OpenAI互換APIエラー (${res.status} ${res.statusText}, model=${model}): ${text.slice(0, 300)}`,
+        );
+      }
+
+      const contentType = res.headers.get("content-type") ?? "";
+      if (!res.body || contentType.includes("application/json")) {
+        // 非ストリーミング JSON で返却された場合の互換処理
+        const json = (await res.json()) as {
+          choices?: Array<{ message?: { content?: string } }>;
+        };
+        tracker.pushDelta(json.choices?.[0]?.message?.content ?? "");
+        const final = tracker.finish();
+        if (!final.trim()) {
+          throw new Error(`ローカルLLM (${model}) から空の応答が返されました。`);
+        }
+        return final;
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let lineBuf = "";
+
+      const handleSseLine = (line: string) => {
+        const trimmed = line.trim();
+        if (!trimmed || !trimmed.startsWith("data:")) return;
+        const payload = trimmed.slice(5).trim();
+        if (!payload || payload === "[DONE]") return;
+        const parsed = JSON.parse(payload) as {
+          choices?: Array<{
+            delta?: { content?: string };
+            message?: { content?: string };
+          }>;
+        };
+        const delta =
+          parsed.choices?.[0]?.delta?.content ??
+          parsed.choices?.[0]?.message?.content ??
+          "";
+        if (delta) tracker.pushDelta(delta);
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        idle.touch();
+        lineBuf += decoder.decode(value, { stream: true });
+        let nlIdx = lineBuf.indexOf("\n");
+        while (nlIdx >= 0) {
+          const line = lineBuf.slice(0, nlIdx);
+          lineBuf = lineBuf.slice(nlIdx + 1);
+          handleSseLine(line);
+          nlIdx = lineBuf.indexOf("\n");
+        }
+      }
+      lineBuf += decoder.decode();
+      if (lineBuf.trim()) {
+        handleSseLine(lineBuf);
+      }
+
+      const final = tracker.finish();
+      if (!final.trim()) {
+        throw new Error(`ローカルLLM (${model}) から空の応答が返されました。`);
+      }
+      return final;
+    } finally {
+      tracker.stop();
+      idle.cleanup();
     }
-    return content;
   }
 }
