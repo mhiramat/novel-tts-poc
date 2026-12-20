@@ -159,7 +159,7 @@ export class LocalLlmClient {
     this.timeoutMs =
       config?.timeoutMs ?? Number(process.env.LOCAL_LLM_TIMEOUT_MS ?? 300000);
     this.keepAlive = config?.keepAlive ?? process.env.LOCAL_LLM_KEEP_ALIVE ?? "5m";
-    this.numCtx = config?.numCtx ?? Number(process.env.LOCAL_LLM_NUM_CTX ?? 8192);
+    this.numCtx = config?.numCtx ?? Number(process.env.LOCAL_LLM_NUM_CTX ?? 4096);
   }
 
   getPublicConfig(): LocalLlmPublicConfig {
