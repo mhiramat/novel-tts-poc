@@ -63,6 +63,13 @@ npm run build
 | `IRODORI_CODEC_DECODER` | `w768-48k` | デコーダ指定（高速化用） |
 | `IRODORI_PRECISION` | （未指定＝既定int8） | `int8` / `bf16` / `f32` |
 | `IRODORI_THREADS` | （未指定＝自動） | CPUスレッド数 |
+| `IRODORI_MODE` | `worker` | `worker`（常駐高速化） / `say`（都度起動） |
+| `LOCAL_LLM_BACKEND` | `auto` | `ollama` / `openai` / `auto`（`:11434` を Ollama 自動判定） |
+| `LOCAL_LLM_BASE_URL` | `http://127.0.0.1:11434/v1` | ローカルLLM接続先（Ollama / `llama-server` 等） |
+| `LOCAL_LLM_MODEL` | `qwen3:8b` | ローカルLLM前処理の共通既定モデル |
+| `LOCAL_LLM_MODEL_CAST` | （未指定＝既定モデル） | キャスト設計専用モデルの上書き |
+| `LOCAL_LLM_MODEL_SCRIPT` | （未指定＝既定モデル） | 台本注釈専用モデルの上書き |
+| `LOCAL_LLM_THINK` | `false` | Ollama 利用時の thinking 有効化（CPU環境は `false` 推奨） |
 
 ---
 
@@ -81,11 +88,23 @@ npm run build
    - 左パネルで各話者の声を試聴し、イメージと違えば Antigravity に声の再調整を指示できます。
    - 再生ボタンを押すと、現在読み上げ中の文章をハイライト＆自動スクロールしながら連続再生します。
 
-### Webプレイヤー単体で起動確認したい場合
+### ローカルLLMで前処理して動かす場合（Antigravityなしでも完結）
+
+Ollama 等を起動し、推奨モデル（例: `qwen3:8b` や軽量な `qwen3:4b`）を取得しておきます。
 
 ```bash
-npm run dev:web
+ollama pull qwen3:8b
 ```
+
+- **Webプレイヤー単体で操作する**: `npm run dev:web`（または `npm run start:web`）を起動し、ブラウザからURL投入・段階実行・試聴・辞書編集・セグメント演出編集＆単体再合成ができます。
+- **CLIから実行する**:
+  ```bash
+  # 作品取得＋キャスト設計＋台本注釈＋冒頭5件合成
+  npm run preprocess -- "https://www.aozora.gr.jp/cards/000035/files/1567_14913.html"
+  # タスク別モデル指定や全件合成
+  npm run preprocess -- --work aozora_1567_14913 --ep ep_001 --script-model qwen3:4b --all
+  ```
+- **MCPツールから呼ぶ**: Antigravity 経由で `preprocess_episode_local` / `list_reading_suggestions` / `resolve_reading_suggestions` も利用できます。
 
 ---
 
