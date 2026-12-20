@@ -85,6 +85,7 @@ npm run build
    - 例: 「青空文庫の『走れメロス』（`https://www.aozora.gr.jp/cards/000035/files/1567_14913.html`）を取得して、キャスト設計と冒頭5セグメントの読み上げ準備をして」
 2. Antigravity が以下の MCP ツールを順に実行します。
    - `fetch_work` → 青空文庫XHTML・カクヨム・ローカルテキストの取得・ルビ辞書抽出・仮想エピソード分割
+   - `fetch_more_episodes` → カクヨム等の連載作品で未取得の続きエピソードや新着更新分を追加ダウンロード（WebUI左パネルからも話数指定で並行取得可能）
    - `prepare_script_draft` → 本文を決定論的にセグメント分割し、単位正規化・カスタム読み辞書・作品ルビ・`MeCab + UniDic` でよみがな変換済みの省トークン台本ドラフトと読み候補（`readingSuggestions`）を取得（生の全文取得用に `get_episode_text` も利用可）
    - `upsert_reading_dict` / `resolve_reading_suggestions` / `get_reading_dict` / `delete_reading_dict_entries` → 抽出された固有名詞や作者特有の表記ゆれ・TTS誤読語（例：「石工」→「イシク」）を作品・作者・共通辞書へ登録・管理
    - `register_speaker` → 作中属性から `voice-caption` でサンプル音声＆`.voice.gguf` を生成

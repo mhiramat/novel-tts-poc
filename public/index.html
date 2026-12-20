@@ -185,6 +185,13 @@
       cursor: pointer;
       user-select: none;
     }
+    .fetch-more-box {
+      margin: 8px 0 10px;
+      padding: 9px 10px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #fcfbf9;
+    }
     .job-box {
       margin-top: 10px;
       padding: 10px;
@@ -405,10 +412,35 @@
         </h2>
 
         <div class="field">
-          <label for="fetchInput">青空文庫 XHTML URL またはローカルファイルパス</label>
+          <label for="fetchInput">青空文庫 / カクヨム URL またはローカルファイルパス</label>
           <div class="row">
-            <input id="fetchInput" type="text" placeholder="https://www.aozora.gr.jp/cards/.../files/...html" />
+            <input id="fetchInput" type="text" placeholder="https://www.aozora.gr.jp/... または https://kakuyomu.jp/works/..." />
             <button id="fetchBtn" type="button">取得</button>
+          </div>
+        </div>
+
+        <div id="fetchMoreSection" class="fetch-more-box" style="display:none;">
+          <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+            <span style="font-size:11px; font-weight:600; color:var(--muted);">現在の作品の続きをダウンロード</span>
+            <span id="episodeCountBadge" class="badge">0 話取得済み</span>
+          </div>
+          <div class="row">
+            <select id="fetchMoreCountSelect">
+              <option value="1">次の 1 話</option>
+              <option value="5" selected>次の 5 話</option>
+              <option value="10">次の 10 話</option>
+              <option value="20">次の 20 話</option>
+              <option value="0">残り全話</option>
+            </select>
+            <button id="fetchMoreBtn" type="button">続きを取得</button>
+          </div>
+          <div id="fetchMoreProgressBox" class="job-box" style="margin-top:8px;">
+            <div class="job-head">
+              <span id="fetchMorePhaseLabel">続きを取得中</span>
+              <button id="cancelFetchMoreBtn" class="small danger" type="button">中止</button>
+            </div>
+            <div id="fetchMoreMessage" style="margin-top:4px;"></div>
+            <div class="progress-bar"><div id="fetchMoreProgressFill" class="progress-fill"></div></div>
           </div>
         </div>
 
@@ -560,6 +592,11 @@
       segments: [],
       readingDict: { merged: [], scoped: { work: [], author: [], global: [] } },
       readingSuggestions: [],
+      canFetchMore: false,
+      totalEpisodes: 0,
+      totalRemoteEpisodes: null,
+      episodeFetchStatus: null,
+      fetchMoreHideTimer: null,
       currentJob: null,
       editingSegmentId: null,
       editingSpeakerId: null,
@@ -578,6 +615,15 @@
       reloadBtn: document.getElementById("reloadBtn"),
       fetchInput: document.getElementById("fetchInput"),
       fetchBtn: document.getElementById("fetchBtn"),
+      fetchMoreSection: document.getElementById("fetchMoreSection"),
+      episodeCountBadge: document.getElementById("episodeCountBadge"),
+      fetchMoreCountSelect: document.getElementById("fetchMoreCountSelect"),
+      fetchMoreBtn: document.getElementById("fetchMoreBtn"),
+      fetchMoreProgressBox: document.getElementById("fetchMoreProgressBox"),
+      fetchMorePhaseLabel: document.getElementById("fetchMorePhaseLabel"),
+      cancelFetchMoreBtn: document.getElementById("cancelFetchMoreBtn"),
+      fetchMoreMessage: document.getElementById("fetchMoreMessage"),
+      fetchMoreProgressFill: document.getElementById("fetchMoreProgressFill"),
       refreshModelsBtn: document.getElementById("refreshModelsBtn"),
       modelInput: document.getElementById("modelInput"),
       castModelInput: document.getElementById("castModelInput"),
@@ -725,6 +771,83 @@
       els.jobProgressFill.style.width = `${pct}%`;
     }
 
+    function renderFetchMoreSection() {
+      if (!state.workKey || !state.canFetchMore) {
+        els.fetchMoreSection.style.display = "none";
+        return;
+      }
+      els.fetchMoreSection.style.display = "block";
+
+      const fetched = state.totalEpisodes || 0;
+      const remote = state.totalRemoteEpisodes;
+      if (typeof remote === "number" && remote > 0) {
+        if (fetched < remote) {
+          els.episodeCountBadge.textContent = `${fetched} / ${remote} 話取得済み`;
+          els.episodeCountBadge.className = "badge warn";
+          els.fetchMoreBtn.textContent = "続きを取得";
+        } else {
+          els.episodeCountBadge.textContent = `全 ${fetched} 話取得済み`;
+          els.episodeCountBadge.className = "badge live";
+          els.fetchMoreBtn.textContent = "新着確認・取得";
+        }
+      } else {
+        els.episodeCountBadge.textContent = `${fetched} 話取得済み`;
+        els.episodeCountBadge.className = "badge";
+        els.fetchMoreBtn.textContent = "続きを取得";
+      }
+
+      const st = state.episodeFetchStatus;
+      const running = Boolean(st && st.running);
+      els.fetchMoreBtn.disabled = running;
+      els.fetchMoreCountSelect.disabled = running;
+      els.cancelFetchMoreBtn.style.display = running ? "inline-block" : "none";
+
+      if (!st) {
+        els.fetchMoreProgressBox.classList.remove("visible", "error");
+        return;
+      }
+
+      els.fetchMoreProgressBox.classList.add("visible");
+      els.fetchMoreProgressBox.classList.toggle("error", st.phase === "error");
+
+      const phaseMap = {
+        fetching: "続きを取得中",
+        done: "取得完了",
+        cancelled: "中止済み",
+        error: "取得エラー",
+      };
+      els.fetchMorePhaseLabel.textContent = phaseMap[st.phase] || "処理中";
+      els.fetchMoreMessage.textContent = st.message || "";
+
+      let pct = 0;
+      if (st.phase === "done") pct = 100;
+      else if (st.total > 0) pct = Math.min(100, Math.round((st.completed / st.total) * 100));
+      else if (st.running) pct = 15;
+      els.fetchMoreProgressFill.style.width = `${pct}%`;
+    }
+
+    async function refreshWorkEpisodesOnly() {
+      if (!state.workKey) return;
+      const res = await fetch(
+        `/api/works/${encodeURIComponent(state.workKey)}/episodes/${encodeURIComponent(state.episodeId)}`,
+      );
+      if (!res.ok) return;
+      const data = await res.json();
+
+      state.canFetchMore = Boolean(data.canFetchMore);
+      state.totalEpisodes = data.totalEpisodes ?? (data.episodes || []).length;
+      state.totalRemoteEpisodes = data.totalRemoteEpisodes ?? null;
+
+      els.epSelect.innerHTML = (data.episodes || [])
+        .map(
+          (e) =>
+            `<option value="${escapeHtml(e.episodeId)}">${escapeHtml(e.title)}</option>`,
+        )
+        .join("");
+      els.epSelect.value = state.episodeId;
+      renderFetchMoreSection();
+    }
+
     async function loadWorks(keepSelection = true) {
       const data = await apiJson("/api/works");
       state.works = data.works || [];
@@ -749,6 +872,8 @@
 
     async function loadEpisode() {
       if (!state.workKey) {
+        state.canFetchMore = false;
+        renderFetchMoreSection();
         renderJobStatus(state.currentJob);
         return;
       }
@@ -762,6 +887,12 @@
       state.segments = data.segments || [];
       state.readingDict = data.readingDict || { merged: [], scoped: { work: [], author: [], global: [] } };
       state.readingSuggestions = data.readingSuggestions || [];
+      state.canFetchMore = Boolean(data.canFetchMore);
+      state.totalEpisodes = data.totalEpisodes ?? (data.episodes || []).length;
+      state.totalRemoteEpisodes = data.totalRemoteEpisodes ?? null;
+      if (data.episodeFetchStatus || !state.episodeFetchStatus || state.episodeFetchStatus.workKey !== state.workKey) {
+        state.episodeFetchStatus = data.episodeFetchStatus ?? null;
+      }
 
       els.workTitle.textContent = data.title || "無題";
       els.workAuthor.textContent = `${data.author || ""} / ${data.episodeTitle || ""}`;
@@ -774,6 +905,7 @@
         .join("");
       els.epSelect.value = state.episodeId;
 
+      renderFetchMoreSection();
       renderSpeakers();
       renderSuggestions();
       renderReadingDict();
@@ -1230,6 +1362,11 @@
 
     els.workSelect.addEventListener("change", async () => {
       stopPlayback();
+      if (state.fetchMoreHideTimer) {
+        clearTimeout(state.fetchMoreHideTimer);
+        state.fetchMoreHideTimer = null;
+      }
+      state.episodeFetchStatus = null;
       state.workKey = els.workSelect.value;
       state.episodeId = "ep_001";
       state.currentIndex = -1;
@@ -1274,6 +1411,43 @@
         showToast(`取得エラー: ${err.message}`);
       } finally {
         els.fetchBtn.disabled = false;
+      }
+    });
+
+    els.fetchMoreBtn.addEventListener("click", async () => {
+      if (!state.workKey) return;
+      if (state.fetchMoreHideTimer) {
+        clearTimeout(state.fetchMoreHideTimer);
+        state.fetchMoreHideTimer = null;
+      }
+      const count = Number(els.fetchMoreCountSelect.value ?? "5");
+      els.fetchMoreBtn.disabled = true;
+      try {
+        const res = await apiJson(
+          `/api/works/${encodeURIComponent(state.workKey)}/fetch-more`,
+          {
+            method: "POST",
+            body: JSON.stringify({ count }),
+          },
+        );
+        state.episodeFetchStatus = res.episodeFetch;
+        renderFetchMoreSection();
+      } catch (err) {
+        els.fetchMoreBtn.disabled = false;
+        showToast(`続き取得エラー: ${err.message}`);
+      }
+    });
+
+    els.cancelFetchMoreBtn.addEventListener("click", async () => {
+      if (!state.workKey) return;
+      try {
+        await apiJson(
+          `/api/works/${encodeURIComponent(state.workKey)}/fetch-more/cancel`,
+          { method: "POST" },
+        );
+        showToast("続きの取得中止を要求しました");
+      } catch (err) {
+        showToast(`中止失敗: ${err.message}`);
       }
     });
 
@@ -1426,12 +1600,43 @@
             if (!ev.job.running && state.workKey && !state.editingSegmentId && !state.editingSpeakerId) {
               await loadEpisode();
             }
+          } else if (ev.type === "episode_fetch_updated") {
+            const st = ev.status;
+            if (st && st.workKey === state.workKey) {
+              if (state.fetchMoreHideTimer) {
+                clearTimeout(state.fetchMoreHideTimer);
+                state.fetchMoreHideTimer = null;
+              }
+              state.episodeFetchStatus = st;
+              if (typeof st.totalEpisodes === "number") {
+                state.totalEpisodes = st.totalEpisodes;
+              }
+              if (typeof st.totalRemoteEpisodes === "number") {
+                state.totalRemoteEpisodes = st.totalRemoteEpisodes;
+              }
+              renderFetchMoreSection();
+
+              if (!st.running) {
+                showToast(st.message);
+                await refreshWorkEpisodesOnly();
+                if (st.phase === "done" || st.phase === "cancelled") {
+                  state.fetchMoreHideTimer = setTimeout(() => {
+                    if (state.episodeFetchStatus && !state.episodeFetchStatus.running) {
+                      state.episodeFetchStatus = null;
+                      renderFetchMoreSection();
+                    }
+                  }, 3500);
+                }
+              }
+            }
           } else if (ev.type === "work_updated") {
             await loadWorks(true);
             if (!state.workKey) {
               state.workKey = ev.workKey;
               els.workSelect.value = ev.workKey;
               await loadEpisode();
+            } else if (ev.workKey === state.workKey) {
+              await refreshWorkEpisodesOnly();
             }
           } else if (ev.type === "speaker_updated" && ev.workKey === state.workKey) {
             if (!state.editingSpeakerId) await loadEpisode();
