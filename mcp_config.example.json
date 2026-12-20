@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "novel-tts": {
+      "command": "node",
+      "args": [
+        "/ABSOLUTE/PATH/TO/novel-tts-mcp/dist/index.js"
+      ],
+      "env": {
+        "PLAYER_PORT": "3456",
+        "IRODORI_BIN": "irodori-cpu",
+        "IRODORI_MODEL": "irodori-tts-v5-pdd4",
+        "IRODORI_CODEC_DECODER": "w768-48k"
+      }
+    }
+  }
+}

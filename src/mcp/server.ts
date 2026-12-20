@@ -1,0 +1,551 @@
+import path from "node:path";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
+import type { PluginRegistry } from "../plugins/base.js";
+import type { IrodoriClient } from "../tts/irodori.js";
+import type { WorkStore } from "../store.js";
+import type { ScriptSegment, SpeakerProfile } from "../types.js";
+import { applyReadingDict } from "../reading_dict.js";
+
+function jsonResult(data: unknown) {
+  return {
+    content: [
+      {
+        type: "text" as const,
+        text: JSON.stringify(data, null, 2),
+      },
+    ],
+  };
+}
+
+export function createNovelMcpServer(deps: {
+  plugins: PluginRegistry;
+  tts: IrodoriClient;
+  store: WorkStore;
+  playerBaseUrl: string;
+}): McpServer {
+  const server = new McpServer({
+    name: "novel-tts-mcp",
+    version: "0.1.0",
+  });
+
+  // 1. 利用可能な小説ソースプラグイン一覧
+  server.tool("list_sources", "利用可能な小説取得プラグインの一覧を返す", {}, async () => {
+    return jsonResult({ sources: deps.plugins.list() });
+  });
+
+  // 2. ローカル保存済みの作品一覧
+  server.tool("list_works", "ローカルに取得・保存済みの作品一覧を返す", {}, async () => {
+    const works = await deps.store.listWorks();
+    return jsonResult({
+      playerBaseUrl: deps.playerBaseUrl,
+      works,
+    });
+  });
+
+  // 3. 作品取得＆正規化（デフォルト: 青空文庫）
+  server.tool(
+    "fetch_work",
+    "青空文庫のXHTML URLまたはローカルテキストパスから本文を取得・正規化し、ルビ辞書と仮想エピソード一覧を保存して返す",
+    {
+      input: z
+        .string()
+        .min(1)
+        .describe("青空文庫のXHTML URL、または対応プラグインが扱うURL/ファイルパス"),
+      sourceId: z
+        .string()
+        .optional()
+        .describe("プラグインIDを明示指定する場合（省略時はURL/パスから自動判別）"),
+    },
+    async ({ input, sourceId }) => {
+      const plugin = deps.plugins.resolve(input, sourceId);
+      const work = await plugin.fetchWork(input);
+      await deps.store.saveWork(work);
+
+      return jsonResult({
+        workKey: work.workKey,
+        sourceId: work.sourceId,
+        title: work.title,
+        author: work.author,
+        rubyDictCount: work.rubyDict.length,
+        rubyDictSample: work.rubyDict.slice(0, 50),
+        episodes: work.episodes.map((ep) => ({
+          episodeId: ep.episodeId,
+          title: ep.title,
+          charCount: ep.plainText.length,
+        })),
+        playerUrl: `${deps.playerBaseUrl}/?work=${work.workKey}&ep=${work.episodes[0]?.episodeId ?? "ep_001"}`,
+      });
+    },
+  );
+
+  // 4. 解析対象エピソードの本文・ルビ辞書・カスタム読み辞書取得
+  server.tool(
+    "get_episode_text",
+    "指定した作品・エピソードの解析用本文テキスト、作品ルビ辞書、および適用されるカスタム読み辞書(作品/作者/共通)を取得する",
+    {
+      workKey: z.string().min(1),
+      episodeId: z.string().default("ep_001"),
+    },
+    async ({ workKey, episodeId }) => {
+      const work = await deps.store.loadWork(workKey);
+      const ep = work.episodes.find((e) => e.episodeId === episodeId);
+      if (!ep) {
+        throw new Error(`Episode "${episodeId}" not found in work "${workKey}"`);
+      }
+      const readingDict = await deps.store.loadScopedReadingDicts({
+        workKey: work.workKey,
+        author: work.author,
+      });
+      return jsonResult({
+        workKey: work.workKey,
+        title: work.title,
+        author: work.author,
+        episodeId: ep.episodeId,
+        episodeTitle: ep.title,
+        rubyDict: work.rubyDict,
+        readingDict: readingDict.merged,
+        readingDictCounts: {
+          work: readingDict.scoped.work.length,
+          author: readingDict.scoped.author.length,
+          global: readingDict.scoped.global.length,
+        },
+        plainText: ep.plainText,
+      });
+    },
+  );
+
+  // 5. 登録済み話者一覧の取得
+  server.tool(
+    "list_speakers",
+    "指定作品に登録済みの話者モデル一覧を返す",
+    {
+      workKey: z.string().min(1),
+    },
+    async ({ workKey }) => {
+      const speakers = await deps.store.loadSpeakers(workKey);
+      return jsonResult({ workKey, speakers });
+    },
+  );
+
+  // 6. 話者モデルの生成＆登録（voice-caption -> sample.wav -> .voice.gguf）
+  server.tool(
+    "register_speaker",
+    "話者の属性描写(voiceCaption)から irodori-cpu でサンプル音声と .voice.gguf を生成して登録する",
+    {
+      workKey: z.string().min(1),
+      speakerId: z
+        .string()
+        .regex(/^[a-z0-9_-]+$/, "speakerIdは半角小文字英数字・ハイフン・アンダースコアのみ"),
+      name: z.string().min(1).describe("表示名（例: ナレーター、メロス）"),
+      attributes: z.string().min(1).describe("作中から抽出した話者属性の要約"),
+      voiceCaption: z
+        .string()
+        .min(1)
+        .describe("irodori-cpu --voice-caption に渡す声質の説明（日本語）"),
+      defaultInstructions: z
+        .string()
+        .min(1)
+        .describe("基本的な話し方・トーンの指示"),
+      sampleText: z
+        .string()
+        .default("こんにちは。これから物語を読み上げます。")
+        .describe("話者モデル抽出・ブラウザ試聴用のサンプル発話テキスト"),
+    },
+    async (args) => {
+      const voiceDir = deps.store.getVoiceDir(args.workKey);
+      const sampleWavPath = path.join(voiceDir, `${args.speakerId}_sample.wav`);
+      const voiceGgufPath = path.join(voiceDir, `${args.speakerId}.voice.gguf`);
+
+      await deps.tts.createVoiceFromCaption({
+        voiceCaption: args.voiceCaption,
+        defaultInstructions: args.defaultInstructions,
+        sampleText: args.sampleText,
+        sampleWavPath,
+        voiceGgufPath,
+      });
+
+      const speaker: SpeakerProfile = {
+        id: args.speakerId,
+        name: args.name,
+        attributes: args.attributes,
+        voiceCaption: args.voiceCaption,
+        defaultInstructions: args.defaultInstructions,
+        voiceFile: voiceGgufPath,
+        sampleAudioUrl: `/media/${args.workKey}/voices/${args.speakerId}_sample.wav`,
+        updatedAt: new Date().toISOString(),
+      };
+      await deps.store.upsertSpeaker(args.workKey, speaker);
+
+      return jsonResult({
+        status: "ok",
+        speaker,
+        playerUrl: `${deps.playerBaseUrl}/?work=${args.workKey}`,
+      });
+    },
+  );
+
+  // 7. 解析済み台本セグメントの保存
+  server.tool(
+    "save_script_segments",
+    "地の文と会話文に分離・話者特定・感情タグ付与した台本セグメント配列を保存する（既定で作品/作者/共通カスタム読み辞書をttsTextに自動適用）",
+    {
+      workKey: z.string().min(1),
+      episodeId: z.string().min(1),
+      applyReadingDict: z
+        .boolean()
+        .default(true)
+        .describe("保存時にカスタム読み辞書(work > author > global)をttsTextへ自動適用するか"),
+      segments: z
+        .array(
+          z.object({
+            id: z.number().int().positive(),
+            type: z.enum(["narration", "dialogue"]),
+            speakerId: z.string().min(1),
+            displayText: z.string().min(1),
+            ttsText: z.string().min(1),
+            instructions: z.string().optional(),
+            pauseAfterMs: z.number().int().min(0).max(5000).default(300),
+          }),
+        )
+        .min(1),
+    },
+    async ({ workKey, episodeId, applyReadingDict: shouldApplyDict, segments }) => {
+      // 既存音声URLがあればテキスト同一時に引き継ぐ（再合成の手間を軽減）
+      let prevMap = new Map<number, ScriptSegment>();
+      try {
+        const prev = await deps.store.loadScript(workKey, episodeId);
+        prevMap = new Map(prev.map((s) => [s.id, s]));
+      } catch {
+        // 初回保存時は無視
+      }
+
+      const resolvedDict = shouldApplyDict
+        ? (await deps.store.loadScopedReadingDicts({ workKey })).merged
+        : [];
+      const appliedSummary = new Map<
+        string,
+        { surface: string; reading: string; scope: string; count: number }
+      >();
+
+      const merged: ScriptSegment[] = segments.map((seg) => {
+        let finalTtsText = seg.ttsText;
+        if (shouldApplyDict && resolvedDict.length > 0) {
+          const applied = applyReadingDict(finalTtsText, resolvedDict);
+          finalTtsText = applied.text;
+          for (const item of applied.applied) {
+            const existing = appliedSummary.get(item.surface);
+            if (existing) {
+              existing.count += item.count;
+            } else {
+              appliedSummary.set(item.surface, { ...item });
+            }
+          }
+        }
+
+        const old = prevMap.get(seg.id);
+        const canReuseAudio =
+          old?.audioUrl &&
+          old.speakerId === seg.speakerId &&
+          old.ttsText === finalTtsText &&
+          (old.instructions ?? "") === (seg.instructions ?? "");
+        return {
+          ...seg,
+          ttsText: finalTtsText,
+          audioUrl: canReuseAudio ? old.audioUrl : undefined,
+        };
+      });
+
+      await deps.store.saveScript(workKey, episodeId, merged);
+
+      return jsonResult({
+        status: "saved",
+        workKey,
+        episodeId,
+        count: merged.length,
+        appliedReadingDict: [...appliedSummary.values()],
+        playerUrl: `${deps.playerBaseUrl}/?work=${workKey}&ep=${episodeId}`,
+      });
+    },
+  );
+
+  // 8. 台本セグメントの音声合成実行
+  server.tool(
+    "synthesize_segments",
+    "保存済み台本の指定範囲を irodori-cpu で音声合成し、完了ごとにブラウザプレイヤーへリアルタイム通知する",
+    {
+      workKey: z.string().min(1),
+      episodeId: z.string().min(1),
+      fromId: z.number().int().positive().optional().describe("開始セグメントID（省略時は先頭）"),
+      toId: z.number().int().positive().optional().describe("終了セグメントID（省略時は末尾）"),
+      overwrite: z
+        .boolean()
+        .default(false)
+        .describe("すでに音声生成済みのセグメントを再生成するか"),
+    },
+    async ({ workKey, episodeId, fromId, toId, overwrite }) => {
+      const speakers = await deps.store.loadSpeakers(workKey);
+      const speakerMap = new Map(speakers.map((s) => [s.id, s]));
+      const segments = await deps.store.loadScript(workKey, episodeId);
+
+      const targets = segments.filter(
+        (seg) =>
+          (fromId == null || seg.id >= fromId) &&
+          (toId == null || seg.id <= toId) &&
+          (overwrite || !seg.audioUrl),
+      );
+
+      // 合成開始前に全対象セグメントの話者を検証し、worker へ一括ロードする
+      const requiredVoiceFiles: string[] = [];
+      for (const seg of targets) {
+        const speaker = speakerMap.get(seg.speakerId);
+        if (!speaker) {
+          throw new Error(
+            `未登録の speakerId="${seg.speakerId}" (segment ${seg.id})。先に register_speaker を呼んでください。`,
+          );
+        }
+        requiredVoiceFiles.push(speaker.voiceFile);
+      }
+      if (requiredVoiceFiles.length > 0) {
+        await deps.tts.prepareVoices(requiredVoiceFiles);
+      }
+
+      let generated = 0;
+      for (const seg of targets) {
+        const speaker = speakerMap.get(seg.speakerId)!;
+
+        const wavName = `seg_${String(seg.id).padStart(4, "0")}.wav`;
+        const wavPath = path.join(deps.store.getEpisodeDir(workKey, episodeId), wavName);
+
+        await deps.tts.synthesizeSegment({
+          voiceGgufPath: speaker.voiceFile,
+          text: seg.ttsText,
+          instructions: seg.instructions ?? speaker.defaultInstructions,
+          outputWavPath: wavPath,
+        });
+
+        seg.audioUrl = `/media/${workKey}/episodes/${episodeId}/${wavName}`;
+        await deps.store.saveScript(workKey, episodeId, segments, false);
+        deps.store.emitEvent({
+          type: "segment_ready",
+          workKey,
+          episodeId,
+          segmentId: seg.id,
+          audioUrl: seg.audioUrl,
+        });
+        generated++;
+      }
+
+      const readyCount = segments.filter((s) => Boolean(s.audioUrl)).length;
+
+      return jsonResult({
+        status: "completed",
+        workKey,
+        episodeId,
+        generated,
+        readyCount,
+        totalSegments: segments.length,
+        playerUrl: `${deps.playerBaseUrl}/?work=${workKey}&ep=${episodeId}`,
+      });
+    },
+  );
+
+  // 9. ブラウザプレイヤーURLと進捗取得
+  server.tool(
+    "get_player_url",
+    "ローカルWebプレイヤーのURLと音声生成進捗を返す",
+    {
+      workKey: z.string().min(1),
+      episodeId: z.string().default("ep_001"),
+    },
+    async ({ workKey, episodeId }) => {
+      const speakers = await deps.store.loadSpeakers(workKey);
+      let segments: ScriptSegment[] = [];
+      try {
+        segments = await deps.store.loadScript(workKey, episodeId);
+      } catch {
+        // 未作成
+      }
+      return jsonResult({
+        playerUrl: `${deps.playerBaseUrl}/?work=${workKey}&ep=${episodeId}`,
+        speakerCount: speakers.length,
+        totalSegments: segments.length,
+        readySegments: segments.filter((s) => Boolean(s.audioUrl)).length,
+      });
+    },
+  );
+
+  // 10. カスタム読み辞書(作品/作者/共通)の取得
+  server.tool(
+    "get_reading_dict",
+    "指定作品または作者に適用されるカスタム読み辞書（表記ゆれ・特殊な読み・TTS誤読補正）を取得する",
+    {
+      workKey: z.string().min(1).optional().describe("対象作品キー（指定時は作品辞書と作者辞書も自動解決）"),
+      author: z.string().min(1).optional().describe("作者名（workKey省略時に作者辞書を引く場合）"),
+    },
+    async ({ workKey, author }) => {
+      const result = await deps.store.loadScopedReadingDicts({ workKey, author });
+      return jsonResult({
+        workKey: workKey ?? null,
+        author: result.author ?? null,
+        merged: result.merged,
+        scoped: result.scoped,
+      });
+    },
+  );
+
+  // 11. カスタム読み辞書(作品/作者/共通)の登録・更新
+  server.tool(
+    "upsert_reading_dict",
+    "作品ごと・作者ごと・共通の表記ゆれや特殊な読みをカスタム読み辞書へ登録・更新する（難しい漢字の読みはカタカナ表記を推奨）",
+    {
+      scope: z
+        .enum(["work", "author", "global"])
+        .describe("登録先スコープ: work=作品専用, author=作者共通, global=全作品共通"),
+      workKey: z
+        .string()
+        .min(1)
+        .optional()
+        .describe('scope="work" 時は必須。scope="author" 時に指定すると作品メタデータから作者名を自動取得'),
+      author: z
+        .string()
+        .min(1)
+        .optional()
+        .describe('scope="author" 時の作者名（workKeyから自動取得しない場合に指定）'),
+      entries: z
+        .array(
+          z.object({
+            surface: z.string().min(1).describe("原文の表記（例: 間近か, 石工）"),
+            reading: z
+              .string()
+              .min(1)
+              .describe("TTS向けの読み（漢字部分はカタカナ表記推奨。例: マヂカ, イシク）"),
+            note: z.string().optional().describe("補足メモ（例: 太宰治特有の送り仮名表記）"),
+          }),
+        )
+        .min(1),
+    },
+    async ({ scope, workKey, author, entries }) => {
+      let resolvedAuthor = author?.trim() || undefined;
+      if (scope === "author" && !resolvedAuthor) {
+        if (!workKey) {
+          throw new Error('scope="author" の場合は author または workKey を指定してください。');
+        }
+        const work = await deps.store.loadWork(workKey);
+        resolvedAuthor = work.author?.trim();
+        if (!resolvedAuthor) {
+          throw new Error(`作品 "${workKey}" に作者名が設定されていません。author を明示指定してください。`);
+        }
+      }
+      if (scope === "work" && !workKey) {
+        throw new Error('scope="work" の場合は workKey を指定してください。');
+      }
+
+      const updated = await deps.store.upsertReadingDict({
+        scope,
+        workKey,
+        author: resolvedAuthor,
+        entries,
+      });
+
+      return jsonResult({
+        status: "updated",
+        scope,
+        workKey: scope === "work" ? workKey : null,
+        author: scope === "author" ? resolvedAuthor : null,
+        count: updated.length,
+        entries: updated,
+      });
+    },
+  );
+
+  // 12. カスタム読み辞書エントリの削除
+  server.tool(
+    "delete_reading_dict_entries",
+    "カスタム読み辞書(作品/作者/共通)から指定した表記(surface)のエントリを削除する",
+    {
+      scope: z.enum(["work", "author", "global"]),
+      workKey: z.string().min(1).optional(),
+      author: z.string().min(1).optional(),
+      surfaces: z.array(z.string().min(1)).min(1),
+    },
+    async ({ scope, workKey, author, surfaces }) => {
+      let resolvedAuthor = author?.trim() || undefined;
+      if (scope === "author" && !resolvedAuthor) {
+        if (!workKey) {
+          throw new Error('scope="author" の場合は author または workKey を指定してください。');
+        }
+        const work = await deps.store.loadWork(workKey);
+        resolvedAuthor = work.author?.trim();
+      }
+      if (scope === "work" && !workKey) {
+        throw new Error('scope="work" の場合は workKey を指定してください。');
+      }
+
+      const result = await deps.store.deleteReadingDictEntries({
+        scope,
+        workKey,
+        author: resolvedAuthor,
+        surfaces,
+      });
+
+      return jsonResult({
+        status: "deleted",
+        scope,
+        workKey: scope === "work" ? workKey : null,
+        author: scope === "author" ? resolvedAuthor : null,
+        removedCount: result.removedCount,
+        remainingCount: result.entries.length,
+      });
+    },
+  );
+
+  // 13. Antigravity向け 下ごしらえワークフロープロンプト
+  server.prompt(
+    "prepare_novel_reading",
+    "青空文庫などの小説を取得し、話者設計・地の文/会話文分離・感情タグ付与・音声合成までを順に実行するための手順書",
+    {
+      input: z.string().describe("青空文庫のXHTML URL またはローカルファイルパス"),
+      episodeId: z.string().optional().describe("対象エピソードID（既定: ep_001）"),
+      initialSegmentLimit: z
+        .string()
+        .optional()
+        .describe("最初に音声生成するセグメント数（既定: 5）"),
+    },
+    ({ input, episodeId, initialSegmentLimit }) => {
+      const targetEp = episodeId || "ep_001";
+      const limit = initialSegmentLimit || "5";
+      return {
+        messages: [
+          {
+            role: "user",
+            content: {
+              type: "text",
+              text: [
+                `次の作品を読み上げ用に下ごしらえし、ブラウザプレイヤーで再生できる状態にしてください。`,
+                `対象: ${input}`,
+                ``,
+                `### 手順`,
+                `1. fetch_work で作品を取得し、get_episode_text で ${targetEp} の本文、ルビ辞書(rubyDict)、およびカスタム読み辞書(readingDict: 作品/作者/共通)を読み込む。`,
+                `2. ナレーター(speakerId: "narrator")と主要登場人物を抽出し、作中の属性描写（年齢・性別・性格・雰囲気）から声質(voiceCaption)と基本口調(defaultInstructions)を設計して、それぞれ register_speaker で登録する。`,
+                `   - 注意: 実在の人物の声を模倣する指定は行わないこと。`,
+                `3. 本文を「地の文(narration)」と「会話文(dialogue)」に分離し、1〜2文（50〜150文字程度、60秒以内に収まる長さ）のセグメントへ分割する。`,
+                `4. 各会話文の発話者と感情・状態を文脈から特定し、save_script_segments で台本を保存する。`,
+                `   - displayText: 原文（カギ括弧「」などを含む）をそのまま残す。`,
+                `   - ttsText: 会話文のカギ括弧は除き、難読語・古語・同形異音語・表記ゆれのみルビ辞書・カスタム読み辞書・文脈に従って読みを補正する（全文カナ化はしない）。`,
+                `   - カタカナ化ルール: 難しい漢字や誤読しやすい語の読みをよみがなに直す場合、漢字部分はカタカナ表記にする（例: 邪智暴虐→ジャチボウギャク、石工→イシク、間近か→マヂカ、呆れた→アキれた）。`,
+                `   - カスタム辞書登録: 作者特有の表記ゆれ（例: 太宰治の「間近か」→「マヂカ」）や作品固有の読み・TTS誤読語を見つけたら、upsert_reading_dict で author / work / global 辞書へ登録し、再利用できるようにする。`,
+                `   - 演出タグ: 必要な箇所のみ控えめに [笑い] [pause] [soft breathy giggle] [sharp gasp] や部分的な <whisper>…</whisper> を使う。全体のトーン・速さ・感情は instructions フィールドに日本語で記述する。`,
+                `   - pauseAfterMs: 通常は300ms、場面転換や余韻は600〜900ms程度に設定する。`,
+                `5. まず最初の ${limit} セグメントを synthesize_segments(fromId: 1, toId: ${limit}) で音声合成する。`,
+                `6. 最後にブラウザプレイヤーの URL と登録したキャスト一覧を提示し、声の調整や残りセグメントの生成を行うかユーザーに確認する。`,
+              ].join("\n"),
+            },
+          },
+        ],
+      };
+    },
+  );
+
+  return server;
+}

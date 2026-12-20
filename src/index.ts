@@ -1,0 +1,150 @@
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { serve } from "@hono/node-server";
+import { PluginRegistry } from "./plugins/base.js";
+import { AozoraPlugin } from "./plugins/aozora.js";
+import { LocalFilePlugin } from "./plugins/local_file.js";
+import { IrodoriClient } from "./tts/irodori.js";
+import { WorkStore } from "./store.js";
+import { createNovelMcpServer } from "./mcp/server.js";
+import { createWebApp } from "./web/server.js";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PACKAGE_ROOT = path.resolve(__dirname, "..");
+
+const PREFERRED_PORT = Number(process.env.PLAYER_PORT ?? 3456);
+const HOST = process.env.PLAYER_HOST ?? "127.0.0.1";
+const STRICT_PORT =
+  process.env.PLAYER_PORT_STRICT === "1" ||
+  process.env.PLAYER_PORT_STRICT === "true";
+const DATA_DIR = process.env.NOVEL_DATA_DIR
+  ? path.resolve(process.env.NOVEL_DATA_DIR)
+  : path.join(PACKAGE_ROOT, "data");
+const PUBLIC_DIR = path.join(PACKAGE_ROOT, "public");
+
+type WebServer = ReturnType<typeof serve>;
+
+function tryStartWebServer(
+  webApp: ReturnType<typeof createWebApp>,
+  hostname: string,
+  port: number,
+): Promise<{ server: WebServer; port: number }> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const server = serve({ fetch: webApp.fetch, hostname, port }, (info) => {
+      if (settled) return;
+      settled = true;
+      resolve({ server, port: info.port });
+    });
+    server.once("error", (err: NodeJS.ErrnoException) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+  });
+}
+
+async function startWebServerWithFallback(
+  webApp: ReturnType<typeof createWebApp>,
+  hostname: string,
+  preferredPort: number,
+  strictPort: boolean,
+  maxFallbackTries = 20,
+): Promise<{ server: WebServer; port: number; baseUrl: string }> {
+  const candidates: number[] = [preferredPort];
+  if (!strictPort && preferredPort > 0) {
+    for (let offset = 1; offset <= maxFallbackTries; offset++) {
+      candidates.push(preferredPort + offset);
+    }
+    candidates.push(0); // 最終フォールバック: OSが空きポートを自動割当
+  }
+
+  let lastErr: unknown;
+  for (const candidatePort of candidates) {
+    try {
+      const started = await tryStartWebServer(webApp, hostname, candidatePort);
+      started.server.on("error", (err) => {
+        console.error("[novel-tts-mcp] Web Player server error:", err);
+      });
+      const baseUrl = `http://${hostname}:${started.port}`;
+      if (started.port !== preferredPort && preferredPort > 0) {
+        console.error(
+          `[novel-tts-mcp] Port ${preferredPort} is already in use; Web Player fell back to ${baseUrl}`,
+        );
+      }
+      return { server: started.server, port: started.port, baseUrl };
+    } catch (err: unknown) {
+      const e = err as NodeJS.ErrnoException;
+      lastErr = err;
+      if (e.code === "EADDRINUSE" && !strictPort) {
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  throw lastErr instanceof Error
+    ? lastErr
+    : new Error(`Failed to bind Web Player port starting from ${preferredPort}`);
+}
+
+async function main() {
+  const webOnly = process.argv.includes("--web-only");
+
+  const store = new WorkStore(DATA_DIR);
+
+  // デフォルト: 青空文庫プラグイン + 補助: ローカルファイルプラグイン
+  const plugins = new PluginRegistry(new AozoraPlugin());
+  plugins.register(new LocalFilePlugin());
+
+  const tts = new IrodoriClient();
+
+  // 1. ローカルWebプレイヤー起動（MCP stdio通信を壊さないようログは必ず stderr へ）
+  const webApp = createWebApp({ store, publicDir: PUBLIC_DIR });
+  const { server: webServer, baseUrl: playerBaseUrl } =
+    await startWebServerWithFallback(webApp, HOST, PREFERRED_PORT, STRICT_PORT);
+
+  console.error(`[novel-tts-mcp] Web Player running at ${playerBaseUrl}`);
+  console.error(`[novel-tts-mcp] Data directory: ${DATA_DIR}`);
+
+  const cleanup = () => {
+    tts.dispose();
+    try {
+      webServer.close();
+    } catch {
+      // ignore
+    }
+  };
+  process.once("exit", () => tts.dispose());
+  process.once("SIGINT", () => {
+    cleanup();
+    process.exit(0);
+  });
+  process.once("SIGTERM", () => {
+    cleanup();
+    process.exit(0);
+  });
+
+  if (webOnly) {
+    console.error("[novel-tts-mcp] Running in --web-only mode (MCP stdio disabled)");
+    return;
+  }
+
+  // 2. MCPサーバをstdioで起動
+  const mcpServer = createNovelMcpServer({
+    plugins,
+    tts,
+    store,
+    playerBaseUrl,
+  });
+  const transport = new StdioServerTransport();
+  await mcpServer.connect(transport);
+  console.error("[novel-tts-mcp] MCP server connected via stdio");
+}
+
+main().catch((err) => {
+  console.error("[novel-tts-mcp] Fatal error:", err);
+  process.exit(1);
+});
