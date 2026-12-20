@@ -29,7 +29,7 @@ const PreprocessBodySchema = z.object({
   initialSegmentLimit: z.number().int().positive().optional(),
   synthesizeAll: z.boolean().optional(),
   overwriteAudio: z.boolean().optional(),
-  chunkSize: z.number().int().positive().max(30).optional(),
+  chunkSize: z.number().int().positive().max(50).optional(),
   autoApproveWorkDict: z.boolean().optional(),
 });
 

@@ -12,8 +12,17 @@ import type {
   SpeakerProfile,
 } from "../types.js";
 import { designCastWithLocalLlm, type DesignedSpeaker } from "./cast_designer.js";
-import { annotateDraftSegmentsWithLocalLlm } from "./script_annotator.js";
-import { applyRubyEntriesAsKatakana, splitEpisodeIntoDraftSegments } from "./splitter.js";
+import {
+  convertDraftSegmentsReadings,
+  type ConvertedDraftSegment,
+  type ReadingCandidate,
+} from "./reading_converter.js";
+import {
+  annotateDraftSegmentsWithLocalLlm,
+  mergeAnnotationsIntoConvertedSegments,
+  type SparseAnnotationInput,
+} from "./script_annotator.js";
+import { splitEpisodeIntoDraftSegments } from "./splitter.js";
 
 export type ProgressReporter = (update: {
   phase: JobPhase;
@@ -84,6 +93,150 @@ export class NovelPreprocessPipeline {
     const work = await plugin.fetchWork(input);
     await this.deps.store.saveWork(work);
     return work;
+  }
+
+  /**
+   * エピソード本文を決定論的にセグメント分割し、単位正規化・カスタム辞書・ルビ・MeCab+UniDic でよみがな変換する。
+   * LLM を一切使わず数十ミリ秒でドラフトセグメントと読み候補一覧を返す。
+   */
+  async prepareEpisodeDraft(params: {
+    workKey: string;
+    episodeId?: string;
+    persistSuggestions?: boolean;
+  }): Promise<{
+    work: NormalizedWork;
+    episodeId: string;
+    episodeTitle: string;
+    segments: ConvertedDraftSegment[];
+    suggestions: ReadingCandidate[];
+    mecabAvailable: boolean;
+    elapsedMs: number;
+    customDictCount: number;
+  }> {
+    const work = await this.deps.store.loadWork(params.workKey);
+    const episodeId = params.episodeId || work.episodes[0]?.episodeId || "ep_001";
+    const episode = work.episodes.find((e) => e.episodeId === episodeId);
+    if (!episode) {
+      throw new Error(`Episode "${episodeId}" not found in work "${work.workKey}"`);
+    }
+
+    const drafts = splitEpisodeIntoDraftSegments(episode.plainText);
+    const scopedDict = await this.deps.store.loadScopedReadingDicts({
+      workKey: work.workKey,
+      author: work.author,
+    });
+
+    const readingRes = await convertDraftSegmentsReadings({
+      drafts,
+      workRubies: work.rubyDict,
+      customDict: scopedDict.merged,
+    });
+
+    if (params.persistSuggestions && readingRes.suggestions.length > 0) {
+      await this.deps.store.upsertReadingSuggestions(
+        work.workKey,
+        readingRes.suggestions.map((s) => ({
+          ...s,
+          episodeId,
+        })),
+      );
+    }
+
+    return {
+      work,
+      episodeId,
+      episodeTitle: episode.title,
+      segments: readingRes.segments,
+      suggestions: readingRes.suggestions,
+      mecabAvailable: readingRes.mecabAvailable,
+      elapsedMs: readingRes.elapsedMs,
+      customDictCount: scopedDict.merged.length,
+    };
+  }
+
+  /**
+   * 決定論的よみがな変換済みのドラフトに対して、スパースな表現演出パッチのみを適用して台本を保存する。
+   */
+  async applyEpisodeAnnotations(params: {
+    workKey: string;
+    episodeId?: string;
+    patches: SparseAnnotationInput[];
+    allowNarrationSpeakerOverride?: boolean;
+    autoApproveWorkDict?: boolean;
+  }): Promise<{
+    workKey: string;
+    episodeId: string;
+    segments: ScriptSegment[];
+    warnings: string[];
+    readingSuggestions: ReadingDictSuggestion[];
+    mecabAvailable: boolean;
+    conversionElapsedMs: number;
+  }> {
+    const draftRes = await this.prepareEpisodeDraft({
+      workKey: params.workKey,
+      episodeId: params.episodeId,
+      persistSuggestions: false,
+    });
+    const { work, episodeId } = draftRes;
+
+    const speakers = await this.deps.store.loadSpeakers(work.workKey);
+    const prevSegments = await this.deps.store
+      .loadScript(work.workKey, episodeId)
+      .catch(() => []);
+
+    const merged = mergeAnnotationsIntoConvertedSegments({
+      convertedSegments: draftRes.segments,
+      patches: params.patches,
+      speakers,
+      previousSegments: prevSegments,
+      allowNarrationSpeakerOverride: params.allowNarrationSpeakerOverride,
+    });
+
+    if (draftRes.suggestions.length > 0) {
+      if (params.autoApproveWorkDict) {
+        const updatedWorkEntries = await this.deps.store.upsertReadingDict({
+          scope: "work",
+          workKey: work.workKey,
+          entries: draftRes.suggestions.map((s) => ({
+            surface: s.surface,
+            reading: s.reading,
+            note: s.note,
+          })),
+        });
+        const newlyApproved = updatedWorkEntries.map((e) => ({
+          ...e,
+          scope: "work" as const,
+        }));
+        for (const seg of merged.segments) {
+          const next = applyReadingDict(seg.ttsText, newlyApproved).text;
+          if (next !== seg.ttsText) {
+            seg.ttsText = next;
+            seg.audioUrl = undefined;
+          }
+        }
+      } else {
+        await this.deps.store.upsertReadingSuggestions(
+          work.workKey,
+          draftRes.suggestions.map((s) => ({
+            ...s,
+            episodeId,
+          })),
+        );
+      }
+    }
+
+    await this.deps.store.saveScript(work.workKey, episodeId, merged.segments);
+    const readingSuggestions = await this.deps.store.loadReadingSuggestions(work.workKey);
+
+    return {
+      workKey: work.workKey,
+      episodeId,
+      segments: merged.segments,
+      warnings: merged.warnings,
+      readingSuggestions,
+      mecabAvailable: draftRes.mecabAvailable,
+      conversionElapsedMs: draftRes.elapsedMs,
+    };
   }
 
   /**
@@ -408,22 +561,29 @@ export class NovelPreprocessPipeline {
         if (needsLlmScript) {
           throwIfAborted(params.signal);
           const drafts = splitEpisodeIntoDraftSegments(episode.plainText);
+          params.onProgress?.({
+            phase: "script",
+            message: `形態素解析と辞書引きでよみがなを変換中 (${drafts.length} セグメント)...`,
+            completed: 0,
+            total: drafts.length,
+          });
+
           const scopedDict = await this.deps.store.loadScopedReadingDicts({
             workKey: work.workKey,
             author: work.author,
           });
-          const dictSurfaces = scopedDict.merged.map((e) => e.surface);
-          const dictSurfaceSet = new Set(dictSurfaces);
-          const knownRubySurfaces = new Set(work.rubyDict.map((r) => r.surface));
+          const readingRes = await convertDraftSegmentsReadings({
+            drafts,
+            workRubies: work.rubyDict,
+            customDict: scopedDict.merged,
+          });
 
           const annRes = await annotateDraftSegmentsWithLocalLlm({
             llm: this.deps.llm,
             title: work.title,
             author: work.author,
             speakers: combinedSpeakers,
-            drafts,
-            knownDictSurfaces: dictSurfaces,
-            knownRubySurfaces,
+            drafts: readingRes.segments,
             chunkSize: params.chunkSize,
             model: scriptModel,
             signal: params.signal,
@@ -438,106 +598,53 @@ export class NovelPreprocessPipeline {
           modelsUsed.script = annRes.model;
           warnings.push(...annRes.warnings);
 
-          // 既存台本があれば同一内容の音声URLを引き継ぐ
-          let prevMap = new Map<number, ScriptSegment>();
-          try {
-            const prev = await this.deps.store.loadScript(work.workKey, episodeId);
-            prevMap = new Map(prev.map((s) => [s.id, s]));
-          } catch {
-            // 初回
-          }
+          const prevSegments = await this.deps.store
+            .loadScript(work.workKey, episodeId)
+            .catch(() => []);
 
-          const collectedSuggestions: Array<{
-            surface: string;
-            reading: string;
-            suggestedScope: "work" | "author" | "global";
-            note?: string;
-            episodeId: string;
-            segmentIds: number[];
-          }> = [];
-
-          const finalSegments: ScriptSegment[] = drafts.map((draft) => {
-            const ann = annRes.annotations.get(draft.id)!;
-
-            // 1) 青空文庫・インラインルビをカタカナで適用（カスタム読み辞書優先）
-            const combinedRubies = [...draft.inlineRubies, ...work.rubyDict];
-            let ttsText = applyRubyEntriesAsKatakana(
-              draft.baseTtsText,
-              combinedRubies,
-              dictSurfaceSet,
-            );
-
-            // 2) 既存の永続カスタム読み辞書 (work > author > global) を適用
-            if (scopedDict.merged.length > 0) {
-              ttsText = applyReadingDict(ttsText, scopedDict.merged).text;
-            }
-
-            // 3) LLM の読み補正パッチを台本のみへ適用＆未登録語を辞書候補へ収集
-            if (ann.readingPatches.length > 0) {
-              const patchEntries = ann.readingPatches.map((p) => ({
-                surface: p.surface,
-                reading: p.reading,
-                scope: p.suggestedScope,
-                note: p.note,
-              }));
-              ttsText = applyReadingDict(ttsText, patchEntries).text;
-
-              for (const p of ann.readingPatches) {
-                collectedSuggestions.push({
-                  surface: p.surface,
-                  reading: p.reading,
-                  suggestedScope: p.suggestedScope,
-                  note: p.note,
-                  episodeId,
-                  segmentIds: [draft.id],
-                });
-              }
-            }
-
-            // 4) 感情タグがあれば先頭へ付与
-            if (ann.emotionTag && !ttsText.includes(ann.emotionTag)) {
-              ttsText = `${ann.emotionTag}${ttsText}`;
-            }
-
-            const old = prevMap.get(draft.id);
-            const canReuseAudio =
-              old?.audioUrl &&
-              old.speakerId === ann.speakerId &&
-              old.ttsText === ttsText &&
-              (old.instructions ?? "") === (ann.instructions ?? "");
-
-            return {
-              id: draft.id,
-              type: draft.type,
-              speakerId: ann.speakerId,
-              displayText: draft.displayText,
-              ttsText,
-              instructions: ann.instructions,
-              pauseAfterMs: ann.pauseAfterMs,
-              audioUrl: canReuseAudio ? old.audioUrl : undefined,
-            };
+          const merged = mergeAnnotationsIntoConvertedSegments({
+            convertedSegments: readingRes.segments,
+            patches: [...annRes.annotations.values()],
+            speakers: combinedSpeakers,
+            previousSegments: prevSegments,
           });
+          warnings.push(...merged.warnings);
+          const finalSegments = merged.segments;
 
-          await this.deps.store.saveScript(work.workKey, episodeId, finalSegments);
-
-          if (collectedSuggestions.length > 0) {
+          if (readingRes.suggestions.length > 0) {
             if (params.autoApproveWorkDict) {
-              await this.deps.store.upsertReadingDict({
+              const updatedWorkEntries = await this.deps.store.upsertReadingDict({
                 scope: "work",
                 workKey: work.workKey,
-                entries: collectedSuggestions.map((s) => ({
+                entries: readingRes.suggestions.map((s) => ({
                   surface: s.surface,
                   reading: s.reading,
                   note: s.note,
                 })),
               });
+              const newlyApproved = updatedWorkEntries.map((e) => ({
+                ...e,
+                scope: "work" as const,
+              }));
+              for (const seg of finalSegments) {
+                const next = applyReadingDict(seg.ttsText, newlyApproved).text;
+                if (next !== seg.ttsText) {
+                  seg.ttsText = next;
+                  seg.audioUrl = undefined;
+                }
+              }
             } else {
               await this.deps.store.upsertReadingSuggestions(
                 work.workKey,
-                collectedSuggestions,
+                readingRes.suggestions.map((s) => ({
+                  ...s,
+                  episodeId,
+                })),
               );
             }
           }
+
+          await this.deps.store.saveScript(work.workKey, episodeId, finalSegments);
         }
       } finally {
         // LLM フェーズ終了後は必ず RAM を解放してから TTS へ渡す

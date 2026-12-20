@@ -33,8 +33,8 @@ function printHelp(): void {
   --model <name>            共通ローカルLLMモデル名（例: qwen3:8b）
   --cast-model <name>       キャスト設計用モデル名
   --script-model <name>     台本注釈用モデル名
-  --chunk-size <N>          台本注釈の1チャンクあたりのセグメント数（既定: 10）
-  --approve-work-dict       LLMの読み提案を自動で作品辞書(work)へ登録する
+  --chunk-size <N>          台本演出注釈の1チャンクあたりのセグメント数（既定: 20）
+  --approve-work-dict       形態素解析で抽出された読み候補を自動で作品辞書(work)へ登録する
   --source <sourceId>       小説ソースプラグインを明示指定
   -h, --help                このヘルプを表示
 `);
