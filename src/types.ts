@@ -57,6 +57,8 @@ export interface EpisodeChunk {
   title: string;
   rawHtml: string;
   plainText: string;
+  sourceEpisodeId?: string;
+  sourceUrl?: string;
 }
 
 export interface NormalizedWork {
@@ -66,8 +68,24 @@ export interface NormalizedWork {
   title: string;
   author: string;
   fetchedAt: string;
+  totalRemoteEpisodes?: number;
   rubyDict: RubyEntry[];
   episodes: EpisodeChunk[];
+}
+
+export interface EpisodeFetchStatus {
+  workKey: string;
+  running: boolean;
+  phase: "fetching" | "done" | "cancelled" | "error";
+  completed: number;
+  total: number;
+  addedCount: number;
+  totalEpisodes: number;
+  totalRemoteEpisodes?: number;
+  message: string;
+  startedAt: string;
+  updatedAt: string;
+  error?: string;
 }
 
 export interface SpeakerProfile {
@@ -111,6 +129,10 @@ export type PlayerEvent =
   | {
       type: "job_updated";
       job: JobStatus;
+    }
+  | {
+      type: "episode_fetch_updated";
+      status: EpisodeFetchStatus;
     }
   | {
       type: "segment_ready";

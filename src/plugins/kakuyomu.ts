@@ -1,5 +1,9 @@
 import * as cheerio from "cheerio";
-import type { NovelSourcePlugin } from "./base.js";
+import type {
+  FetchMoreEpisodesParams,
+  FetchMoreEpisodesResult,
+  NovelSourcePlugin,
+} from "./base.js";
 import type { EpisodeChunk, NormalizedWork, RubyEntry } from "../types.js";
 
 const DEFAULT_MAX_EPISODES = 5;
@@ -20,8 +24,29 @@ interface ParsedEpisodePage {
   rubyDict: RubyEntry[];
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(
+      signal.reason instanceof Error ? signal.reason : new Error("取得がキャンセルされました"),
+    );
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(
+        signal?.reason instanceof Error
+          ? signal.reason
+          : new Error("取得がキャンセルされました"),
+      );
+    };
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
 }
 
 function parseKakuyomuUrl(input: string): { workId: string; episodeId?: string } | null {
@@ -32,13 +57,14 @@ function parseKakuyomuUrl(input: string): { workId: string; episodeId?: string }
   return { workId: m[1], episodeId: m[2] };
 }
 
-async function fetchHtml(url: string): Promise<string> {
+async function fetchHtml(url: string, signal?: AbortSignal): Promise<string> {
   const res = await fetch(url, {
     headers: {
       "User-Agent": USER_AGENT,
       Accept: "text/html,application/xhtml+xml",
       "Accept-Language": "ja,en;q=0.8",
     },
+    signal,
   });
   if (!res.ok) {
     throw new Error(`Failed to fetch Kakuyomu page (${res.status} ${res.statusText}): ${url}`);
@@ -254,13 +280,17 @@ export class KakuyomuPlugin implements NovelSourcePlugin {
     return parseKakuyomuUrl(input) !== null;
   }
 
+  canFetchMore(work: NormalizedWork): boolean {
+    return work.sourceId === this.id && parseKakuyomuUrl(work.sourceUrl) !== null;
+  }
+
   async fetchWork(url: string): Promise<NormalizedWork> {
     const parsed = parseKakuyomuUrl(url);
     if (!parsed) {
       throw new Error(`Invalid Kakuyomu URL: ${url}`);
     }
 
-    // 1. 個別エピソードURLの場合はその1話のみ取得
+    // 1. 個別エピソードURLの場合はその1話のみ取得（後から続き取得も可能）
     if (parsed.episodeId) {
       const epUrl = `https://kakuyomu.jp/works/${parsed.workId}/episodes/${parsed.episodeId}`;
       const epHtml = await fetchHtml(epUrl);
@@ -280,6 +310,8 @@ export class KakuyomuPlugin implements NovelSourcePlugin {
             title: epData.episodeTitle,
             rawHtml: epData.rawHtml,
             plainText: epData.plainText,
+            sourceEpisodeId: parsed.episodeId,
+            sourceUrl: epUrl,
           },
         ],
       };
@@ -314,6 +346,8 @@ export class KakuyomuPlugin implements NovelSourcePlugin {
         title: epData.episodeTitle || ref.title,
         rawHtml: epData.rawHtml,
         plainText: epData.plainText,
+        sourceEpisodeId: ref.id,
+        sourceUrl: epUrl,
       });
     }
 
@@ -329,8 +363,200 @@ export class KakuyomuPlugin implements NovelSourcePlugin {
       title: toc.title,
       author: toc.author,
       fetchedAt: new Date().toISOString(),
+      totalRemoteEpisodes: toc.episodes.length,
       rubyDict,
       episodes,
+    };
+  }
+
+  /**
+   * 既存作品の目次(TOC)を再取得し、未取得の続きエピソード（または連載の新着エピソード）を順次ダウンロードして追記する。
+   * 途中キャンセル時も、それまでに取得完了したエピソードは破棄せず保存用データへ反映する。
+   */
+  async fetchMoreEpisodes(params: FetchMoreEpisodesParams): Promise<FetchMoreEpisodesResult> {
+    const parsed = parseKakuyomuUrl(params.work.sourceUrl);
+    if (!parsed) {
+      throw new Error(`カクヨムURLを解釈できませんでした: ${params.work.sourceUrl}`);
+    }
+
+    params.onProgress?.({
+      completed: 0,
+      total: 1,
+      addedCount: 0,
+      message: "カクヨムの目次ページからエピソード一覧を確認中...",
+    });
+
+    const workUrl = `https://kakuyomu.jp/works/${parsed.workId}`;
+    const workHtml = await fetchHtml(workUrl, params.signal);
+    const toc = parseWorkToc(workHtml, parsed.workId);
+
+    // 既存エピソード配列を複製し、旧データで sourceEpisodeId が未設定のものは目次から後方互換補完する
+    const existingEpisodes: EpisodeChunk[] = params.work.episodes.map((ep) => ({ ...ep }));
+    const knownSourceIds = new Set<string>();
+    for (const ep of existingEpisodes) {
+      if (ep.sourceEpisodeId) {
+        knownSourceIds.add(ep.sourceEpisodeId);
+      }
+    }
+
+    for (let i = 0; i < existingEpisodes.length; i++) {
+      const ep = existingEpisodes[i];
+      if (ep.sourceEpisodeId) continue;
+
+      if (parsed.episodeId && i === 0 && !knownSourceIds.has(parsed.episodeId)) {
+        ep.sourceEpisodeId = parsed.episodeId;
+        ep.sourceUrl = `https://kakuyomu.jp/works/${parsed.workId}/episodes/${parsed.episodeId}`;
+        knownSourceIds.add(parsed.episodeId);
+        continue;
+      }
+
+      // 1) 同インデックスかつタイトル一致、2) TOC全体で未割当タイトル一致、3) 同インデックス未割当 の順で照合
+      const normTitle = ep.title.trim();
+      let matchedRef: KakuyomuEpisodeRef | undefined;
+      const sameIdxRef = toc.episodes[i];
+      if (
+        sameIdxRef &&
+        !knownSourceIds.has(sameIdxRef.id) &&
+        sameIdxRef.title.trim() === normTitle
+      ) {
+        matchedRef = sameIdxRef;
+      } else {
+        matchedRef = toc.episodes.find(
+          (r) => !knownSourceIds.has(r.id) && r.title.trim() === normTitle,
+        );
+      }
+      if (!matchedRef && sameIdxRef && !knownSourceIds.has(sameIdxRef.id)) {
+        matchedRef = sameIdxRef;
+      }
+
+      if (matchedRef) {
+        ep.sourceEpisodeId = matchedRef.id;
+        ep.sourceUrl = `https://kakuyomu.jp/works/${parsed.workId}/episodes/${matchedRef.id}`;
+        knownSourceIds.add(matchedRef.id);
+      }
+    }
+
+    // 個別エピソードURLから始めた作品はその開始話以降の目次を対象とし、作品URLなら目次全体から未取得分を対象とする
+    let searchStartIdx = 0;
+    if (parsed.episodeId) {
+      const anchorIdx = toc.episodes.findIndex((r) => r.id === parsed.episodeId);
+      if (anchorIdx >= 0) {
+        searchStartIdx = anchorIdx + 1;
+      }
+    }
+
+    const availableScopeRefs = toc.episodes.slice(searchStartIdx);
+    const pendingRefs = availableScopeRefs.filter((r) => !knownSourceIds.has(r.id));
+    const totalRemoteEpisodes = parsed.episodeId
+      ? existingEpisodes.length + pendingRefs.length
+      : toc.episodes.length;
+
+    if (pendingRefs.length === 0) {
+      const updatedWork: NormalizedWork = {
+        ...params.work,
+        title: toc.title || params.work.title,
+        author: toc.author || params.work.author,
+        totalRemoteEpisodes,
+        episodes: existingEpisodes,
+      };
+      return {
+        updatedWork,
+        addedEpisodes: [],
+        totalRemoteEpisodes,
+        remainingEpisodes: 0,
+        cancelled: false,
+      };
+    }
+
+    const requestedLimit =
+      params.count && Number.isFinite(params.count) && params.count > 0
+        ? Math.trunc(params.count)
+        : pendingRefs.length;
+    const targetRefs = pendingRefs.slice(0, requestedLimit);
+
+    let maxEpNum = 0;
+    for (const ep of existingEpisodes) {
+      const m = ep.episodeId.match(/^ep_(\d+)$/);
+      if (m) {
+        maxEpNum = Math.max(maxEpNum, Number(m[1]));
+      }
+    }
+    if (maxEpNum < existingEpisodes.length) {
+      maxEpNum = existingEpisodes.length;
+    }
+
+    const rubyMap = new Map<string, string>(
+      params.work.rubyDict.map((r) => [r.surface, r.reading]),
+    );
+    const addedEpisodes: EpisodeChunk[] = [];
+    let cancelled = false;
+
+    for (let i = 0; i < targetRefs.length; i++) {
+      const ref = targetRefs[i];
+      params.onProgress?.({
+        completed: i,
+        total: targetRefs.length,
+        addedCount: addedEpisodes.length,
+        episodeTitle: ref.title,
+        message: `続きを取得中 (${i + 1}/${targetRefs.length}): ${ref.title}`,
+      });
+
+      try {
+        await sleep(i === 0 ? Math.min(400, this.fetchDelayMs) : this.fetchDelayMs, params.signal);
+        const epUrl = `https://kakuyomu.jp/works/${parsed.workId}/episodes/${ref.id}`;
+        const epHtml = await fetchHtml(epUrl, params.signal);
+        const epData = parseEpisodeHtml(epHtml);
+
+        for (const r of epData.rubyDict) {
+          if (!rubyMap.has(r.surface)) {
+            rubyMap.set(r.surface, r.reading);
+          }
+        }
+
+        const nextEpId = `ep_${String(maxEpNum + addedEpisodes.length + 1).padStart(3, "0")}`;
+        addedEpisodes.push({
+          episodeId: nextEpId,
+          title: epData.episodeTitle || ref.title,
+          rawHtml: epData.rawHtml,
+          plainText: epData.plainText,
+          sourceEpisodeId: ref.id,
+          sourceUrl: epUrl,
+        });
+        knownSourceIds.add(ref.id);
+      } catch (err) {
+        if (params.signal?.aborted) {
+          cancelled = true;
+          break;
+        }
+        throw err;
+      }
+    }
+
+    const finalEpisodes = [...existingEpisodes, ...addedEpisodes];
+    const remainingEpisodes = availableScopeRefs.filter((r) => !knownSourceIds.has(r.id)).length;
+    const mergedRubyDict: RubyEntry[] = [...rubyMap.entries()].map(([surface, reading]) => ({
+      surface,
+      reading,
+    }));
+
+    const updatedWork: NormalizedWork = {
+      ...params.work,
+      title: toc.title || params.work.title,
+      author: toc.author || params.work.author,
+      fetchedAt: addedEpisodes.length > 0 ? new Date().toISOString() : params.work.fetchedAt,
+      totalRemoteEpisodes: parsed.episodeId
+        ? finalEpisodes.length + remainingEpisodes
+        : toc.episodes.length,
+      rubyDict: mergedRubyDict,
+      episodes: finalEpisodes,
+    };
+
+    return {
+      updatedWork,
+      addedEpisodes,
+      totalRemoteEpisodes: updatedWork.totalRemoteEpisodes ?? finalEpisodes.length,
+      remainingEpisodes,
+      cancelled,
     };
   }
 }
