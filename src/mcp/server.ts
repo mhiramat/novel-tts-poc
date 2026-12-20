@@ -10,6 +10,13 @@ import type { IrodoriClient } from "../tts/irodori.js";
 import type { WorkStore } from "../store.js";
 import type { ScriptSegment, SpeakerProfile } from "../types.js";
 import { applyReadingDict } from "../reading_dict.js";
+import { convertDraftSegmentsReadings } from "../preprocess/reading_converter.js";
+import {
+  ALLOWED_INLINE_TAGS_LIST,
+  mergeAnnotationsIntoConvertedSegments,
+  type SparseAnnotationInput,
+} from "../preprocess/script_annotator.js";
+import { splitEpisodeIntoDraftSegments } from "../preprocess/splitter.js";
 
 function jsonResult(data: unknown) {
   return {
@@ -122,6 +129,100 @@ export function createNovelMcpServer(deps: {
     },
   );
 
+  // 4.5. 省トークン台本ドラフト取得（決定論的分割 ＋ ルビ・カスタム辞書・MeCab+UniDic よみがな変換済み）
+  server.tool(
+    "prepare_script_draft",
+    "エピソード本文を決定論的にセグメント分割し、単位正規化・カスタム辞書・ルビ・MeCab+UniDicでよみがな変換済みの省トークン台本ドラフトと読み候補一覧を返す（台本化時はget_episode_textの代わりに推奨）",
+    {
+      workKey: z.string().min(1),
+      episodeId: z.string().default("ep_001"),
+      fromId: z.number().int().positive().optional().describe("取得開始セグメントID（省略時は先頭）"),
+      toId: z.number().int().positive().optional().describe("取得終了セグメントID（省略時は末尾）"),
+      includeTtsText: z
+        .boolean()
+        .default(false)
+        .describe("変換後のttsTextも全件返すか（既定falseでコンパクトな行形式のみ返し入力トークンを節約）"),
+    },
+    async ({ workKey, episodeId, fromId, toId, includeTtsText }) => {
+      const work = await deps.store.loadWork(workKey);
+      const ep = work.episodes.find((e) => e.episodeId === episodeId);
+      if (!ep) {
+        throw new Error(`Episode "${episodeId}" not found in work "${workKey}"`);
+      }
+
+      const drafts = splitEpisodeIntoDraftSegments(ep.plainText);
+      const readingDict = await deps.store.loadScopedReadingDicts({
+        workKey: work.workKey,
+        author: work.author,
+      });
+      const readingRes = await convertDraftSegmentsReadings({
+        drafts,
+        workRubies: work.rubyDict,
+        customDict: readingDict.merged,
+      });
+
+      if (readingRes.suggestions.length > 0) {
+        await deps.store.upsertReadingSuggestions(
+          work.workKey,
+          readingRes.suggestions.map((s) => ({
+            ...s,
+            episodeId: ep.episodeId,
+          })),
+        );
+      }
+
+      const speakers = await deps.store.loadSpeakers(work.workKey);
+      const filtered = readingRes.segments.filter(
+        (s) => (fromId == null || s.id >= fromId) && (toId == null || s.id <= toId),
+      );
+      const convertedCount = readingRes.segments.filter(
+        (s) => s.ttsText !== s.baseTtsText,
+      ).length;
+
+      return jsonResult({
+        workKey: work.workKey,
+        title: work.title,
+        author: work.author,
+        episodeId: ep.episodeId,
+        episodeTitle: ep.title,
+        mecabAvailable: readingRes.mecabAvailable,
+        conversionElapsedMs: readingRes.elapsedMs,
+        totalSegments: readingRes.segments.length,
+        dialogueSegments: readingRes.segments.filter((s) => s.type === "dialogue").length,
+        convertedSegments: convertedCount,
+        appliedDictCounts: {
+          rubyDict: work.rubyDict.length,
+          work: readingDict.scoped.work.length,
+          author: readingDict.scoped.author.length,
+          global: readingDict.scoped.global.length,
+        },
+        registeredSpeakers: speakers.map((s) => ({
+          id: s.id,
+          name: s.name,
+          attributes: s.attributes,
+          defaultInstructions: s.defaultInstructions,
+        })),
+        readingSuggestions: readingRes.suggestions,
+        ...(includeTtsText
+          ? {
+              segments: filtered.map((s) => ({
+                id: s.id,
+                type: s.type,
+                isParagraphEnd: s.isParagraphEnd,
+                displayText: s.displayText,
+                ttsText: s.ttsText,
+              })),
+            }
+          : {
+              draftLines: filtered.map(
+                (s) =>
+                  `#${s.id} [${s.type}${s.isParagraphEnd ? "/段落末" : ""}] ${s.displayText}`,
+              ),
+            }),
+      });
+    },
+  );
+
   // 5. 登録済み話者一覧の取得
   server.tool(
     "list_speakers",
@@ -193,10 +294,186 @@ export function createNovelMcpServer(deps: {
     },
   );
 
-  // 7. 解析済み台本セグメントの保存
+  // 7. 表現演出パッチのみによる省トークン台本保存（推奨）
+  server.tool(
+    "apply_script_annotations",
+    "prepare_script_draftのセグメントIDに対し、発話者・演技指示・間・感情タグの演出パッチのみを適用して台本を保存する（本文・よみがなの再出力不要。よみがなはMeCab+UniDicと辞書で自動変換）",
+    {
+      workKey: z.string().min(1),
+      episodeId: z.string().default("ep_001"),
+      mergeWithExisting: z
+        .boolean()
+        .default(false)
+        .describe("既存保存済み台本の演出を引き継ぎつつ指定IDのみ部分更新するか（長編の分割注釈や部分修正用）"),
+      allowNarrationSpeakerOverride: z
+        .boolean()
+        .default(false)
+        .describe("一人称独白などで地の文(narration)にもnarrator以外のspeakerIdを許可するか"),
+      autoApproveSuggestions: z
+        .boolean()
+        .default(false)
+        .describe("MeCabが抽出した固有名詞等の読み候補を自動で作品辞書(work)へ承認・適用するか"),
+      annotations: z
+        .array(
+          z.object({
+            id: z.number().int().positive().describe("セグメントID"),
+            speakerId: z
+              .string()
+              .min(1)
+              .optional()
+              .describe("会話文(dialogue)の発話者ID。地の文は省略で自動narrator"),
+            instructions: z
+              .string()
+              .optional()
+              .describe("感情・トーン・話速の短い演出指示（省略時は話者のdefaultInstructions）"),
+            pauseAfterMs: z
+              .number()
+              .int()
+              .min(0)
+              .max(5000)
+              .optional()
+              .describe("セグメント後の無音(ms)。省略時は自動(通常300/余韻500/段落末600)"),
+            emotionTag: z
+              .enum(ALLOWED_INLINE_TAGS_LIST)
+              .optional()
+              .describe("先頭に付与するインライン感情タグ（必要な箇所のみ）"),
+            ttsTextOverride: z
+              .string()
+              .min(1)
+              .optional()
+              .describe("例外的にこのセグメントの読みテキストを直接上書きする場合のみ指定（通常は省略）"),
+          }),
+        )
+        .default([]),
+    },
+    async ({
+      workKey,
+      episodeId,
+      mergeWithExisting,
+      allowNarrationSpeakerOverride,
+      autoApproveSuggestions,
+      annotations,
+    }) => {
+      const work = await deps.store.loadWork(workKey);
+      const ep = work.episodes.find((e) => e.episodeId === episodeId);
+      if (!ep) {
+        throw new Error(`Episode "${episodeId}" not found in work "${workKey}"`);
+      }
+
+      const speakers = await deps.store.loadSpeakers(work.workKey);
+      if (speakers.length === 0) {
+        throw new Error("登録済み話者が存在しません。先に register_speaker で話者を登録してください。");
+      }
+
+      const drafts = splitEpisodeIntoDraftSegments(ep.plainText);
+      const readingDict = await deps.store.loadScopedReadingDicts({
+        workKey: work.workKey,
+        author: work.author,
+      });
+      const readingRes = await convertDraftSegmentsReadings({
+        drafts,
+        workRubies: work.rubyDict,
+        customDict: readingDict.merged,
+      });
+
+      const prevSegments = await deps.store
+        .loadScript(work.workKey, episodeId)
+        .catch(() => []);
+
+      const patchMap = new Map<number, SparseAnnotationInput>();
+      if (mergeWithExisting && prevSegments.length > 0) {
+        for (const prev of prevSegments) {
+          let inheritedTag: string | undefined;
+          for (const tag of ALLOWED_INLINE_TAGS_LIST) {
+            if (prev.ttsText.startsWith(tag)) {
+              inheritedTag = tag;
+              break;
+            }
+          }
+          patchMap.set(prev.id, {
+            id: prev.id,
+            speakerId: prev.speakerId,
+            instructions: prev.instructions,
+            pauseAfterMs: prev.pauseAfterMs,
+            emotionTag: inheritedTag,
+          });
+        }
+      }
+      for (const ann of annotations) {
+        const base = patchMap.get(ann.id);
+        patchMap.set(ann.id, {
+          id: ann.id,
+          speakerId: ann.speakerId ?? base?.speakerId,
+          instructions: ann.instructions ?? base?.instructions,
+          pauseAfterMs: ann.pauseAfterMs ?? base?.pauseAfterMs,
+          emotionTag: ann.emotionTag ?? base?.emotionTag,
+          ttsTextOverride: ann.ttsTextOverride,
+        });
+      }
+
+      const merged = mergeAnnotationsIntoConvertedSegments({
+        convertedSegments: readingRes.segments,
+        patches: [...patchMap.values()],
+        speakers,
+        previousSegments: prevSegments,
+        allowNarrationSpeakerOverride,
+      });
+
+      if (readingRes.suggestions.length > 0) {
+        if (autoApproveSuggestions) {
+          const updatedWorkEntries = await deps.store.upsertReadingDict({
+            scope: "work",
+            workKey: work.workKey,
+            entries: readingRes.suggestions.map((s) => ({
+              surface: s.surface,
+              reading: s.reading,
+              note: s.note,
+            })),
+          });
+          const newlyApproved = updatedWorkEntries.map((e) => ({
+            ...e,
+            scope: "work" as const,
+          }));
+          for (const seg of merged.segments) {
+            const next = applyReadingDict(seg.ttsText, newlyApproved).text;
+            if (next !== seg.ttsText) {
+              seg.ttsText = next;
+              seg.audioUrl = undefined;
+            }
+          }
+        } else {
+          await deps.store.upsertReadingSuggestions(
+            work.workKey,
+            readingRes.suggestions.map((s) => ({
+              ...s,
+              episodeId: ep.episodeId,
+            })),
+          );
+        }
+      }
+
+      await deps.store.saveScript(work.workKey, episodeId, merged.segments);
+      const pendingSuggestions = await deps.store.loadReadingSuggestions(work.workKey);
+
+      return jsonResult({
+        status: "saved",
+        workKey: work.workKey,
+        episodeId: ep.episodeId,
+        totalSegments: merged.segments.length,
+        patchedCount: annotations.length,
+        mecabAvailable: readingRes.mecabAvailable,
+        conversionElapsedMs: readingRes.elapsedMs,
+        warnings: merged.warnings,
+        pendingReadingSuggestionsCount: pendingSuggestions.length,
+        playerUrl: `${deps.playerBaseUrl}/?work=${work.workKey}&ep=${ep.episodeId}`,
+      });
+    },
+  );
+
+  // 7.5. 解析済み台本セグメントのフル保存（直接編集・後方互換用）
   server.tool(
     "save_script_segments",
-    "地の文と会話文に分離・話者特定・感情タグ付与した台本セグメント配列を保存する（既定で作品/作者/共通カスタム読み辞書をttsTextに自動適用）",
+    "台本セグメント配列(displayText/ttsText全文を含む)を直接保存する。通常の台本化では省トークンな prepare_script_draft + apply_script_annotations の使用を推奨",
     {
       workKey: z.string().min(1),
       episodeId: z.string().min(1),
@@ -686,18 +963,15 @@ export function createNovelMcpServer(deps: {
                 `次の作品を読み上げ用に下ごしらえし、ブラウザプレイヤーで再生できる状態にしてください。`,
                 `対象: ${input}`,
                 ``,
-                `### 手順`,
-                `1. fetch_work で作品を取得し、get_episode_text で ${targetEp} の本文、ルビ辞書(rubyDict)、およびカスタム読み辞書(readingDict: 作品/作者/共通)を読み込む。`,
-                `2. ナレーター(speakerId: "narrator")と主要登場人物を抽出し、作中の属性描写（年齢・性別・性格・雰囲気）から声質(voiceCaption)と基本口調(defaultInstructions)を設計して、それぞれ register_speaker で登録する。`,
+                `### 手順（省トークン・高速フロー）`,
+                `1. fetch_work で作品を取得し、prepare_script_draft(episodeId: "${targetEp}") で分割・よみがな変換（MeCab+UniDic＋ルビ＋カスタム辞書）済みの番号付きドラフトと読み候補(readingSuggestions)を取得する。`,
+                `2. readingSuggestions（人名固有名詞や多読語など）を確認し、作品固有の読みや表記ゆれ補正が必要であれば upsert_reading_dict（または resolve_reading_suggestions）で work / author / global 辞書へ登録する。`,
+                `3. ナレーター(speakerId: "narrator")と主要登場人物を抽出し、作中の属性描写（年齢・性別・性格・雰囲気）から声質(voiceCaption)と基本口調(defaultInstructions)を設計して、それぞれ register_speaker で登録する。`,
                 `   - 注意: 実在の人物の声を模倣する指定は行わないこと。`,
-                `3. 本文を「地の文(narration)」と「会話文(dialogue)」に分離し、1〜2文（50〜150文字程度、60秒以内に収まる長さ）のセグメントへ分割する。`,
-                `4. 各会話文の発話者と感情・状態を文脈から特定し、save_script_segments で台本を保存する。`,
-                `   - displayText: 原文（カギ括弧「」などを含む）をそのまま残す。`,
-                `   - ttsText: 会話文のカギ括弧は除き、難読語・古語・同形異音語・表記ゆれのみルビ辞書・カスタム読み辞書・文脈に従って読みを補正する（全文カナ化はしない）。`,
-                `   - カタカナ化ルール: 難しい漢字や誤読しやすい語の読みをよみがなに直す場合、漢字部分はカタカナ表記にする（例: 邪智暴虐→ジャチボウギャク、石工→イシク、間近か→マヂカ、呆れた→アキれた）。`,
-                `   - カスタム辞書登録: 作者特有の表記ゆれ（例: 太宰治の「間近か」→「マヂカ」）や作品固有の読み・TTS誤読語を見つけたら、upsert_reading_dict で author / work / global 辞書へ登録し、再利用できるようにする。`,
-                `   - 演出タグ: 必要な箇所のみ控えめに [笑い] [pause] [soft breathy giggle] [sharp gasp] や部分的な <whisper>…</whisper> を使う。全体のトーン・速さ・感情は instructions フィールドに日本語で記述する。`,
-                `   - pauseAfterMs: 通常は300ms、場面転換や余韻は600〜900ms程度に設定する。`,
+                `4. 文脈から表現演出のみを決定し、apply_script_annotations で台本を保存する（本文 displayText / ttsText の再出力は不要）。`,
+                `   - type="dialogue"（会話文）は全件、発話者の speakerId と短い instructions（感情・トーン・話速）を指定する。`,
+                `   - type="narration"（地の文）は通常の落ち着いた語りのままでよいセグメントは省略し、緊迫・抒情・場面転換など演出を変えたい箇所だけ instructions や pauseAfterMs を指定する。`,
+                `   - emotionTag は必要な箇所のみ控えめに [笑い] [pause] [soft breathy giggle] [sharp gasp] を使う。`,
                 `5. まず最初の ${limit} セグメントを synthesize_segments(fromId: 1, toId: ${limit}) で音声合成する。`,
                 `6. 最後にブラウザプレイヤーの URL と登録したキャスト一覧を提示し、声の調整や残りセグメントの生成を行うかユーザーに確認する。`,
               ].join("\n"),
