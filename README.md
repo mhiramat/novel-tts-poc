@@ -70,6 +70,8 @@ npm run build
 | `LOCAL_LLM_MODEL_CAST` | （未指定＝既定モデル） | キャスト設計専用モデルの上書き |
 | `LOCAL_LLM_MODEL_SCRIPT` | （未指定＝既定モデル） | 台本注釈専用モデルの上書き |
 | `LOCAL_LLM_THINK` | `false` | Ollama 利用時の thinking 有効化（CPU環境は `false` 推奨） |
+| `LOCAL_LLM_NUM_GPU` | （未指定＝自動） | Ollama の GPU オフロード層数（`0` で純 CPU 推論を強制。旧 GPU＋NVK で遅い場合に有効） |
+| `LOCAL_LLM_NUM_THREAD` | （未指定＝自動） | Ollama の推論スレッド数上書き |
 
 ---
 
@@ -96,7 +98,15 @@ Ollama 等を起動し、推奨モデル（例: `qwen3:8b` や軽量な `qwen3:4
 ollama pull qwen3:8b
 ```
 
-- **Webプレイヤー単体で操作する**: `npm run dev:web`（または `npm run start:web`）を起動し、ブラウザからURL投入・段階実行・試聴・辞書編集・セグメント演出編集＆単体再合成ができます。
+- **Webプレイヤー単体で操作する**: コントロールスクリプト `./novel-tts-web` を使うとバックグラウンド起動・終了・再起動が簡単に行えます（`.env` があれば自動読み込み）。
+  ```bash
+  ./novel-tts-web            # 起動（すでに起動中なら警告を出して終了）
+  ./novel-tts-web --restart  # 再起動（--build 併用でビルド後に再起動）
+  ./novel-tts-web --quit     # 終了
+  ./novel-tts-web --status   # 稼働状態・URL確認
+  ./novel-tts-web --logs     # ログ末尾表示
+  ```
+  フォアグラウンド起動したい場合は `npm run dev:web`（または `npm run start:web`）も利用できます。
 - **CLIから実行する**:
   ```bash
   # 作品取得＋キャスト設計＋台本注釈＋冒頭5件合成
