@@ -521,6 +521,16 @@
             <input id="autoScrollChk" type="checkbox" checked />
             自動スクロール
           </label>
+          <span style="display:inline-flex; align-items:center; gap:4px;">
+            <select id="exportFormatSelect" style="width:auto; padding:4px 6px; font-size:12px;">
+              <option value="mp3" selected>MP3</option>
+              <option value="opus">Opus</option>
+              <option value="wav">WAV</option>
+              <option value="ogg">Ogg</option>
+              <option value="flac">FLAC</option>
+            </select>
+            <button id="exportAudioBtn" type="button" style="padding:5px 10px; font-size:12px;">連結DL</button>
+          </span>
           <span id="progressText" class="progress-text">0 / 0 生成済み</span>
         </div>
       </div>
@@ -605,6 +615,8 @@
       nextBtn: document.getElementById("nextBtn"),
       rateSelect: document.getElementById("rateSelect"),
       autoScrollChk: document.getElementById("autoScrollChk"),
+      exportFormatSelect: document.getElementById("exportFormatSelect"),
+      exportAudioBtn: document.getElementById("exportAudioBtn"),
       mainAudio: document.getElementById("mainAudio"),
       previewAudio: document.getElementById("previewAudio"),
       toast: document.getElementById("toast"),
@@ -1365,6 +1377,34 @@
         await loadEpisode();
       } catch (err) {
         showToast(`辞書登録エラー: ${err.message}`);
+      }
+    });
+
+    els.exportAudioBtn.addEventListener("click", async () => {
+      if (!state.workKey) {
+        showToast("先に作品を選択してください");
+        return;
+      }
+      const format = els.exportFormatSelect.value || "mp3";
+      els.exportAudioBtn.disabled = true;
+      const origLabel = els.exportAudioBtn.textContent;
+      els.exportAudioBtn.textContent = "変換中...";
+      try {
+        const res = await apiJson(
+          `/api/works/${encodeURIComponent(state.workKey)}/episodes/${encodeURIComponent(state.episodeId)}/export?format=${encodeURIComponent(format)}`,
+        );
+        showToast(`${res.format.toUpperCase()} を作成しました (${res.segmentCount}件, ${res.totalDurationSec}秒)`);
+        const a = document.createElement("a");
+        a.href = res.downloadUrl;
+        a.download = res.fileName;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      } catch (err) {
+        showToast(`書き出しエラー: ${err.message}`);
+      } finally {
+        els.exportAudioBtn.disabled = false;
+        els.exportAudioBtn.textContent = origLabel;
       }
     });
 

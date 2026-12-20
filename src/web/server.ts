@@ -3,6 +3,12 @@ import path from "node:path";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { z } from "zod";
+import {
+  AUDIO_EXPORT_FORMATS,
+  exportEpisodeAudio,
+  mimeTypeForAudioExt,
+  type AudioExportFormat,
+} from "../audio/export.js";
 import { JobBusyError, type JobManager } from "../jobs/manager.js";
 import type { LocalLlmClient } from "../llm/client.js";
 import type { NovelPreprocessPipeline } from "../preprocess/pipeline.js";
@@ -595,7 +601,51 @@ export function createWebApp(deps: {
     }
   });
 
-  // 生成済みWAV配信（キャッシュ無効化で再生成を即時反映）
+  // エピソード連結＆形式変換エクスポート / ダウンロードAPI
+  app.get("/api/works/:workKey/episodes/:epId/export", async (c) => {
+    const { workKey, epId } = c.req.param();
+    const formatRaw = (c.req.query("format") ?? "mp3").toLowerCase();
+    if (!(AUDIO_EXPORT_FORMATS as readonly string[]).includes(formatRaw)) {
+      return c.json(
+        { error: `Unsupported format "${formatRaw}". Use one of: ${AUDIO_EXPORT_FORMATS.join(", ")}` },
+        400,
+      );
+    }
+    const fromIdRaw = c.req.query("fromId");
+    const toIdRaw = c.req.query("toId");
+    const fromId = fromIdRaw ? Number(fromIdRaw) : undefined;
+    const toId = toIdRaw ? Number(toIdRaw) : undefined;
+    const download = c.req.query("download") === "1" || c.req.query("download") === "true";
+
+    try {
+      const exported = await exportEpisodeAudio({
+        store,
+        workKey,
+        episodeId: epId,
+        format: formatRaw as AudioExportFormat,
+        fromId: Number.isFinite(fromId) ? fromId : undefined,
+        toId: Number.isFinite(toId) ? toId : undefined,
+      });
+
+      if (download) {
+        const buf = await fs.readFile(exported.filePath);
+        return new Response(buf, {
+          status: 200,
+          headers: {
+            "Content-Type": exported.mimeType,
+            "Content-Disposition": `attachment; filename="${exported.fileName}"`,
+            "Cache-Control": "no-store",
+          },
+        });
+      }
+
+      return c.json(exported);
+    } catch (err) {
+      return c.json({ error: errorMessageFor(err) }, errorStatusFor(err));
+    }
+  });
+
+  // 生成済み音声ファイル配信（WAV / MP3 / Opus / Ogg / FLAC、キャッシュ無効化で再生成を即時反映）
   app.get("/media/*", async (c) => {
     const relPath = decodeURIComponent(c.req.path.replace(/^\/media\//, ""));
     const dataRootAbs = path.resolve(store.dataRoot);
@@ -607,10 +657,11 @@ export function createWebApp(deps: {
 
     try {
       const buf = await fs.readFile(absPath);
+      const mime = mimeTypeForAudioExt(path.extname(absPath));
       return new Response(buf, {
         status: 200,
         headers: {
-          "Content-Type": "audio/wav",
+          "Content-Type": mime,
           "Cache-Control": "no-store",
         },
       });

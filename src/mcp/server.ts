@@ -1,6 +1,7 @@
 import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { exportEpisodeAudio } from "../audio/export.js";
 import type { JobManager } from "../jobs/manager.js";
 import type { LocalLlmClient } from "../llm/client.js";
 import type { PluginRegistry } from "../plugins/base.js";
@@ -629,6 +630,34 @@ export function createNovelMcpServer(deps: {
         approved: res.approved,
         remainingCount: res.remainingSuggestions.length,
       });
+    },
+  );
+
+  // 15.5. エピソード音声の連結＆形式変換エクスポート (WAV / MP3 / Opus / Ogg / FLAC)
+  server.tool(
+    "export_episode_audio",
+    "生成済みセグメントWAVを pauseAfterMs の無音間隔付きで1本に連結し、指定形式(mp3/opus/wav/ogg/flac)へ変換してローカルパスとダウンロードURLを返す",
+    {
+      workKey: z.string().min(1),
+      episodeId: z.string().default("ep_001"),
+      format: z
+        .enum(["mp3", "opus", "wav", "ogg", "flac"])
+        .default("mp3")
+        .describe("出力フォーマット (mp3 / opus / wav / ogg / flac)"),
+      fromId: z.number().int().positive().optional().describe("開始セグメントID（省略時は先頭）"),
+      toId: z.number().int().positive().optional().describe("終了セグメントID（省略時は末尾）"),
+    },
+    async ({ workKey, episodeId, format, fromId, toId }) => {
+      const exported = await exportEpisodeAudio({
+        store: deps.store,
+        workKey,
+        episodeId,
+        format,
+        fromId,
+        toId,
+        playerBaseUrl: deps.playerBaseUrl,
+      });
+      return jsonResult(exported);
     },
   );
 
