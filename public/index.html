@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Novel TTS Player (Irodori-TTS + MCP)</title>
+  <title>Novel TTS Player (Irodori-TTS + Local LLM / MCP)</title>
   <style>
     :root {
       --bg: #f7f6f2;
@@ -13,6 +13,8 @@
       --muted: #656d76;
       --accent: #2f6f6d;
       --accent-soft: #e6f2f1;
+      --danger: #b42318;
+      --danger-soft: #fef3f2;
       --active-bg: #fff3c4;
       --active-border: #d4a017;
       --dialogue-bar: #3d7a78;
@@ -24,7 +26,7 @@
       font-family: "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Noto Sans JP", sans-serif;
       background: var(--bg);
       color: var(--text);
-      line-height: 1.8;
+      line-height: 1.75;
     }
     header {
       position: sticky;
@@ -32,7 +34,7 @@
       z-index: 20;
       background: var(--surface);
       border-bottom: 1px solid var(--border);
-      padding: 12px 20px;
+      padding: 10px 20px;
       display: flex;
       flex-wrap: wrap;
       align-items: center;
@@ -53,10 +55,19 @@
       border-radius: 999px;
       background: #e9ecef;
       color: var(--muted);
+      font-weight: 600;
     }
     .badge.live {
       background: #dafbe1;
       color: #116329;
+    }
+    .badge.warn {
+      background: #fff8c5;
+      color: #7d4e00;
+    }
+    .badge.err {
+      background: var(--danger-soft);
+      color: var(--danger);
     }
     .selectors {
       display: flex;
@@ -64,14 +75,21 @@
       gap: 8px;
       align-items: center;
     }
-    select, button {
+    select, button, input[type="text"], input[type="number"], textarea {
       font-family: inherit;
       font-size: 13px;
-      padding: 6px 10px;
+      padding: 6px 9px;
       border: 1px solid var(--border);
       border-radius: 6px;
       background: var(--surface);
       color: var(--text);
+    }
+    textarea {
+      width: 100%;
+      resize: vertical;
+      line-height: 1.5;
+    }
+    button {
       cursor: pointer;
     }
     button.primary {
@@ -80,46 +98,140 @@
       border-color: var(--accent);
       font-weight: 600;
     }
+    button.danger {
+      background: var(--danger-soft);
+      color: var(--danger);
+      border-color: #fecdca;
+    }
+    button.small {
+      font-size: 11px;
+      padding: 3px 8px;
+    }
     button:disabled {
       opacity: 0.45;
       cursor: not-allowed;
     }
     main {
-      max-width: 1120px;
+      max-width: 1280px;
       margin: 0 auto;
-      padding: 20px;
+      padding: 18px 20px 40px;
       display: grid;
-      grid-template-columns: 300px 1fr;
+      grid-template-columns: 360px 1fr;
       gap: 20px;
       align-items: start;
     }
-    @media (max-width: 860px) {
+    @media (max-width: 960px) {
       main { grid-template-columns: 1fr; }
+    }
+    .sidebar {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
     }
     .panel {
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 16px;
+      padding: 14px 16px;
     }
     .panel h2 {
-      margin: 0 0 12px;
-      font-size: 14px;
+      margin: 0 0 10px;
+      font-size: 13px;
       color: var(--muted);
       letter-spacing: 0.04em;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
     }
-    .speaker-card {
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      margin-bottom: 8px;
+    }
+    .field label {
+      font-size: 11px;
+      color: var(--muted);
+      font-weight: 600;
+    }
+    .row {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    .row > input[type="text"], .row > select {
+      flex: 1;
+      min-width: 0;
+    }
+    .btn-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      margin-top: 8px;
+    }
+    .btn-grid .full {
+      grid-column: 1 / -1;
+    }
+    details.sub-box {
+      margin-top: 8px;
+      border-top: 1px dashed var(--border);
+      padding-top: 8px;
+    }
+    details.sub-box summary {
+      font-size: 12px;
+      color: var(--muted);
+      cursor: pointer;
+      user-select: none;
+    }
+    .job-box {
+      margin-top: 10px;
+      padding: 10px;
+      border-radius: 8px;
+      background: var(--accent-soft);
+      border: 1px solid #c5e1df;
+      font-size: 12px;
+      display: none;
+    }
+    .job-box.visible { display: block; }
+    .job-box.error {
+      background: var(--danger-soft);
+      border-color: #fecdca;
+      color: var(--danger);
+    }
+    .job-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+    }
+    .progress-bar {
+      height: 6px;
+      border-radius: 999px;
+      background: rgba(0, 0, 0, 0.08);
+      overflow: hidden;
+      margin-top: 6px;
+    }
+    .progress-fill {
+      height: 100%;
+      background: var(--accent);
+      width: 0%;
+      transition: width 0.2s ease;
+    }
+    .speaker-card, .dict-item {
       border: 1px solid var(--border);
       border-radius: 8px;
       padding: 10px;
-      margin-bottom: 10px;
+      margin-bottom: 8px;
       background: #fcfbf9;
     }
     .speaker-head {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
     }
     .speaker-name {
       font-weight: 700;
@@ -136,15 +248,23 @@
       margin-top: 4px;
       line-height: 1.5;
     }
+    .inline-editor {
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px dashed var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
     .controls {
       position: sticky;
-      top: 64px;
+      top: 58px;
       z-index: 10;
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 12px 16px;
-      margin-bottom: 16px;
+      padding: 10px 14px;
+      margin-bottom: 14px;
       display: flex;
       flex-wrap: wrap;
       align-items: center;
@@ -163,13 +283,13 @@
       color: var(--muted);
     }
     .work-header {
-      margin-bottom: 16px;
-      padding-bottom: 12px;
+      margin-bottom: 14px;
+      padding-bottom: 10px;
       border-bottom: 1px solid var(--border);
     }
     .work-title {
       margin: 0;
-      font-size: 22px;
+      font-size: 21px;
     }
     .work-author {
       margin: 4px 0 0;
@@ -194,7 +314,7 @@
       background: #f5faf9;
     }
     .segment.pending {
-      opacity: 0.55;
+      opacity: 0.65;
     }
     .segment.active {
       background: var(--active-bg);
@@ -223,12 +343,42 @@
       color: var(--muted);
       margin-top: 4px;
     }
+    .seg-tts-preview {
+      font-size: 11px;
+      color: #4b5563;
+      margin-top: 2px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .tag-bar {
+      display: flex;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+    .dict-list {
+      max-height: 220px;
+      overflow-y: auto;
+    }
     .empty {
       color: var(--muted);
-      font-size: 14px;
-      padding: 24px 8px;
+      font-size: 13px;
+      padding: 14px 6px;
       text-align: center;
     }
+    .toast {
+      position: fixed;
+      right: 16px;
+      bottom: 16px;
+      z-index: 50;
+      max-width: 380px;
+      background: #1f2328;
+      color: #fff;
+      padding: 10px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.2);
+      display: none;
+    }
+    .toast.visible { display: block; }
   </style>
 </head>
 <body>
@@ -236,6 +386,7 @@
     <div class="brand">
       <span>Novel TTS Player</span>
       <span id="sseBadge" class="badge">接続中...</span>
+      <span id="llmBadge" class="badge">LLM確認中...</span>
     </div>
     <div class="selectors">
       <select id="workSelect"><option value="">作品を選択</option></select>
@@ -245,9 +396,105 @@
   </header>
 
   <main>
-    <aside class="panel">
-      <h2>キャスト / 声モデル試聴</h2>
-      <div id="speakerList" class="empty">まだ話者が登録されていません</div>
+    <aside class="sidebar">
+      <!-- 1. 作品取得 & ローカルLLM前処理パネル -->
+      <div class="panel">
+        <h2>
+          <span>作品投入 / ローカルLLM前処理</span>
+          <button id="refreshModelsBtn" class="small" type="button">モデル更新</button>
+        </h2>
+
+        <div class="field">
+          <label for="fetchInput">青空文庫 XHTML URL またはローカルファイルパス</label>
+          <div class="row">
+            <input id="fetchInput" type="text" placeholder="https://www.aozora.gr.jp/cards/.../files/...html" />
+            <button id="fetchBtn" type="button">取得</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="modelInput">既定モデル（共通）</label>
+          <input id="modelInput" type="text" list="llmModelList" placeholder="qwen3:8b" />
+          <datalist id="llmModelList"></datalist>
+        </div>
+
+        <details class="sub-box">
+          <summary>詳細設定（タスク別モデル・冒頭合成件数）</summary>
+          <div class="field" style="margin-top:8px;">
+            <label for="castModelInput">キャスト設計モデル（空欄＝既定モデル）</label>
+            <input id="castModelInput" type="text" list="llmModelList" placeholder="既定モデルを使用" />
+          </div>
+          <div class="field">
+            <label for="scriptModelInput">台本注釈モデル（空欄＝既定モデル）</label>
+            <input id="scriptModelInput" type="text" list="llmModelList" placeholder="既定モデルを使用" />
+          </div>
+          <div class="field">
+            <label for="initialLimitInput">下ごしらえ時の冒頭合成セグメント数</label>
+            <input id="initialLimitInput" type="number" min="1" max="100" value="5" />
+          </div>
+        </details>
+
+        <div class="btn-grid">
+          <button id="prepareBtn" class="primary full" type="button">下ごしらえ開始（キャスト＋台本＋冒頭合成）</button>
+          <button id="castOnlyBtn" type="button">キャスト設計のみ</button>
+          <button id="scriptOnlyBtn" type="button">台本注釈のみ</button>
+          <button id="synthRestBtn" class="full" type="button">未生成セグメントをすべて音声合成</button>
+        </div>
+
+        <div id="jobBox" class="job-box">
+          <div class="job-head">
+            <span id="jobPhaseLabel">処理中</span>
+            <button id="cancelJobBtn" class="small danger" type="button">キャンセル</button>
+          </div>
+          <div id="jobMessage" style="margin-top:4px;"></div>
+          <div class="progress-bar"><div id="jobProgressFill" class="progress-fill"></div></div>
+        </div>
+      </div>
+
+      <!-- 2. キャスト / 声モデル試聴＆再生成 -->
+      <div class="panel">
+        <h2><span>キャスト / 声モデル試聴・再調整</span></h2>
+        <div id="speakerList" class="empty">まだ話者が登録されていません</div>
+      </div>
+
+      <!-- 3. カスタム読み辞書 & LLM辞書候補 -->
+      <div class="panel">
+        <h2>
+          <span>読み辞書 / LLM候補</span>
+          <span id="suggestionCountBadge" class="badge">候補 0</span>
+        </h2>
+
+        <div id="suggestionList"></div>
+
+        <details class="sub-box" open>
+          <summary>試聴して見つけた読み方を手動追加</summary>
+          <div class="field" style="margin-top:8px;">
+            <label>表記 → 読み（漢字部分はカタカナ推奨）</label>
+            <div class="row">
+              <input id="dictSurfaceInput" type="text" placeholder="例: 石工" />
+              <input id="dictReadingInput" type="text" placeholder="例: イシク" />
+            </div>
+          </div>
+          <div class="row" style="margin-bottom:8px;">
+            <select id="dictScopeSelect" style="flex:0 0 115px;">
+              <option value="work">作品 (work)</option>
+              <option value="author">作者 (author)</option>
+              <option value="global">共通 (global)</option>
+            </select>
+            <input id="dictNoteInput" type="text" placeholder="メモ（任意）" />
+          </div>
+          <label style="font-size:11px; display:flex; align-items:center; gap:5px; margin-bottom:8px;">
+            <input id="dictReapplyChk" type="checkbox" checked />
+            このエピソードの台本へ再適用し、該当セグメントを再合成する
+          </label>
+          <button id="addDictBtn" class="primary" style="width:100%;" type="button">辞書へ追加</button>
+        </details>
+
+        <details class="sub-box">
+          <summary id="dictListSummary">登録済みカスタム辞書 (0)</summary>
+          <div id="dictList" class="dict-list" style="margin-top:8px;"></div>
+        </details>
+      </div>
     </aside>
 
     <section>
@@ -281,7 +528,7 @@
       <div class="panel">
         <div class="work-header">
           <h1 id="workTitle" class="work-title">作品が選択されていません</h1>
-          <p id="workAuthor" class="work-author">Antigravity から MCP ツールで作品を取得・台本化すると自動で反映されます</p>
+          <p id="workAuthor" class="work-author">左パネルから作品を取得してローカルLLMで下ごしらえするか、MCP経由で登録すると自動反映されます</p>
         </div>
         <div id="segmentList" class="segment-list">
           <div class="empty">台本セグメントがまだありません。</div>
@@ -290,6 +537,7 @@
     </section>
   </main>
 
+  <div id="toast" class="toast"></div>
   <audio id="mainAudio" preload="auto"></audio>
   <audio id="previewAudio" preload="none"></audio>
 
@@ -300,18 +548,52 @@
       episodeId: "ep_001",
       speakers: [],
       segments: [],
+      readingDict: { merged: [], scoped: { work: [], author: [], global: [] } },
+      readingSuggestions: [],
+      currentJob: null,
+      editingSegmentId: null,
+      editingSpeakerId: null,
       currentIndex: -1,
       isPlaying: false,
       waitingForIndex: -1,
       pauseTimer: null,
+      toastTimer: null,
     };
 
     const els = {
       sseBadge: document.getElementById("sseBadge"),
+      llmBadge: document.getElementById("llmBadge"),
       workSelect: document.getElementById("workSelect"),
       epSelect: document.getElementById("epSelect"),
       reloadBtn: document.getElementById("reloadBtn"),
+      fetchInput: document.getElementById("fetchInput"),
+      fetchBtn: document.getElementById("fetchBtn"),
+      refreshModelsBtn: document.getElementById("refreshModelsBtn"),
+      modelInput: document.getElementById("modelInput"),
+      castModelInput: document.getElementById("castModelInput"),
+      scriptModelInput: document.getElementById("scriptModelInput"),
+      initialLimitInput: document.getElementById("initialLimitInput"),
+      llmModelList: document.getElementById("llmModelList"),
+      prepareBtn: document.getElementById("prepareBtn"),
+      castOnlyBtn: document.getElementById("castOnlyBtn"),
+      scriptOnlyBtn: document.getElementById("scriptOnlyBtn"),
+      synthRestBtn: document.getElementById("synthRestBtn"),
+      jobBox: document.getElementById("jobBox"),
+      jobPhaseLabel: document.getElementById("jobPhaseLabel"),
+      jobMessage: document.getElementById("jobMessage"),
+      jobProgressFill: document.getElementById("jobProgressFill"),
+      cancelJobBtn: document.getElementById("cancelJobBtn"),
       speakerList: document.getElementById("speakerList"),
+      suggestionCountBadge: document.getElementById("suggestionCountBadge"),
+      suggestionList: document.getElementById("suggestionList"),
+      dictSurfaceInput: document.getElementById("dictSurfaceInput"),
+      dictReadingInput: document.getElementById("dictReadingInput"),
+      dictScopeSelect: document.getElementById("dictScopeSelect"),
+      dictNoteInput: document.getElementById("dictNoteInput"),
+      dictReapplyChk: document.getElementById("dictReapplyChk"),
+      addDictBtn: document.getElementById("addDictBtn"),
+      dictListSummary: document.getElementById("dictListSummary"),
+      dictList: document.getElementById("dictList"),
       workTitle: document.getElementById("workTitle"),
       workAuthor: document.getElementById("workAuthor"),
       segmentList: document.getElementById("segmentList"),
@@ -325,14 +607,37 @@
       autoScrollChk: document.getElementById("autoScrollChk"),
       mainAudio: document.getElementById("mainAudio"),
       previewAudio: document.getElementById("previewAudio"),
+      toast: document.getElementById("toast"),
     };
 
     function escapeHtml(str) {
-      return String(str)
+      return String(str ?? "")
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;");
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function showToast(message) {
+      els.toast.textContent = message;
+      els.toast.classList.add("visible");
+      if (state.toastTimer) clearTimeout(state.toastTimer);
+      state.toastTimer = setTimeout(() => {
+        els.toast.classList.remove("visible");
+      }, 3600);
+    }
+
+    async function apiJson(url, options) {
+      const res = await fetch(url, {
+        headers: { "Content-Type": "application/json", ...(options?.headers || {}) },
+        ...options,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      return data;
     }
 
     function updateUrlParams() {
@@ -342,9 +647,74 @@
       window.history.replaceState({}, "", url);
     }
 
+    async function loadLlmInfo() {
+      try {
+        const [cfgRes, modelsRes] = await Promise.all([
+          apiJson("/api/llm/config"),
+          apiJson("/api/llm/models"),
+        ]);
+        if (cfgRes.enabled && cfgRes.config) {
+          if (!els.modelInput.value) els.modelInput.value = cfgRes.config.defaultModel || "";
+          if (cfgRes.config.castModel && cfgRes.config.castModel !== cfgRes.config.defaultModel) {
+            els.castModelInput.value = cfgRes.config.castModel;
+          }
+          if (cfgRes.config.scriptModel && cfgRes.config.scriptModel !== cfgRes.config.defaultModel) {
+            els.scriptModelInput.value = cfgRes.config.scriptModel;
+          }
+        }
+        if (modelsRes.reachable) {
+          els.llmBadge.textContent = `${modelsRes.backend}: ${modelsRes.models.length}モデル`;
+          els.llmBadge.className = "badge live";
+          els.llmModelList.innerHTML = modelsRes.models
+            .map((m) => `<option value="${escapeHtml(m.name)}"></option>`)
+            .join("");
+        } else {
+          els.llmBadge.textContent = "LLM未接続";
+          els.llmBadge.className = "badge warn";
+        }
+      } catch {
+        els.llmBadge.textContent = "LLM確認失敗";
+        els.llmBadge.className = "badge err";
+      }
+    }
+
+    function renderJobStatus(job) {
+      state.currentJob = job;
+      const busy = Boolean(job && job.running);
+      [els.prepareBtn, els.castOnlyBtn, els.scriptOnlyBtn, els.synthRestBtn].forEach((b) => {
+        b.disabled = busy || !state.workKey;
+      });
+      els.cancelJobBtn.style.display = busy ? "inline-block" : "none";
+
+      if (!job) {
+        els.jobBox.classList.remove("visible", "error");
+        return;
+      }
+      els.jobBox.classList.add("visible");
+      els.jobBox.classList.toggle("error", job.phase === "error");
+
+      const phaseNames = {
+        fetch: "作品取得",
+        cast: "キャスト設計",
+        script: "台本注釈",
+        synthesize: "音声合成",
+        speaker_regenerate: "声モデル再生成",
+        done: "完了",
+        cancelled: "キャンセル済み",
+        error: "エラー",
+      };
+      els.jobPhaseLabel.textContent = phaseNames[job.phase] || job.phase;
+      els.jobMessage.textContent = job.message || "";
+
+      let pct = 0;
+      if (job.phase === "done") pct = 100;
+      else if (job.total > 0) pct = Math.min(100, Math.round((job.completed / job.total) * 100));
+      else if (job.running) pct = 15;
+      els.jobProgressFill.style.width = `${pct}%`;
+    }
+
     async function loadWorks(keepSelection = true) {
-      const res = await fetch("/api/works");
-      const data = await res.json();
+      const data = await apiJson("/api/works");
       state.works = data.works || [];
 
       els.workSelect.innerHTML =
@@ -362,10 +732,14 @@
         state.workKey = state.works[0].workKey;
         els.workSelect.value = state.workKey;
       }
+      renderJobStatus(state.currentJob);
     }
 
     async function loadEpisode() {
-      if (!state.workKey) return;
+      if (!state.workKey) {
+        renderJobStatus(state.currentJob);
+        return;
+      }
       const res = await fetch(
         `/api/works/${encodeURIComponent(state.workKey)}/episodes/${encodeURIComponent(state.episodeId)}`,
       );
@@ -374,6 +748,8 @@
 
       state.speakers = data.speakers || [];
       state.segments = data.segments || [];
+      state.readingDict = data.readingDict || { merged: [], scoped: { work: [], author: [], global: [] } };
+      state.readingSuggestions = data.readingSuggestions || [];
 
       els.workTitle.textContent = data.title || "無題";
       els.workAuthor.textContent = `${data.author || ""} / ${data.episodeTitle || ""}`;
@@ -387,7 +763,10 @@
       els.epSelect.value = state.episodeId;
 
       renderSpeakers();
+      renderSuggestions();
+      renderReadingDict();
       renderSegments();
+      renderJobStatus(data.currentJob ?? state.currentJob);
       updateUrlParams();
     }
 
@@ -397,19 +776,117 @@
         return;
       }
       els.speakerList.innerHTML = state.speakers
-        .map(
-          (sp) => `
+        .map((sp) => {
+          const isEditing = state.editingSpeakerId === sp.id;
+          return `
         <div class="speaker-card">
           <div class="speaker-head">
             <div>
               <div class="speaker-name">${escapeHtml(sp.name)}</div>
               <div class="speaker-id">${escapeHtml(sp.id)}</div>
             </div>
-            <button type="button" onclick="previewSpeaker('${escapeHtml(sp.sampleAudioUrl)}')">試聴</button>
+            <div class="row">
+              <button class="small" type="button" onclick="previewSpeaker('${escapeHtml(sp.sampleAudioUrl)}')">試聴</button>
+              <button class="small" type="button" onclick="toggleEditSpeaker('${escapeHtml(sp.id)}')">${isEditing ? "閉じる" : "声質編集"}</button>
+            </div>
           </div>
           <div class="speaker-meta">
             <div><strong>属性:</strong> ${escapeHtml(sp.attributes)}</div>
             <div><strong>声指定:</strong> ${escapeHtml(sp.voiceCaption)}</div>
+          </div>
+          ${
+            isEditing
+              ? `
+            <div class="inline-editor">
+              <div class="field">
+                <label>声質描写 (voiceCaption)</label>
+                <textarea id="sp-cap-${escapeHtml(sp.id)}" rows="2">${escapeHtml(sp.voiceCaption)}</textarea>
+              </div>
+              <div class="field">
+                <label>基本口調 (defaultInstructions)</label>
+                <input id="sp-inst-${escapeHtml(sp.id)}" type="text" value="${escapeHtml(sp.defaultInstructions)}" />
+              </div>
+              <div class="field">
+                <label>試聴用サンプル文（任意）</label>
+                <input id="sp-sample-${escapeHtml(sp.id)}" type="text" placeholder="空欄なら既定文で生成" />
+              </div>
+              <div class="row">
+                <button class="primary small" type="button" onclick="regenerateSpeaker('${escapeHtml(sp.id)}')">声モデル再生成</button>
+                <button class="small" type="button" onclick="toggleEditSpeaker(null)">キャンセル</button>
+              </div>
+            </div>
+          `
+              : ""
+          }
+        </div>
+      `;
+        })
+        .join("");
+    }
+
+    window.previewSpeaker = function (url) {
+      els.previewAudio.src = `${url}?t=${Date.now()}`;
+      els.previewAudio.play().catch((err) => console.error(err));
+    };
+
+    window.toggleEditSpeaker = function (speakerId) {
+      state.editingSpeakerId = state.editingSpeakerId === speakerId ? null : speakerId;
+      renderSpeakers();
+    };
+
+    window.regenerateSpeaker = async function (speakerId) {
+      if (!state.workKey) return;
+      const capEl = document.getElementById(`sp-cap-${speakerId}`);
+      const instEl = document.getElementById(`sp-inst-${speakerId}`);
+      const sampleEl = document.getElementById(`sp-sample-${speakerId}`);
+      try {
+        const res = await apiJson(
+          `/api/works/${encodeURIComponent(state.workKey)}/speakers/${encodeURIComponent(speakerId)}/regenerate`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              voiceCaption: capEl?.value.trim() || undefined,
+              defaultInstructions: instEl?.value.trim() || undefined,
+              sampleText: sampleEl?.value.trim() || undefined,
+            }),
+          },
+        );
+        state.editingSpeakerId = null;
+        renderSpeakers();
+        renderJobStatus(res.job);
+        showToast("声モデルの再生成を開始しました");
+      } catch (err) {
+        showToast(`エラー: ${err.message}`);
+      }
+    };
+
+    function renderSuggestions() {
+      const list = state.readingSuggestions || [];
+      els.suggestionCountBadge.textContent = `候補 ${list.length}`;
+      els.suggestionCountBadge.className = list.length > 0 ? "badge warn" : "badge";
+
+      if (!list.length) {
+        els.suggestionList.innerHTML = "";
+        return;
+      }
+
+      els.suggestionList.innerHTML = list
+        .map(
+          (s, idx) => `
+        <div class="dict-item">
+          <div style="font-size:12px; font-weight:700;">${escapeHtml(s.surface)}</div>
+          ${s.note ? `<div style="font-size:11px; color:var(--muted);">${escapeHtml(s.note)}</div>` : ""}
+          <div class="row" style="margin-top:6px;">
+            <input id="sug-read-${idx}" type="text" value="${escapeHtml(s.reading)}" />
+            <select id="sug-scope-${idx}" style="flex:0 0 92px;">
+              <option value="work" ${s.suggestedScope === "work" ? "selected" : ""}>work</option>
+              <option value="author" ${s.suggestedScope === "author" ? "selected" : ""}>author</option>
+              <option value="global" ${s.suggestedScope === "global" ? "selected" : ""}>global</option>
+            </select>
+          </div>
+          <div class="row" style="margin-top:6px;">
+            <button class="primary small" type="button" onclick="approveSuggestion(${idx})">辞書へ承認</button>
+            <button class="small danger" type="button" onclick="dismissSuggestion(${idx})">却下</button>
           </div>
         </div>
       `,
@@ -417,9 +894,91 @@
         .join("");
     }
 
-    window.previewSpeaker = function (url) {
-      els.previewAudio.src = `${url}?t=${Date.now()}`;
-      els.previewAudio.play().catch((err) => console.error(err));
+    window.approveSuggestion = async function (idx) {
+      const s = state.readingSuggestions[idx];
+      if (!s || !state.workKey) return;
+      const reading = document.getElementById(`sug-read-${idx}`)?.value.trim() || s.reading;
+      const scope = document.getElementById(`sug-scope-${idx}`)?.value || "work";
+      const reapply = Boolean(els.dictReapplyChk.checked);
+      try {
+        const res = await apiJson(
+          `/api/works/${encodeURIComponent(state.workKey)}/reading-suggestions/approve`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              surface: s.surface,
+              reading,
+              scope,
+              note: s.note,
+              episodeId: state.episodeId,
+              reapplyToEpisode: reapply,
+              resynthesizeAffected: reapply,
+            }),
+          },
+        );
+        showToast(`「${s.surface} → ${reading}」を ${scope} 辞書へ登録しました`);
+        if (res.job) renderJobStatus(res.job);
+        await loadEpisode();
+      } catch (err) {
+        showToast(`エラー: ${err.message}`);
+      }
+    };
+
+    window.dismissSuggestion = async function (idx) {
+      const s = state.readingSuggestions[idx];
+      if (!s || !state.workKey) return;
+      try {
+        await apiJson(
+          `/api/works/${encodeURIComponent(state.workKey)}/reading-suggestions/dismiss`,
+          {
+            method: "POST",
+            body: JSON.stringify({ surface: s.surface }),
+          },
+        );
+        await loadEpisode();
+      } catch (err) {
+        showToast(`エラー: ${err.message}`);
+      }
+    };
+
+    function renderReadingDict() {
+      const merged = state.readingDict?.merged || [];
+      els.dictListSummary.textContent = `登録済みカスタム辞書 (${merged.length})`;
+      if (!merged.length) {
+        els.dictList.innerHTML = '<div class="empty">登録済みエントリはありません</div>';
+        return;
+      }
+      els.dictList.innerHTML = merged
+        .map(
+          (e, idx) => `
+        <div class="dict-item" style="padding:7px 9px;">
+          <div class="row" style="justify-content:space-between;">
+            <span style="font-size:12px;"><strong>${escapeHtml(e.surface)}</strong> → ${escapeHtml(e.reading)}</span>
+            <div class="row" style="flex:0 0 auto;">
+              <span class="badge">${escapeHtml(e.scope)}</span>
+              <button class="small danger" type="button" onclick="deleteDictEntry(${idx})">削除</button>
+            </div>
+          </div>
+          ${e.note ? `<div style="font-size:11px; color:var(--muted);">${escapeHtml(e.note)}</div>` : ""}
+        </div>
+      `,
+        )
+        .join("");
+    }
+
+    window.deleteDictEntry = async function (idx) {
+      const entry = state.readingDict?.merged?.[idx];
+      if (!entry || !state.workKey) return;
+      try {
+        await apiJson(`/api/works/${encodeURIComponent(state.workKey)}/reading-dict`, {
+          method: "DELETE",
+          body: JSON.stringify({ scope: entry.scope, surface: entry.surface }),
+        });
+        showToast(`「${entry.surface}」を ${entry.scope} 辞書から削除しました`);
+        await loadEpisode();
+      } catch (err) {
+        showToast(`エラー: ${err.message}`);
+      }
     };
 
     function speakerName(speakerId) {
@@ -438,6 +997,7 @@
 
       els.segmentList.innerHTML = state.segments
         .map((seg, idx) => {
+          const isEditing = state.editingSegmentId === seg.id;
           const classes = [
             "segment",
             seg.type === "dialogue" ? "dialogue" : "narration",
@@ -445,19 +1005,128 @@
             idx === state.currentIndex ? "active" : "",
           ].join(" ");
           const statusLabel = seg.audioUrl ? "再生可" : "生成待ち";
+          const speakerOptions = state.speakers
+            .map(
+              (sp) =>
+                `<option value="${escapeHtml(sp.id)}" ${sp.id === seg.speakerId ? "selected" : ""}>${escapeHtml(sp.name)} (${escapeHtml(sp.id)})</option>`,
+            )
+            .join("");
+
           return `
           <div class="${classes}" data-idx="${idx}" onclick="playFrom(${idx})">
             <div class="seg-meta">
               <span class="seg-speaker">#${seg.id} ${escapeHtml(speakerName(seg.speakerId))}</span>
-              <span>${statusLabel}</span>
+              <div class="row" style="flex:0 0 auto;" onclick="event.stopPropagation()">
+                <span>${statusLabel}</span>
+                <button class="small" type="button" onclick="toggleEditSegment(${seg.id})">${isEditing ? "閉じる" : "編集"}</button>
+              </div>
             </div>
             <div class="seg-text">${escapeHtml(seg.displayText)}</div>
-            ${seg.instructions ? `<div class="seg-note">演技指示: ${escapeHtml(seg.instructions)}</div>` : ""}
+            ${seg.ttsText && seg.ttsText !== seg.displayText ? `<div class="seg-tts-preview">TTS: ${escapeHtml(seg.ttsText)}</div>` : ""}
+            ${seg.instructions ? `<div class="seg-note">演技指示: ${escapeHtml(seg.instructions)}（間: ${seg.pauseAfterMs ?? 300}ms）</div>` : ""}
+            ${
+              isEditing
+                ? `
+              <div class="inline-editor" onclick="event.stopPropagation()">
+                <div class="row">
+                  <select id="seg-sp-${seg.id}">${speakerOptions}</select>
+                  <select id="seg-type-${seg.id}" style="flex:0 0 110px;">
+                    <option value="narration" ${seg.type === "narration" ? "selected" : ""}>地の文</option>
+                    <option value="dialogue" ${seg.type === "dialogue" ? "selected" : ""}>会話文</option>
+                  </select>
+                  <input id="seg-pause-${seg.id}" type="number" min="0" max="5000" step="50" value="${seg.pauseAfterMs ?? 300}" style="flex:0 0 90px;" title="発話後の間 (ms)" />
+                </div>
+                <div class="field">
+                  <label>読み上げテキスト (ttsText: カタカナ補正や演出タグ編集可)</label>
+                  <div class="tag-bar">
+                    <button class="small" type="button" onclick="insertTag(${seg.id}, '[笑い]')">+ [笑い]</button>
+                    <button class="small" type="button" onclick="insertTag(${seg.id}, '[pause]')">+ [pause]</button>
+                    <button class="small" type="button" onclick="insertTag(${seg.id}, '[sharp gasp]')">+ [sharp gasp]</button>
+                    <button class="small" type="button" onclick="wrapWhisper(${seg.id})">&lt;whisper&gt;</button>
+                  </div>
+                  <textarea id="seg-tts-${seg.id}" rows="2">${escapeHtml(seg.ttsText)}</textarea>
+                </div>
+                <div class="field">
+                  <label>演技指示 (instructions)</label>
+                  <input id="seg-inst-${seg.id}" type="text" value="${escapeHtml(seg.instructions || "")}" />
+                </div>
+                <div class="row">
+                  <button class="primary small" type="button" onclick="saveSegmentEdit(${seg.id}, true)">保存して再合成</button>
+                  <button class="small" type="button" onclick="saveSegmentEdit(${seg.id}, false)">保存のみ</button>
+                  <button class="small" type="button" onclick="toggleEditSegment(null)">キャンセル</button>
+                </div>
+              </div>
+            `
+                : ""
+            }
           </div>
         `;
         })
         .join("");
     }
+
+    window.toggleEditSegment = function (segId) {
+      state.editingSegmentId = state.editingSegmentId === segId ? null : segId;
+      renderSegments();
+    };
+
+    window.insertTag = function (segId, tag) {
+      const ta = document.getElementById(`seg-tts-${segId}`);
+      if (!ta) return;
+      const start = ta.selectionStart ?? ta.value.length;
+      const end = ta.selectionEnd ?? ta.value.length;
+      ta.value = ta.value.slice(0, start) + tag + ta.value.slice(end);
+      ta.focus();
+    };
+
+    window.wrapWhisper = function (segId) {
+      const ta = document.getElementById(`seg-tts-${segId}`);
+      if (!ta) return;
+      const start = ta.selectionStart ?? 0;
+      const end = ta.selectionEnd ?? ta.value.length;
+      const selected = ta.value.slice(start, end) || ta.value;
+      if (start !== end) {
+        ta.value = ta.value.slice(0, start) + `<whisper>${selected}</whisper>` + ta.value.slice(end);
+      } else {
+        ta.value = `<whisper>${ta.value}</whisper>`;
+      }
+      ta.focus();
+    };
+
+    window.saveSegmentEdit = async function (segId, resynthesize) {
+      if (!state.workKey) return;
+      const speakerId = document.getElementById(`seg-sp-${segId}`)?.value;
+      const type = document.getElementById(`seg-type-${segId}`)?.value;
+      const pauseAfterMs = Number(document.getElementById(`seg-pause-${segId}`)?.value ?? 300);
+      const ttsText = document.getElementById(`seg-tts-${segId}`)?.value.trim();
+      const instructions = document.getElementById(`seg-inst-${segId}`)?.value ?? "";
+      if (!ttsText) {
+        showToast("読み上げテキストが空です");
+        return;
+      }
+      try {
+        const res = await apiJson(
+          `/api/works/${encodeURIComponent(state.workKey)}/episodes/${encodeURIComponent(state.episodeId)}/segments/${segId}`,
+          {
+            method: "PATCH",
+            body: JSON.stringify({
+              speakerId,
+              type,
+              pauseAfterMs,
+              ttsText,
+              instructions,
+              resynthesize,
+            }),
+          },
+        );
+        state.editingSegmentId = null;
+        if (res.job) renderJobStatus(res.job);
+        showToast(resynthesize ? `セグメント #${segId} を保存し再合成を開始しました` : `セグメント #${segId} を保存しました`);
+        await loadEpisode();
+      } catch (err) {
+        showToast(`エラー: ${err.message}`);
+      }
+    };
 
     function highlightActive() {
       const nodes = els.segmentList.querySelectorAll(".segment");
@@ -491,7 +1160,6 @@
 
       const seg = state.segments[index];
       if (!seg.audioUrl) {
-        // 音声生成が追いついていない場合はSSE通知で自動再開するため待機
         state.waitingForIndex = index;
         return;
       }
@@ -553,6 +1221,8 @@
       state.workKey = els.workSelect.value;
       state.episodeId = "ep_001";
       state.currentIndex = -1;
+      state.editingSegmentId = null;
+      state.editingSpeakerId = null;
       await loadEpisode();
     });
 
@@ -560,6 +1230,7 @@
       stopPlayback();
       state.episodeId = els.epSelect.value;
       state.currentIndex = -1;
+      state.editingSegmentId = null;
       await loadEpisode();
     });
 
@@ -568,20 +1239,154 @@
       await loadEpisode();
     });
 
+    els.refreshModelsBtn.addEventListener("click", loadLlmInfo);
+
+    els.fetchBtn.addEventListener("click", async () => {
+      const input = els.fetchInput.value.trim();
+      if (!input) {
+        showToast("URL またはファイルパスを入力してください");
+        return;
+      }
+      els.fetchBtn.disabled = true;
+      try {
+        const res = await apiJson("/api/works/fetch", {
+          method: "POST",
+          body: JSON.stringify({ input }),
+        });
+        state.workKey = res.workKey;
+        state.episodeId = res.episodeId || "ep_001";
+        await loadWorks(true);
+        await loadEpisode();
+        showToast(`「${res.title}」を取得しました`);
+      } catch (err) {
+        showToast(`取得エラー: ${err.message}`);
+      } finally {
+        els.fetchBtn.disabled = false;
+      }
+    });
+
+    async function triggerPreprocess(step) {
+      if (!state.workKey) {
+        showToast("先に作品を取得または選択してください");
+        return;
+      }
+      const model = els.modelInput.value.trim() || undefined;
+      const castModel = els.castModelInput.value.trim() || undefined;
+      const scriptModel = els.scriptModelInput.value.trim() || undefined;
+      const initialSegmentLimit = Math.max(1, Number(els.initialLimitInput.value || 5));
+
+      try {
+        const res = await apiJson(
+          `/api/works/${encodeURIComponent(state.workKey)}/episodes/${encodeURIComponent(state.episodeId)}/preprocess`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              step,
+              model,
+              castModel,
+              scriptModel,
+              initialSegmentLimit,
+            }),
+          },
+        );
+        renderJobStatus(res.job);
+      } catch (err) {
+        showToast(`実行エラー: ${err.message}`);
+      }
+    }
+
+    els.prepareBtn.addEventListener("click", () => triggerPreprocess("prepare"));
+    els.castOnlyBtn.addEventListener("click", () => triggerPreprocess("cast"));
+    els.scriptOnlyBtn.addEventListener("click", () => triggerPreprocess("script"));
+
+    els.synthRestBtn.addEventListener("click", async () => {
+      if (!state.workKey) return;
+      try {
+        const res = await apiJson(
+          `/api/works/${encodeURIComponent(state.workKey)}/episodes/${encodeURIComponent(state.episodeId)}/synthesize`,
+          { method: "POST", body: JSON.stringify({ overwrite: false }) },
+        );
+        renderJobStatus(res.job);
+      } catch (err) {
+        showToast(`音声合成エラー: ${err.message}`);
+      }
+    });
+
+    els.cancelJobBtn.addEventListener("click", async () => {
+      try {
+        const res = await apiJson("/api/jobs/cancel", { method: "POST" });
+        if (res.job) renderJobStatus(res.job);
+        showToast("キャンセルを要求しました");
+      } catch (err) {
+        showToast(`キャンセル失敗: ${err.message}`);
+      }
+    });
+
+    els.addDictBtn.addEventListener("click", async () => {
+      if (!state.workKey) {
+        showToast("先に作品を選択してください");
+        return;
+      }
+      const surface = els.dictSurfaceInput.value.trim();
+      const reading = els.dictReadingInput.value.trim();
+      const scope = els.dictScopeSelect.value;
+      const note = els.dictNoteInput.value.trim() || undefined;
+      const reapply = Boolean(els.dictReapplyChk.checked);
+      if (!surface || !reading) {
+        showToast("表記と読みの両方を入力してください");
+        return;
+      }
+      try {
+        const res = await apiJson(
+          `/api/works/${encodeURIComponent(state.workKey)}/reading-dict`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              scope,
+              surface,
+              reading,
+              note,
+              episodeId: state.episodeId,
+              reapplyToEpisode: reapply,
+              resynthesizeAffected: reapply,
+            }),
+          },
+        );
+        els.dictSurfaceInput.value = "";
+        els.dictReadingInput.value = "";
+        els.dictNoteInput.value = "";
+        if (res.job) renderJobStatus(res.job);
+        const affected = res.affectedSegmentIds?.length || 0;
+        showToast(
+          affected > 0
+            ? `辞書へ登録し、該当 ${affected} セグメントへ反映しました`
+            : `「${surface} → ${reading}」を ${scope} 辞書へ登録しました`,
+        );
+        await loadEpisode();
+      } catch (err) {
+        showToast(`辞書登録エラー: ${err.message}`);
+      }
+    });
+
     function connectSSE() {
       const es = new EventSource("/api/events");
       es.addEventListener("connected", () => {
         els.sseBadge.textContent = "LIVE接続中";
-        els.sseBadge.classList.add("live");
+        els.sseBadge.className = "badge live";
       });
       es.onerror = () => {
         els.sseBadge.textContent = "再接続中...";
-        els.sseBadge.classList.remove("live");
+        els.sseBadge.className = "badge";
       };
       es.onmessage = async (msg) => {
         try {
           const ev = JSON.parse(msg.data);
-          if (ev.type === "work_updated") {
+          if (ev.type === "job_updated") {
+            renderJobStatus(ev.job);
+            if (!ev.job.running && state.workKey && !state.editingSegmentId && !state.editingSpeakerId) {
+              await loadEpisode();
+            }
+          } else if (ev.type === "work_updated") {
             await loadWorks(true);
             if (!state.workKey) {
               state.workKey = ev.workKey;
@@ -589,13 +1394,18 @@
               await loadEpisode();
             }
           } else if (ev.type === "speaker_updated" && ev.workKey === state.workKey) {
-            await loadEpisode();
+            if (!state.editingSpeakerId) await loadEpisode();
+          } else if (
+            (ev.type === "reading_dict_updated" || ev.type === "reading_suggestions_updated") &&
+            (!ev.workKey || ev.workKey === state.workKey)
+          ) {
+            if (!state.editingSegmentId) await loadEpisode();
           } else if (
             ev.type === "script_updated" &&
             ev.workKey === state.workKey &&
             ev.episodeId === state.episodeId
           ) {
-            await loadEpisode();
+            if (!state.editingSegmentId) await loadEpisode();
           } else if (
             ev.type === "segment_ready" &&
             ev.workKey === state.workKey &&
@@ -604,11 +1414,16 @@
             const idx = state.segments.findIndex((s) => s.id === ev.segmentId);
             if (idx >= 0) {
               state.segments[idx].audioUrl = ev.audioUrl;
-              renderSegments();
+              if (!state.editingSegmentId) {
+                renderSegments();
+              } else {
+                const readyCount = state.segments.filter((s) => Boolean(s.audioUrl)).length;
+                els.progressText.textContent = `${readyCount} / ${state.segments.length} 生成済み`;
+              }
               if (state.isPlaying && state.waitingForIndex === idx) {
                 window.playFrom(idx);
               }
-            } else {
+            } else if (!state.editingSegmentId) {
               await loadEpisode();
             }
           }
@@ -623,9 +1438,12 @@
       if (params.get("work")) state.workKey = params.get("work");
       if (params.get("ep")) state.episodeId = params.get("ep");
 
-      await loadWorks(true);
+      await Promise.all([loadLlmInfo(), loadWorks(true)]);
       if (state.workKey) {
         await loadEpisode();
+      } else {
+        const j = await apiJson("/api/jobs/current").catch(() => ({ job: null }));
+        renderJobStatus(j.job);
       }
       connectSSE();
     })();
