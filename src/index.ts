@@ -4,6 +4,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { serve } from "@hono/node-server";
 import { PluginRegistry } from "./plugins/base.js";
 import { AozoraPlugin } from "./plugins/aozora.js";
+import { KakuyomuPlugin } from "./plugins/kakuyomu.js";
 import { LocalFilePlugin } from "./plugins/local_file.js";
 import { IrodoriClient } from "./tts/irodori.js";
 import { LocalLlmClient } from "./llm/client.js";
@@ -98,8 +99,9 @@ async function main() {
 
   const store = new WorkStore(DATA_DIR);
 
-  // デフォルト: 青空文庫プラグイン + 補助: ローカルファイルプラグイン
+  // デフォルト: 青空文庫プラグイン + 補助: カクヨム / ローカルファイルプラグイン
   const plugins = new PluginRegistry(new AozoraPlugin());
+  plugins.register(new KakuyomuPlugin());
   plugins.register(new LocalFilePlugin());
 
   const tts = new IrodoriClient();
