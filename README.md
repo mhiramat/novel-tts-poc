@@ -14,8 +14,10 @@
 1. **Node.js 20 以上**
 2. **irodori-cpu** がインストールされていること
 3. 推奨モデル **`irodori-tts-v5-pdd4`**（4ステップ高速推論＋`voice-caption`対応）を事前取得しておくこと
+4. （推奨）**MeCab + UniDic**（`mecab` / `unidic-mecab`）：形態素解析と辞書引きによる高速よみがな変換・固有名詞候補抽出に使用（未導入時はルビ・カスタム辞書のみへ自動フォールバック）
 
 ```bash
+sudo apt install mecab unidic-mecab
 irodori-cpu pull irodori-tts-v5-pdd4
 ```
 
@@ -64,6 +66,8 @@ npm run build
 | `IRODORI_PRECISION` | （未指定＝既定int8） | `int8` / `bf16` / `f32` |
 | `IRODORI_THREADS` | （未指定＝自動） | CPUスレッド数 |
 | `IRODORI_MODE` | `worker` | `worker`（常駐高速化） / `say`（都度起動） |
+| `MECAB_BIN` | `mecab` | `mecab` バイナリのパス |
+| `MECAB_DICDIR` | （`/var/lib/mecab/dic/unidic` を自動検出） | MeCab 辞書ディレクトリの明示上書き |
 | `LOCAL_LLM_BACKEND` | `auto` | `ollama` / `openai` / `auto`（`:11434` を Ollama 自動判定） |
 | `LOCAL_LLM_BASE_URL` | `http://127.0.0.1:11434/v1` | ローカルLLM接続先（Ollama / `llama-server` 等） |
 | `LOCAL_LLM_MODEL` | `qwen3:8b` | ローカルLLM前処理の共通既定モデル |
@@ -80,11 +84,11 @@ npm run build
 1. Antigravity に MCP プロンプト `prepare_novel_reading` または自然文で以下のように指示します。
    - 例: 「青空文庫の『走れメロス』（`https://www.aozora.gr.jp/cards/000035/files/1567_14913.html`）を取得して、キャスト設計と冒頭5セグメントの読み上げ準備をして」
 2. Antigravity が以下の MCP ツールを順に実行します。
-   - `fetch_work` → 青空文庫XHTMLの取得・ルビ辞書抽出・仮想エピソード分割
-   - `get_episode_text` → 本文・ルビ辞書・カスタム読み辞書（作品/作者/共通）の読み込み
-   - `upsert_reading_dict` / `get_reading_dict` / `delete_reading_dict_entries` → 作者特有の表記ゆれ（例：太宰治の「間近か」→「マヂカ」）やTTS誤読語（例：「石工」→「イシク」）を作品・作者・共通辞書へ登録・管理
+   - `fetch_work` → 青空文庫XHTML・カクヨム・ローカルテキストの取得・ルビ辞書抽出・仮想エピソード分割
+   - `prepare_script_draft` → 本文を決定論的にセグメント分割し、単位正規化・カスタム読み辞書・作品ルビ・`MeCab + UniDic` でよみがな変換済みの省トークン台本ドラフトと読み候補（`readingSuggestions`）を取得（生の全文取得用に `get_episode_text` も利用可）
+   - `upsert_reading_dict` / `resolve_reading_suggestions` / `get_reading_dict` / `delete_reading_dict_entries` → 抽出された固有名詞や作者特有の表記ゆれ・TTS誤読語（例：「石工」→「イシク」）を作品・作者・共通辞書へ登録・管理
    - `register_speaker` → 作中属性から `voice-caption` でサンプル音声＆`.voice.gguf` を生成
-   - `save_script_segments` → 地の文/会話文分離・話者特定・感情タグ・難読漢字のカタカナ補正済み台本を保存（保存時にカスタム読み辞書を自動適用）
+   - `apply_script_annotations` → 本文の再出力を行わず、会話の発話者特定と表現演出（感情トーン・間・感情タグ）の差分パッチのみで高速に台本を保存（全文直接指定用の `save_script_segments` も互換維持）
    - `synthesize_segments` → `irodori-cpu` でチャンク別WAVを生成（完了ごとにSSEでUI通知）
 3. 返却されたURL（`http://127.0.0.1:3456/?work=...`）をブラウザで開きます。
    - 左パネルで各話者の声を試聴し、イメージと違えば Antigravity に声の再調整を指示できます。
