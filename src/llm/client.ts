@@ -131,6 +131,7 @@ export class LocalLlmClient {
   private readonly keepAlive: string;
   private readonly numCtx: number;
   private lastLoadedModel: string | null = null;
+  private noThinkParamModels = new Set<string>();
 
   constructor(config?: LocalLlmConfig) {
     const rawBaseUrl =
@@ -407,13 +408,12 @@ export class LocalLlmClient {
     const idle = this.buildIdleSignal(req.signal);
     const tracker = this.createStreamTracker(req.onStreamProgress);
 
-    try {
+    const sendRequest = async (includeThink: boolean): Promise<Response> => {
       const body: Record<string, unknown> = {
         model,
         messages: req.messages,
         stream: true,
         format: req.jsonSchema,
-        think: this.think,
         keep_alive: this.keepAlive,
         options: {
           temperature: req.temperature ?? 0.2,
@@ -421,13 +421,37 @@ export class LocalLlmClient {
           ...(req.maxTokens ? { num_predict: req.maxTokens } : {}),
         },
       };
+      if (includeThink) {
+        body.think = this.think;
+      }
 
-      const res = await fetch(`${this.ollamaOrigin}/api/chat`, {
+      return fetch(`${this.ollamaOrigin}/api/chat`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
         signal: idle.signal,
       });
+    };
+
+    try {
+      const tryWithThink = !this.noThinkParamModels.has(model);
+      let res = await sendRequest(tryWithThink);
+
+      if (tryWithThink && res.status === 400) {
+        const errText = await res.text().catch(() => "");
+        if (/think/i.test(errText)) {
+          this.noThinkParamModels.add(model);
+          console.error(
+            `[novel-tts-mcp] Model "${model}" does not support Ollama think parameter; retrying without think.`,
+          );
+          idle.touch();
+          res = await sendRequest(false);
+        } else {
+          throw new Error(
+            `Ollama API エラー (${res.status} ${res.statusText}, model=${model}): ${errText.slice(0, 300)}`,
+          );
+        }
+      }
 
       if (!res.ok) {
         const text = await res.text().catch(() => "");
