@@ -455,6 +455,52 @@ export function createNovelMcpServer(deps: {
     },
   );
 
+  // 6.3.5. 既存話者同士の別名リンク設定／解除（非破壊）
+  server.tool(
+    "link_speaker_alias",
+    "既存の2話者を別名として非破壊リンクする（targetSpeakerId に null を渡すとリンク解除）。リンク中は親話者の声モデルで合成される",
+    {
+      workKey: z.string().min(1),
+      speakerId: z.string().min(1).describe("別名リンクを張る側の speakerId"),
+      targetSpeakerId: z
+        .string()
+        .min(1)
+        .nullable()
+        .describe("リンク先の親話者 speakerId（null でリンク解除）"),
+    },
+    async ({ workKey, speakerId, targetSpeakerId }) => {
+      const res = await deps.store.linkSpeakerAlias({
+        workKey,
+        speakerId,
+        targetSpeakerId,
+      });
+      return jsonResult({ status: "updated", ...res });
+    },
+  );
+
+  // 6.3.6. 話者の削除（作り直し用）
+  server.tool(
+    "delete_speaker",
+    "登録済み話者と声モデルファイルを削除し、既存台本の参照を fallbackSpeakerId（既定: narrator 等）へ付け替える",
+    {
+      workKey: z.string().min(1),
+      speakerId: z.string().min(1).describe("削除する話者の speakerId"),
+      fallbackSpeakerId: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("削除話者を使っていた台本セグメントの付け替え先 speakerId（省略時は narrator または先頭話者）"),
+    },
+    async ({ workKey, speakerId, fallbackSpeakerId }) => {
+      const res = await deps.store.deleteSpeaker({
+        workKey,
+        speakerId,
+        fallbackSpeakerId,
+      });
+      return jsonResult({ status: "deleted", ...res });
+    },
+  );
+
   // 6.4. エピソード（＝1シーン）単位の各話者デフォルト設定
   server.tool(
     "set_episode_cast_defaults",

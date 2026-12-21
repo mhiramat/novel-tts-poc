@@ -13,6 +13,8 @@ import {
 
 export interface ResolvedSpeechForSynthesis {
   baseSpeaker: SpeakerProfile;
+  /** aliasOf リンクを辿った先の正規話者（リンク無しなら baseSpeaker と同一） */
+  canonicalSpeaker: SpeakerProfile;
   activeVariant?: SpeakerVariant;
   voiceFile: string;
   text: string;
@@ -20,6 +22,26 @@ export interface ResolvedSpeechForSynthesis {
   effectiveDirection?: SpeechDirection;
   effectiveCustomInstructions?: string;
   synthesizedSig: string;
+}
+
+/**
+ * aliasOf リンクを循環検知付きで辿り、最終的な正規話者（声モデルの持ち主）を返す。
+ */
+export function resolveCanonicalSpeaker(
+  speaker: SpeakerProfile,
+  speakers: SpeakerProfile[],
+): SpeakerProfile {
+  const byId = new Map(speakers.map((s) => [s.id, s]));
+  const visited = new Set<string>([speaker.id]);
+  let current = speaker;
+  while (current.aliasOf) {
+    if (visited.has(current.aliasOf)) break;
+    const next = byId.get(current.aliasOf);
+    if (!next) break;
+    visited.add(next.id);
+    current = next;
+  }
+  return current;
 }
 
 /**
@@ -45,18 +67,23 @@ export function resolveEffectiveSpeechForSynthesis(params: {
     );
   }
 
-  const epEntry = params.episodeCast?.speakers.find(
-    (s) => s.speakerId === baseSpeaker.id,
-  );
+  const canonicalSpeaker = resolveCanonicalSpeaker(baseSpeaker, params.speakers);
+
+  const epEntry =
+    params.episodeCast?.speakers.find((s) => s.speakerId === baseSpeaker.id) ??
+    (canonicalSpeaker.id !== baseSpeaker.id
+      ? params.episodeCast?.speakers.find((s) => s.speakerId === canonicalSpeaker.id)
+      : undefined);
   const activeVariantId = params.segment.variantId ?? epEntry?.variantId;
   const activeVariant = activeVariantId
-    ? baseSpeaker.variants?.find((v) => v.id === activeVariantId)
+    ? (canonicalSpeaker.variants?.find((v) => v.id === activeVariantId) ??
+        baseSpeaker.variants?.find((v) => v.id === activeVariantId))
     : undefined;
 
   const voiceFile =
     activeVariant?.kind === "evolution" && activeVariant.voiceFile
       ? activeVariant.voiceFile
-      : baseSpeaker.voiceFile;
+      : canonicalSpeaker.voiceFile;
 
   const segCustom = params.segment.customInstructions?.trim() || undefined;
   const segDirection = normalizeSpeechDirection(params.segment.direction);
@@ -92,6 +119,7 @@ export function resolveEffectiveSpeechForSynthesis(params: {
 
   return {
     baseSpeaker,
+    canonicalSpeaker,
     activeVariant,
     voiceFile,
     text: compiled.text,

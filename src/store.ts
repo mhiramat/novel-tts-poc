@@ -57,6 +57,8 @@ function normalizeSpeakerVariant(v: SpeakerVariant): SpeakerVariant {
 function normalizeSpeakerProfile(sp: SpeakerProfile): SpeakerProfile {
   const name = sp.name.trim();
   const aliases = normalizeAliases(sp.aliases, name);
+  const rawAliasOf = sp.aliasOf?.trim();
+  const aliasOf = rawAliasOf && rawAliasOf !== sp.id ? rawAliasOf : undefined;
   const variants = Array.isArray(sp.variants) && sp.variants.length > 0
     ? sp.variants.map(normalizeSpeakerVariant)
     : undefined;
@@ -64,6 +66,7 @@ function normalizeSpeakerProfile(sp: SpeakerProfile): SpeakerProfile {
     ...sp,
     name,
     aliases,
+    ...(aliasOf ? { aliasOf } : { aliasOf: undefined }),
     variants,
   };
 }
@@ -368,7 +371,13 @@ export class WorkStore {
 
     const nextSpeakers = list
       .filter((s) => s.id !== params.sourceSpeakerId)
-      .map((s) => (s.id === params.targetSpeakerId ? updatedTarget : s));
+      .map((s) => {
+        if (s.id === params.targetSpeakerId) return updatedTarget;
+        if (s.aliasOf === params.sourceSpeakerId) {
+          return normalizeSpeakerProfile({ ...s, aliasOf: params.targetSpeakerId });
+        }
+        return s;
+      });
 
     await this.saveSpeakers(params.workKey, nextSpeakers);
 
@@ -443,6 +452,265 @@ export class WorkStore {
 
     return {
       target: updatedTarget,
+      updatedEpisodes,
+      updatedSegmentCount,
+    };
+  }
+
+  /**
+   * 既存話者 (speakerId) を別の既存話者 (targetSpeakerId) の別名として非破壊リンク、またはリンク解除 (null) する。
+   * リンク時は対象話者の名前・別名を親話者の aliases にも反映し、当該話者セグメントのキャッシュ音声を無効化する。
+   */
+  async linkSpeakerAlias(params: {
+    workKey: string;
+    speakerId: string;
+    targetSpeakerId: string | null;
+  }): Promise<{
+    speaker: SpeakerProfile;
+    target?: SpeakerProfile;
+    invalidatedEpisodes: string[];
+    invalidatedSegmentCount: number;
+  }> {
+    const list = await this.loadSpeakers(params.workKey);
+    const idx = list.findIndex((s) => s.id === params.speakerId);
+    if (idx < 0) {
+      throw new Error(`話者 "${params.speakerId}" が見つかりません。`);
+    }
+
+    const current = list[idx];
+    let resolvedTarget: SpeakerProfile | undefined;
+
+    if (params.targetSpeakerId === null || !params.targetSpeakerId.trim()) {
+      list[idx] = normalizeSpeakerProfile({
+        ...current,
+        aliasOf: undefined,
+        updatedAt: new Date().toISOString(),
+      });
+    } else {
+      const requestedTargetId = params.targetSpeakerId.trim();
+      if (requestedTargetId === params.speakerId) {
+        throw new Error("自分自身を別名リンク先には指定できません。");
+      }
+      const byId = new Map(list.map((s) => [s.id, s]));
+      let rootTarget = byId.get(requestedTargetId);
+      if (!rootTarget) {
+        throw new Error(`リンク先の話者 "${requestedTargetId}" が見つかりません。`);
+      }
+
+      // 循環リンクを防止しつつルート話者へ正規化
+      const visited = new Set<string>([params.speakerId, rootTarget.id]);
+      while (rootTarget.aliasOf) {
+        if (visited.has(rootTarget.aliasOf)) {
+          throw new Error("別名リンクが循環するため設定できません。");
+        }
+        const parent = byId.get(rootTarget.aliasOf);
+        if (!parent) break;
+        visited.add(parent.id);
+        rootTarget = parent;
+      }
+
+      const now = new Date().toISOString();
+      list[idx] = normalizeSpeakerProfile({
+        ...current,
+        aliasOf: rootTarget.id,
+        updatedAt: now,
+      });
+
+      // リンク元を指していた別話者があればルートへ張り替え
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].aliasOf === params.speakerId) {
+          list[i] = normalizeSpeakerProfile({
+            ...list[i],
+            aliasOf: rootTarget.id,
+            updatedAt: now,
+          });
+        }
+      }
+
+      // 親話者の aliases にもリンク元の名前・別名を自動反映
+      const tIdx = list.findIndex((s) => s.id === rootTarget.id);
+      if (tIdx >= 0) {
+        list[tIdx] = normalizeSpeakerProfile({
+          ...list[tIdx],
+          aliases: [
+            ...(list[tIdx].aliases ?? []),
+            current.name,
+            ...(current.aliases ?? []),
+          ],
+          updatedAt: now,
+        });
+        resolvedTarget = list[tIdx];
+      }
+    }
+
+    await this.saveSpeakers(params.workKey, list);
+
+    // 当該話者を参照している全エピソードセグメントの音声キャッシュを無効化
+    const episodesRoot = path.join(this.getWorkDir(params.workKey), "episodes");
+    const invalidatedEpisodes: string[] = [];
+    let invalidatedSegmentCount = 0;
+
+    let epDirs: string[] = [];
+    try {
+      const entries = await fs.readdir(episodesRoot, { withFileTypes: true });
+      epDirs = entries
+        .filter((e) => e.isDirectory() && SAFE_ID_RE.test(e.name))
+        .map((e) => e.name);
+    } catch {
+      epDirs = [];
+    }
+
+    for (const epId of epDirs) {
+      try {
+        const segments = await this.loadScript(params.workKey, epId);
+        let changed = false;
+        for (const seg of segments) {
+          if (seg.speakerId === params.speakerId && seg.audioUrl) {
+            seg.audioUrl = undefined;
+            seg.synthesizedSig = undefined;
+            changed = true;
+            invalidatedSegmentCount++;
+          }
+        }
+        if (changed) {
+          await this.saveScript(params.workKey, epId, segments, true);
+          invalidatedEpisodes.push(epId);
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    return {
+      speaker: list[idx],
+      target: resolvedTarget,
+      invalidatedEpisodes,
+      invalidatedSegmentCount,
+    };
+  }
+
+  /**
+   * 登録済み話者を削除し、関連する声ファイル(.voice.gguf / _sample.wav)を削除する。
+   * 既存エピソードの台本が削除対象話者を参照している場合は fallbackSpeakerId（既定: narrator 等）へ付け替える。
+   */
+  async deleteSpeaker(params: {
+    workKey: string;
+    speakerId: string;
+    fallbackSpeakerId?: string;
+  }): Promise<{
+    deletedSpeakerId: string;
+    fallbackSpeakerId: string | null;
+    updatedEpisodes: string[];
+    updatedSegmentCount: number;
+  }> {
+    const list = await this.loadSpeakers(params.workKey);
+    const target = list.find((s) => s.id === params.speakerId);
+    if (!target) {
+      throw new Error(`話者 "${params.speakerId}" が見つかりません。`);
+    }
+
+    const remaining = list
+      .filter((s) => s.id !== params.speakerId)
+      .map((s) =>
+        s.aliasOf === params.speakerId
+          ? normalizeSpeakerProfile({ ...s, aliasOf: undefined })
+          : s,
+      );
+
+    let fallbackId: string | null = null;
+    if (params.fallbackSpeakerId?.trim()) {
+      const reqId = params.fallbackSpeakerId.trim();
+      if (!remaining.some((s) => s.id === reqId)) {
+        throw new Error(`付け替え先の話者 "${reqId}" が見つかりません。`);
+      }
+      fallbackId = reqId;
+    } else if (remaining.length > 0) {
+      fallbackId =
+        remaining.find((s) => s.id === "narrator")?.id ?? remaining[0].id;
+    }
+
+    await this.saveSpeakers(params.workKey, remaining);
+
+    // 声ファイル・サンプルWAVを削除（失敗しても処理は継続）
+    const voiceDir = this.getVoiceDir(params.workKey);
+    const filesToDelete = new Set<string>([
+      target.voiceFile,
+      path.join(voiceDir, `${target.id}_sample.wav`),
+      path.join(voiceDir, `${target.id}.voice.gguf`),
+    ]);
+    for (const v of target.variants ?? []) {
+      if (v.voiceFile) filesToDelete.add(v.voiceFile);
+      filesToDelete.add(path.join(voiceDir, `${target.id}__${v.id}_sample.wav`));
+      filesToDelete.add(path.join(voiceDir, `${target.id}__${v.id}.voice.gguf`));
+    }
+    for (const f of filesToDelete) {
+      if (f) {
+        await fs.unlink(f).catch(() => {});
+      }
+    }
+
+    // 全エピソードの script.json / episode_cast.json から参照を付け替え・削除
+    const episodesRoot = path.join(this.getWorkDir(params.workKey), "episodes");
+    const updatedEpisodes: string[] = [];
+    let updatedSegmentCount = 0;
+
+    let epDirs: string[] = [];
+    try {
+      const entries = await fs.readdir(episodesRoot, { withFileTypes: true });
+      epDirs = entries
+        .filter((e) => e.isDirectory() && SAFE_ID_RE.test(e.name))
+        .map((e) => e.name);
+    } catch {
+      epDirs = [];
+    }
+
+    for (const epId of epDirs) {
+      let epChanged = false;
+      if (fallbackId) {
+        try {
+          const segments = await this.loadScript(params.workKey, epId);
+          let segChanged = false;
+          for (const seg of segments) {
+            if (seg.speakerId === params.speakerId) {
+              seg.speakerId = fallbackId;
+              seg.variantId = undefined;
+              seg.audioUrl = undefined;
+              seg.synthesizedSig = undefined;
+              segChanged = true;
+              updatedSegmentCount++;
+            }
+          }
+          if (segChanged) {
+            await this.saveScript(params.workKey, epId, segments, true);
+            epChanged = true;
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      try {
+        const epCast = await this.loadEpisodeCast(params.workKey, epId);
+        if (epCast.speakers.some((s) => s.speakerId === params.speakerId)) {
+          await this.saveEpisodeCast(params.workKey, epId, {
+            episodeId: epId,
+            speakers: epCast.speakers.filter((s) => s.speakerId !== params.speakerId),
+            updatedAt: new Date().toISOString(),
+          });
+          epChanged = true;
+        }
+      } catch {
+        // ignore
+      }
+
+      if (epChanged) {
+        updatedEpisodes.push(epId);
+      }
+    }
+
+    return {
+      deletedSpeakerId: params.speakerId,
+      fallbackSpeakerId: fallbackId,
       updatedEpisodes,
       updatedSegmentCount,
     };

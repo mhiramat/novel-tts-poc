@@ -290,11 +290,16 @@ async function reconcileAndExtractCharacters(params: {
   const existingSummary =
     params.existingSpeakers.length > 0
       ? params.existingSpeakers
+          .filter((s) => !s.aliasOf)
           .map((s) => {
+            const linkedNames = params.existingSpeakers
+              .filter((other) => other.aliasOf === s.id)
+              .flatMap((other) => [other.name, ...(other.aliases ?? [])]);
+            const allAliases = [
+              ...new Set([...(s.aliases ?? []), ...linkedNames]),
+            ].filter((a) => a && a !== s.name);
             const aliasPart =
-              s.aliases && s.aliases.length > 0
-                ? ` / 別名: ${s.aliases.join("・")}`
-                : "";
+              allAliases.length > 0 ? ` / 別名: ${allAliases.join("・")}` : "";
             const variantPart =
               s.variants && s.variants.length > 0
                 ? ` / 形態: ${s.variants.map((v) => `${v.id}(${v.label})`).join(", ")}`

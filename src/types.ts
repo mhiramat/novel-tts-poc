@@ -123,6 +123,8 @@ export interface SpeakerProfile {
   id: string;
   name: string;
   aliases?: string[];
+  /** 別の既存話者(speakerId)の別名として非破壊リンクしている場合の参照先ID */
+  aliasOf?: string;
   attributes: string;
   voiceCaption: string;
   defaultInstructions: string;

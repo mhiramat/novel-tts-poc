@@ -566,7 +566,40 @@
 
       <!-- 2. キャスト / 声モデル試聴＆再生成 -->
       <div class="panel">
-        <h2><span>キャスト / 声モデル試聴・再調整</span></h2>
+        <h2>
+          <span>キャスト / 声モデル試聴・再調整</span>
+          <button id="toggleNewSpeakerBtn" class="small" type="button">+ 話者を追加</button>
+        </h2>
+        <div id="newSpeakerForm" class="inline-editor" style="display:none; margin-top:0; margin-bottom:10px; padding-top:0; border-top:none; border-bottom:1px dashed var(--border); padding-bottom:10px;">
+          <div class="row">
+            <input id="newSpIdInput" type="text" placeholder="話者ID (任意・半角英数 例: aoi)" />
+            <input id="newSpNameInput" type="text" placeholder="表示名 (必須 例: 大和葵)" />
+          </div>
+          <div class="field">
+            <label>別名・呼称（カンマ区切り・任意）</label>
+            <input id="newSpAliasesInput" type="text" placeholder="例: 彼女, クラスメイト" />
+          </div>
+          <div class="field">
+            <label>人物属性 (必須)</label>
+            <input id="newSpAttrInput" type="text" placeholder="例: 高校1年生の女子生徒。控えめで優しい性格。" />
+          </div>
+          <div class="field">
+            <label>声質描写 voiceCaption (必須: 誰の声かのみ記述)</label>
+            <textarea id="newSpCapInput" rows="2" placeholder="例: 10代後半の柔らかく澄んだ若い女性の声。落ち着いた中音域。"></textarea>
+          </div>
+          <div class="field">
+            <label>サンプル生成時の基本口調（任意・年齢や性別は書かない）</label>
+            <input id="newSpInstInput" type="text" placeholder="自然な抑揚と明瞭な発音で落ち着いて話す。" />
+          </div>
+          <div class="field">
+            <label>試聴用サンプル文（任意）</label>
+            <input id="newSpSampleInput" type="text" placeholder="空欄なら既定の挨拶文で生成" />
+          </div>
+          <div class="row">
+            <button id="createSpeakerBtn" class="primary small" type="button">声モデルを生成して追加</button>
+            <button id="cancelNewSpeakerBtn" class="small" type="button">キャンセル</button>
+          </div>
+        </div>
         <div id="speakerList" class="empty">まだ話者が登録されていません</div>
       </div>
 
@@ -733,6 +766,17 @@
       jobProgressFill: document.getElementById("jobProgressFill"),
       cancelJobBtn: document.getElementById("cancelJobBtn"),
       speakerList: document.getElementById("speakerList"),
+      toggleNewSpeakerBtn: document.getElementById("toggleNewSpeakerBtn"),
+      newSpeakerForm: document.getElementById("newSpeakerForm"),
+      newSpIdInput: document.getElementById("newSpIdInput"),
+      newSpNameInput: document.getElementById("newSpNameInput"),
+      newSpAliasesInput: document.getElementById("newSpAliasesInput"),
+      newSpAttrInput: document.getElementById("newSpAttrInput"),
+      newSpCapInput: document.getElementById("newSpCapInput"),
+      newSpInstInput: document.getElementById("newSpInstInput"),
+      newSpSampleInput: document.getElementById("newSpSampleInput"),
+      createSpeakerBtn: document.getElementById("createSpeakerBtn"),
+      cancelNewSpeakerBtn: document.getElementById("cancelNewSpeakerBtn"),
       suggestionCountBadge: document.getElementById("suggestionCountBadge"),
       suggestionList: document.getElementById("suggestionList"),
       dictSurfaceInput: document.getElementById("dictSurfaceInput"),
@@ -1128,9 +1172,26 @@
                   })
                   .join("")
               : "";
+          const linkedTarget = sp.aliasOf
+            ? state.speakers.find((other) => other.id === sp.aliasOf)
+            : null;
+          const aliasLinkBanner = sp.aliasOf
+            ? `<div class="alias-bar" style="align-items:center;">
+                 <span class="badge warn">別名リンク → ${escapeHtml(linkedTarget ? `${linkedTarget.name} (${linkedTarget.id})` : sp.aliasOf)}</span>
+                 <button class="small" type="button" onclick="unlinkSpeakerAlias('${escapeHtml(sp.id)}')">リンク解除</button>
+               </div>`
+            : "";
+          const linkTargets = state.speakers
+            .filter((other) => other.id !== sp.id && other.aliasOf !== sp.id)
+            .map((other) => `<option value="${escapeHtml(other.id)}" ${sp.aliasOf === other.id ? "selected" : ""}>${escapeHtml(other.name)} (${escapeHtml(other.id)})</option>`)
+            .join("");
           const mergeTargets = state.speakers
             .filter((other) => other.id !== sp.id)
             .map((other) => `<option value="${escapeHtml(other.id)}">${escapeHtml(other.name)} (${escapeHtml(other.id)})</option>`)
+            .join("");
+          const deleteFallbackTargets = state.speakers
+            .filter((other) => other.id !== sp.id)
+            .map((other) => `<option value="${escapeHtml(other.id)}" ${other.id === "narrator" ? "selected" : ""}>${escapeHtml(other.name)} (${escapeHtml(other.id)})</option>`)
             .join("");
 
           return `
@@ -1146,6 +1207,7 @@
               <button class="small" type="button" onclick="toggleEditSpeaker('${escapeHtml(sp.id)}', 'meta')">${isMetaEdit ? "閉じる" : "別名・形態"}</button>
             </div>
           </div>
+          ${aliasLinkBanner}
           ${aliasesHtml}
           <div class="speaker-meta">
             <div><strong>属性:</strong> ${escapeHtml(sp.attributes)}</div>
@@ -1226,18 +1288,48 @@
               </details>
 
               ${
-                mergeTargets
+                linkTargets
                   ? `
-              <details class="sub-box">
-                <summary>重複キャラを別の話者へ統合（マージ）</summary>
+              <details class="sub-box" ${sp.aliasOf ? "open" : ""}>
+                <summary>別の既存キャラへ別名リンク（声共有・後から解除可）</summary>
                 <div class="row" style="margin-top:6px;">
-                  <select id="merge-target-${escapeHtml(sp.id)}">${mergeTargets}</select>
-                  <button class="danger small" type="button" onclick="mergeSpeakerInto('${escapeHtml(sp.id)}')">統合する</button>
+                  <select id="link-target-${escapeHtml(sp.id)}">${linkTargets}</select>
+                  <button class="primary small" type="button" onclick="linkSpeakerAliasTo('${escapeHtml(sp.id)}')">別名としてリンク</button>
+                  ${sp.aliasOf ? `<button class="small" type="button" onclick="unlinkSpeakerAlias('${escapeHtml(sp.id)}')">解除</button>` : ""}
                 </div>
               </details>
               `
                   : ""
               }
+
+              ${
+                mergeTargets
+                  ? `
+              <details class="sub-box">
+                <summary>重複キャラを完全統合（マージしてこの話者を消去）</summary>
+                <div class="row" style="margin-top:6px;">
+                  <select id="merge-target-${escapeHtml(sp.id)}">${mergeTargets}</select>
+                  <button class="danger small" type="button" onclick="mergeSpeakerInto('${escapeHtml(sp.id)}')">完全統合</button>
+                </div>
+              </details>
+              `
+                  : ""
+              }
+
+              <details class="sub-box">
+                <summary style="color:var(--danger);">この話者を削除（声モデル削除・作り直し用）</summary>
+                ${
+                  deleteFallbackTargets
+                    ? `<div class="field" style="margin-top:6px;">
+                         <label>この話者を使っている台本セリフの付け替え先</label>
+                         <select id="del-fallback-${escapeHtml(sp.id)}">${deleteFallbackTargets}</select>
+                       </div>`
+                    : ""
+                }
+                <div class="row" style="margin-top:6px;">
+                  <button class="danger small" type="button" onclick="deleteSpeaker('${escapeHtml(sp.id)}')">話者を削除</button>
+                </div>
+              </details>
             </div>
           `
               : ""
@@ -1342,6 +1434,73 @@
           { method: "DELETE" },
         );
         showToast("バリアントを削除しました");
+        await loadEpisode();
+      } catch (err) {
+        showToast(`削除エラー: ${err.message}`);
+      }
+    };
+
+    window.linkSpeakerAliasTo = async function (speakerId) {
+      if (!state.workKey) return;
+      const targetSpeakerId = document.getElementById(`link-target-${speakerId}`)?.value;
+      if (!targetSpeakerId) return;
+      try {
+        const res = await apiJson(
+          `/api/works/${encodeURIComponent(state.workKey)}/speakers/${encodeURIComponent(speakerId)}/alias-link`,
+          {
+            method: "PUT",
+            body: JSON.stringify({ targetSpeakerId }),
+          },
+        );
+        state.editingSpeakerId = null;
+        state.editingSpeakerTab = null;
+        showToast(
+          `「${speakerId}」を「${targetSpeakerId}」の別名としてリンクしました` +
+            (res.invalidatedSegmentCount ? `（${res.invalidatedSegmentCount} 件を再合成待ちに更新）` : ""),
+        );
+        await loadEpisode();
+      } catch (err) {
+        showToast(`リンクエラー: ${err.message}`);
+      }
+    };
+
+    window.unlinkSpeakerAlias = async function (speakerId) {
+      if (!state.workKey) return;
+      try {
+        await apiJson(
+          `/api/works/${encodeURIComponent(state.workKey)}/speakers/${encodeURIComponent(speakerId)}/alias-link`,
+          {
+            method: "PUT",
+            body: JSON.stringify({ targetSpeakerId: null }),
+          },
+        );
+        showToast(`「${speakerId}」の別名リンクを解除しました`);
+        await loadEpisode();
+      } catch (err) {
+        showToast(`解除エラー: ${err.message}`);
+      }
+    };
+
+    window.deleteSpeaker = async function (speakerId) {
+      if (!state.workKey) return;
+      const fallbackSpeakerId = document.getElementById(`del-fallback-${speakerId}`)?.value || undefined;
+      if (!confirm(`話者 "${speakerId}" と声モデルファイルを削除します。よろしいですか？`)) {
+        return;
+      }
+      try {
+        const res = await apiJson(
+          `/api/works/${encodeURIComponent(state.workKey)}/speakers/${encodeURIComponent(speakerId)}`,
+          {
+            method: "DELETE",
+            body: JSON.stringify({ fallbackSpeakerId }),
+          },
+        );
+        state.editingSpeakerId = null;
+        state.editingSpeakerTab = null;
+        showToast(
+          `話者「${speakerId}」を削除しました` +
+            (res.updatedSegmentCount ? `（${res.updatedSegmentCount} セグメントを ${res.fallbackSpeakerId} へ付け替え）` : ""),
+        );
         await loadEpisode();
       } catch (err) {
         showToast(`削除エラー: ${err.message}`);
@@ -1969,6 +2128,67 @@
         showToast(`実行エラー: ${err.message}`);
       }
     }
+
+    els.toggleNewSpeakerBtn.addEventListener("click", () => {
+      if (!state.workKey) {
+        showToast("先に作品を選択してください");
+        return;
+      }
+      const visible = els.newSpeakerForm.style.display !== "none";
+      els.newSpeakerForm.style.display = visible ? "none" : "flex";
+    });
+
+    els.cancelNewSpeakerBtn.addEventListener("click", () => {
+      els.newSpeakerForm.style.display = "none";
+    });
+
+    els.createSpeakerBtn.addEventListener("click", async () => {
+      if (!state.workKey) return;
+      const speakerId = els.newSpIdInput.value.trim() || undefined;
+      const name = els.newSpNameInput.value.trim();
+      const aliases = (els.newSpAliasesInput.value || "")
+        .split(/[,、，\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const attributes = els.newSpAttrInput.value.trim();
+      const voiceCaption = els.newSpCapInput.value.trim();
+      const defaultInstructions = els.newSpInstInput.value.trim() || undefined;
+      const sampleText = els.newSpSampleInput.value.trim() || undefined;
+
+      if (!name || !attributes || !voiceCaption) {
+        showToast("表示名・人物属性・声質描写(voiceCaption)を入力してください");
+        return;
+      }
+      try {
+        const res = await apiJson(
+          `/api/works/${encodeURIComponent(state.workKey)}/speakers`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              speakerId,
+              name,
+              aliases: aliases.length ? aliases : undefined,
+              attributes,
+              voiceCaption,
+              defaultInstructions,
+              sampleText,
+            }),
+          },
+        );
+        els.newSpIdInput.value = "";
+        els.newSpNameInput.value = "";
+        els.newSpAliasesInput.value = "";
+        els.newSpAttrInput.value = "";
+        els.newSpCapInput.value = "";
+        els.newSpInstInput.value = "";
+        els.newSpSampleInput.value = "";
+        els.newSpeakerForm.style.display = "none";
+        if (res.job) renderJobStatus(res.job);
+        showToast(`新規話者「${name} (${res.speakerId})」の声モデル生成を開始しました`);
+      } catch (err) {
+        showToast(`作成エラー: ${err.message}`);
+      }
+    });
 
     els.saveEpisodeCastBtn.addEventListener("click", async () => {
       if (!state.workKey) return;

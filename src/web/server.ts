@@ -98,6 +98,27 @@ const MergeSpeakerBodySchema = z.object({
   targetSpeakerId: z.string().min(1),
 });
 
+const CreateSpeakerBodySchema = z.object({
+  speakerId: z
+    .string()
+    .regex(/^[a-z0-9_-]+$/, "speakerIdは半角小文字英数字・ハイフン・アンダースコアのみ")
+    .optional(),
+  name: z.string().min(1),
+  aliases: z.array(z.string()).optional(),
+  attributes: z.string().min(1),
+  voiceCaption: z.string().min(1),
+  defaultInstructions: z.string().optional(),
+  sampleText: z.string().optional(),
+});
+
+const DeleteSpeakerBodySchema = z.object({
+  fallbackSpeakerId: z.string().min(1).optional(),
+});
+
+const LinkSpeakerAliasBodySchema = z.object({
+  targetSpeakerId: z.string().min(1).nullable(),
+});
+
 const PutEpisodeCastBodySchema = z.object({
   speakers: z.array(
     z.object({
@@ -701,6 +722,102 @@ export function createWebApp(deps: {
         targetSpeakerId: body.targetSpeakerId,
       });
       return c.json({ status: "merged", ...res });
+    } catch (err) {
+      return c.json({ error: errorMessageFor(err) }, errorStatusFor(err));
+    }
+  });
+
+  // 話者の手動新規作成（削除後の作り直し含む）API
+  app.post("/api/works/:workKey/speakers", async (c) => {
+    if (!pipeline || !jobs) {
+      return c.json({ error: "Preprocess pipeline is not configured" }, 503);
+    }
+    const { workKey } = c.req.param();
+    try {
+      const body = CreateSpeakerBodySchema.parse(await c.req.json());
+      const existing = await store.loadSpeakers(workKey);
+      const usedIds = new Set(existing.map((s) => s.id));
+
+      let speakerId = body.speakerId?.trim().toLowerCase();
+      if (!speakerId) {
+        let idx = existing.length + 1;
+        do {
+          speakerId = `char_${idx++}`;
+        } while (usedIds.has(speakerId));
+      } else if (usedIds.has(speakerId)) {
+        return c.json(
+          { error: `speakerId "${speakerId}" は既に登録されています。別のIDを指定するか既存を削除してください。` },
+          409,
+        );
+      }
+
+      const designed = {
+        speakerId,
+        name: body.name.trim(),
+        aliases: body.aliases?.map((a) => a.trim()).filter(Boolean),
+        attributes: body.attributes.trim(),
+        voiceCaption: body.voiceCaption.trim(),
+        defaultInstructions:
+          body.defaultInstructions?.trim() || "自然な抑揚と明瞭な発音で落ち着いて話す。",
+        sampleText:
+          body.sampleText?.trim() || `こんにちは、${body.name.trim()}です。よろしくお願いします。`,
+      };
+
+      const { job } = jobs.startJob(
+        {
+          kind: `speaker_create:${speakerId}`,
+          workKey,
+          initialPhase: "cast",
+          initialMessage: `新規話者の声モデルを作成中: ${designed.name} (${speakerId})`,
+        },
+        async ({ signal, report }) => {
+          await llm?.unloadModel();
+          const created = await pipeline.materializeSpeakers({
+            workKey,
+            designed: [designed],
+            signal,
+            onProgress: report,
+          });
+          return created[0];
+        },
+      );
+      return c.json({ status: "started", speakerId, job }, 202);
+    } catch (err) {
+      return c.json({ error: errorMessageFor(err) }, errorStatusFor(err));
+    }
+  });
+
+  // 話者の削除API（声ファイル削除＋既存台本の参照先付け替え）
+  app.delete("/api/works/:workKey/speakers/:speakerId", async (c) => {
+    const { workKey, speakerId } = c.req.param();
+    try {
+      const queryFallback = c.req.query("fallbackSpeakerId");
+      const rawBody = await c.req.json().catch(() => ({}));
+      const parsed = DeleteSpeakerBodySchema.parse(rawBody);
+      const fallbackSpeakerId = parsed.fallbackSpeakerId ?? queryFallback ?? undefined;
+
+      const res = await store.deleteSpeaker({
+        workKey,
+        speakerId,
+        fallbackSpeakerId,
+      });
+      return c.json({ status: "deleted", ...res });
+    } catch (err) {
+      return c.json({ error: errorMessageFor(err) }, errorStatusFor(err));
+    }
+  });
+
+  // 既存話者同士の別名リンク設定／解除API（非破壊・解除可）
+  app.put("/api/works/:workKey/speakers/:speakerId/alias-link", async (c) => {
+    const { workKey, speakerId } = c.req.param();
+    try {
+      const body = LinkSpeakerAliasBodySchema.parse(await c.req.json());
+      const res = await store.linkSpeakerAlias({
+        workKey,
+        speakerId,
+        targetSpeakerId: body.targetSpeakerId,
+      });
+      return c.json({ status: "updated", ...res });
     } catch (err) {
       return c.json({ error: errorMessageFor(err) }, errorStatusFor(err));
     }

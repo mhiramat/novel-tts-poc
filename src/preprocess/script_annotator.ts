@@ -7,7 +7,10 @@ import {
   normalizeSpeechDirection,
   type SpeechDirection,
 } from "../direction/presets.js";
-import { resolveEffectiveSpeechForSynthesis } from "../direction/resolver.js";
+import {
+  resolveCanonicalSpeaker,
+  resolveEffectiveSpeechForSynthesis,
+} from "../direction/resolver.js";
 import type { LocalLlmClient } from "../llm/client.js";
 import { cleanUnsupportedTagsFromTtsText } from "../tts/irodori_tags.js";
 import type {
@@ -178,19 +181,22 @@ export function resolveSpeakerId(
     }
   }
 
-  const byId = new Map(speakers.map((s) => [s.id.toLowerCase(), s.id]));
+  const byId = new Map(speakers.map((s) => [s.id.toLowerCase(), s]));
   if (byId.has(key)) {
-    return { speakerId: byId.get(key)! };
+    const canonical = resolveCanonicalSpeaker(byId.get(key)!, speakers);
+    return { speakerId: canonical.id };
   }
 
   // 表示名・エイリアスの完全一致を優先
   for (const sp of speakers) {
     if (sp.name === trimmed || sp.aliases?.includes(trimmed)) {
-      return { speakerId: sp.id };
+      const canonical = resolveCanonicalSpeaker(sp, speakers);
+      return { speakerId: canonical.id };
     }
     for (const v of sp.variants ?? []) {
       if (v.aliases?.includes(trimmed)) {
-        return { speakerId: sp.id, variantId: v.id };
+        const canonical = resolveCanonicalSpeaker(sp, speakers);
+        return { speakerId: canonical.id, variantId: v.id };
       }
     }
   }
@@ -202,7 +208,8 @@ export function resolveSpeakerId(
       (s.aliases?.some((a) => a.length >= 2 && trimmed.includes(a)) ?? false),
   );
   if (byPartial) {
-    return { speakerId: byPartial.id };
+    const canonical = resolveCanonicalSpeaker(byPartial, speakers);
+    return { speakerId: canonical.id };
   }
 
   return {
@@ -348,11 +355,25 @@ function buildSpeakerListText(
   const epMap = new Map(
     (episodeCast?.speakers ?? []).map((s) => [s.speakerId, s]),
   );
+  // aliasOf でリンクされた話者の名前は親話者の別名としてまとめて提示する
+  const linkedAliasesMap = new Map<string, string[]>();
+  for (const s of speakers) {
+    if (!s.aliasOf) continue;
+    const canonical = resolveCanonicalSpeaker(s, speakers);
+    const list = linkedAliasesMap.get(canonical.id) ?? [];
+    list.push(s.name, ...(s.aliases ?? []));
+    linkedAliasesMap.set(canonical.id, list);
+  }
+
   return speakers
+    .filter((s) => !s.aliasOf)
     .map((s) => {
+      const combinedAliases = [
+        ...new Set([...(s.aliases ?? []), ...(linkedAliasesMap.get(s.id) ?? [])]),
+      ].filter((a) => a && a !== s.name);
       const aliasPart =
-        s.aliases && s.aliases.length > 0
-          ? ` / 別名: ${s.aliases.join("・")}`
+        combinedAliases.length > 0
+          ? ` / 別名: ${combinedAliases.join("・")}`
           : "";
       const epDef = epMap.get(s.id);
       const activeVar = epDef?.variantId
@@ -404,7 +425,10 @@ export async function annotateDraftSegmentsWithLocalLlm(params: {
     throw new Error("登録済み話者が存在しません。先にキャスト設計を行ってください。");
   }
 
-  const speakerIds = params.speakers.map((s) => s.id);
+  const canonicalSpeakers = params.speakers.filter((s) => !s.aliasOf);
+  const speakerIds = (
+    canonicalSpeakers.length > 0 ? canonicalSpeakers : params.speakers
+  ).map((s) => s.id);
   const annotateJsonSchema =
     mode === "speaker_only"
       ? buildSpeakerOnlyJsonSchema(speakerIds)
