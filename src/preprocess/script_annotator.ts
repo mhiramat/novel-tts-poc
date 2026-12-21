@@ -1,14 +1,39 @@
 import { z } from "zod";
+import {
+  DELIVERY_STATES,
+  EMOTION_INTENSITIES,
+  EMOTION_TYPES,
+  MAX_DELIVERY_STATES,
+  normalizeSpeechDirection,
+  type SpeechDirection,
+} from "../direction/presets.js";
+import { resolveEffectiveSpeechForSynthesis } from "../direction/resolver.js";
 import type { LocalLlmClient } from "../llm/client.js";
-import type { ScriptSegment, SpeakerProfile } from "../types.js";
+import { cleanUnsupportedTagsFromTtsText } from "../tts/irodori_tags.js";
+import type {
+  AnnotationMode,
+  EpisodeCastConfig,
+  ScriptSegment,
+  SpeakerProfile,
+} from "../types.js";
 import type { ConvertedDraftSegment } from "./reading_converter.js";
 import type { DraftSegment } from "./splitter.js";
+
+/**
+ * @deprecated Step 4 の MCP 更新までの過渡的互換定数（[笑い] は完全廃止済み）
+ */
+export const ALLOWED_INLINE_TAGS_LIST = ["[pause]"] as const;
 
 export interface SparseAnnotationInput {
   id: number;
   speakerId?: string;
+  variantId?: string;
+  direction?: SpeechDirection;
+  customInstructions?: string;
+  /** @deprecated 旧API互換。customInstructions として扱う */
   instructions?: string;
   pauseAfterMs?: number;
+  /** @deprecated 廃止済み（未対応タグ発話事故防止のため無視） */
   emotionTag?: string;
   ttsTextOverride?: string;
 }
@@ -16,33 +41,65 @@ export interface SparseAnnotationInput {
 export interface SegmentAnnotation {
   id: number;
   speakerId: string;
-  instructions: string;
+  variantId?: string;
+  direction?: SpeechDirection;
   pauseAfterMs: number;
-  emotionTag?: string;
 }
 
-const RawAnnotationSchema = z.object({
+const DirectionInputSchema = z.object({
+  emotion: z.enum(EMOTION_TYPES).optional(),
+  intensity: z.enum(EMOTION_INTENSITIES).optional(),
+  states: z.array(z.enum(DELIVERY_STATES)).max(MAX_DELIVERY_STATES).optional(),
+});
+
+const RawSpeakerOnlyAnnotationSchema = z.object({
+  id: z.number().int().positive(),
+  speakerId: z.string().min(1),
+});
+
+const SpeakerOnlyResponseSchema = z.object({
+  annotations: z.array(RawSpeakerOnlyAnnotationSchema),
+});
+
+const RawExpressiveAnnotationSchema = z.object({
   id: z.number().int().positive(),
   speakerId: z.string().min(1).optional(),
-  instructions: z.string().optional().default(""),
+  direction: DirectionInputSchema.optional(),
   pauseAfterMs: z.number().int().min(0).max(5000).optional(),
-  emotionTag: z.string().optional(),
 });
 
-const AnnotateChunkResponseSchema = z.object({
-  annotations: z.array(RawAnnotationSchema),
+const ExpressiveResponseSchema = z.object({
+  annotations: z.array(RawExpressiveAnnotationSchema),
 });
 
-export const ALLOWED_INLINE_TAGS_LIST = [
-  "[笑い]",
-  "[pause]",
-  "[soft breathy giggle]",
-  "[sharp gasp]",
-] as const;
+function buildSpeakerOnlyJsonSchema(speakerIds: string[]): Record<string, unknown> {
+  const speakerProp: Record<string, unknown> =
+    speakerIds.length > 0
+      ? { type: "string", enum: speakerIds }
+      : { type: "string" };
 
-const ALLOWED_INLINE_TAGS = new Set<string>(ALLOWED_INLINE_TAGS_LIST);
+  return {
+    type: "object",
+    additionalProperties: false,
+    required: ["annotations"],
+    properties: {
+      annotations: {
+        type: "array",
+        items: {
+          type: "object",
+          additionalProperties: false,
+          required: ["id", "speakerId"],
+          properties: {
+            id: { type: "integer" },
+            speakerId: speakerProp,
+          },
+        },
+      },
+    },
+  };
+}
 
-function buildAnnotateJsonSchema(speakerIds: string[]): Record<string, unknown> {
+function buildExpressiveJsonSchema(speakerIds: string[]): Record<string, unknown> {
   const speakerProp: Record<string, unknown> =
     speakerIds.length > 0
       ? { type: "string", enum: speakerIds }
@@ -62,9 +119,20 @@ function buildAnnotateJsonSchema(speakerIds: string[]): Record<string, unknown> 
           properties: {
             id: { type: "integer" },
             speakerId: speakerProp,
-            instructions: { type: "string" },
+            direction: {
+              type: "object",
+              additionalProperties: false,
+              properties: {
+                emotion: { type: "string", enum: [...EMOTION_TYPES] },
+                intensity: { type: "string", enum: [...EMOTION_INTENSITIES] },
+                states: {
+                  type: "array",
+                  maxItems: MAX_DELIVERY_STATES,
+                  items: { type: "string", enum: [...DELIVERY_STATES] },
+                },
+              },
+            },
             pauseAfterMs: { type: "integer" },
-            emotionTag: { type: "string", enum: [...ALLOWED_INLINE_TAGS_LIST] },
           },
         },
       },
@@ -72,28 +140,24 @@ function buildAnnotateJsonSchema(speakerIds: string[]): Record<string, unknown> 
   };
 }
 
-export function computeDefaultPauseAfterMs(seg: Pick<DraftSegment, "isParagraphEnd" | "displayText">): number {
+export function computeDefaultPauseAfterMs(
+  seg: Pick<DraftSegment, "isParagraphEnd" | "displayText">,
+): number {
   if (seg.isParagraphEnd) return 600;
   if (/[…―ー]{2,}[」』]?$/.test(seg.displayText)) return 500;
   return 300;
 }
 
-export function normalizeEmotionTag(raw?: string): string | undefined {
-  if (!raw) return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  if (ALLOWED_INLINE_TAGS.has(trimmed)) return trimmed;
-  return undefined;
-}
-
+/**
+ * 話者ID・表示名・エイリアス・バリアント別名から登録済みの基本形 speakerId（および任意 variantId）を解決する。
+ */
 export function resolveSpeakerId(
   rawSpeakerId: string | undefined,
   segType: "narration" | "dialogue",
   speakers: SpeakerProfile[],
   narratorId: string,
-): { speakerId: string; warning?: string } {
+): { speakerId: string; variantId?: string; warning?: string } {
   if (segType === "narration") {
-    // もし明示的に登録済み話者（独白など）が指定されていて存在すれば許可するのではなく、地の文は原則 narrator とする
     return { speakerId: narratorId };
   }
   if (!rawSpeakerId || !rawSpeakerId.trim()) {
@@ -102,18 +166,48 @@ export function resolveSpeakerId(
       warning: `会話セグメントで speakerId が省略されたため "${narratorId}" にフォールバックしました`,
     };
   }
+
+  const trimmed = rawSpeakerId.trim();
+  const key = trimmed.toLowerCase();
+
+  // "speakerId:variantId" 形式の指定に対応
+  if (key.includes(":")) {
+    const [spPart, varPart] = key.split(":", 2);
+    const sp = speakers.find((s) => s.id.toLowerCase() === spPart);
+    if (sp) {
+      const matchedVar = sp.variants?.find((v) => v.id.toLowerCase() === varPart);
+      return {
+        speakerId: sp.id,
+        variantId: matchedVar?.id,
+      };
+    }
+  }
+
   const byId = new Map(speakers.map((s) => [s.id.toLowerCase(), s.id]));
-  const key = rawSpeakerId.trim().toLowerCase();
   if (byId.has(key)) {
     return { speakerId: byId.get(key)! };
   }
 
-  // 小型LLMが speakerId ではなく日本語の表示名を返した場合の救済
-  const byName = speakers.find(
-    (s) => s.name === rawSpeakerId.trim() || rawSpeakerId.trim().includes(s.name),
+  // 表示名・エイリアスの完全一致を優先
+  for (const sp of speakers) {
+    if (sp.name === trimmed || sp.aliases?.includes(trimmed)) {
+      return { speakerId: sp.id };
+    }
+    for (const v of sp.variants ?? []) {
+      if (v.aliases?.includes(trimmed)) {
+        return { speakerId: sp.id, variantId: v.id };
+      }
+    }
+  }
+
+  // 部分一致フォールバック
+  const byPartial = speakers.find(
+    (s) =>
+      trimmed.includes(s.name) ||
+      (s.aliases?.some((a) => a.length >= 2 && trimmed.includes(a)) ?? false),
   );
-  if (byName) {
-    return { speakerId: byName.id };
+  if (byPartial) {
+    return { speakerId: byPartial.id };
   }
 
   return {
@@ -123,13 +217,18 @@ export function resolveSpeakerId(
 }
 
 /**
- * よみがな変換済みのドラフトセグメント配列にスパースな演出注釈パッチを合成し、最終的な ScriptSegment[] を構築する。
- * ローカルLLMパイプラインとMCP省トークン台本化ツールの双方で共通利用する。
+ * よみがな変換済みのドラフトセグメント配列にスパースな注釈パッチを合成し、最終的な ScriptSegment[] を構築する。
+ *
+ * 重要設計:
+ * - 話者の defaultInstructions はセグメントへコピー（焼き込み）しない。
+ *   演出未指定のセグメントは direction=undefined, customInstructions=undefined のまま保存し、
+ *   音声合成時に現在の話者・エピソード設定から動的に解決する。
  */
 export function mergeAnnotationsIntoConvertedSegments(params: {
   convertedSegments: ConvertedDraftSegment[];
   patches: SparseAnnotationInput[];
   speakers: SpeakerProfile[];
+  episodeCast?: EpisodeCastConfig | null;
   previousSegments?: ScriptSegment[];
   allowNarrationSpeakerOverride?: boolean;
 }): {
@@ -151,6 +250,10 @@ export function mergeAnnotationsIntoConvertedSegments(params: {
     (params.previousSegments ?? []).map((s) => [s.id, s]),
   );
 
+  const defaultInstSet = new Set(
+    params.speakers.map((s) => s.defaultInstructions.trim()).filter(Boolean),
+  );
+
   const warnings: string[] = [];
 
   const segments: ScriptSegment[] = params.convertedSegments.map((seg) => {
@@ -158,10 +261,12 @@ export function mergeAnnotationsIntoConvertedSegments(params: {
     const patch = patchMap.get(seg.id);
 
     let speakerId = narrator.id;
+    let variantId: string | undefined;
+
     if (!patch) {
       if (seg.type === "dialogue") {
         warnings.push(
-          `#${seg.id}: 会話セグメントの演出指定が省略されたため "${narrator.id}" にフォールバックしました`,
+          `#${seg.id}: 会話セグメントの発話者指定が省略されたため "${narrator.id}" にフォールバックしました`,
         );
       }
     } else if (seg.type === "narration" && !params.allowNarrationSpeakerOverride) {
@@ -176,52 +281,104 @@ export function mergeAnnotationsIntoConvertedSegments(params: {
         narrator.id,
       );
       speakerId = resolved.speakerId;
+      variantId = patch.variantId?.trim() || resolved.variantId;
       if (resolved.warning) {
         warnings.push(`#${seg.id}: ${resolved.warning}`);
       }
     }
 
-    const speakerObj =
-      params.speakers.find((s) => s.id === speakerId) ?? narrator;
+    const direction = normalizeSpeechDirection(patch?.direction);
+    const rawCustom = (patch?.customInstructions ?? patch?.instructions)?.trim();
+    const customInstructions =
+      rawCustom && !defaultInstSet.has(rawCustom) ? rawCustom : undefined;
 
-    const instructions =
-      patch?.instructions?.trim() || speakerObj.defaultInstructions;
     const pauseAfterMs =
       patch?.pauseAfterMs !== undefined
         ? Math.min(5000, Math.max(0, Math.trunc(patch.pauseAfterMs)))
         : defaultPause;
-    const emotionTag = normalizeEmotionTag(patch?.emotionTag);
 
-    let ttsText = patch?.ttsTextOverride?.trim() || seg.ttsText;
-    if (emotionTag && !ttsText.includes(emotionTag)) {
-      ttsText = `${emotionTag}${ttsText}`;
-    }
+    const rawTtsText = patch?.ttsTextOverride?.trim() || seg.ttsText;
+    const ttsText = cleanUnsupportedTagsFromTtsText(rawTtsText) || rawTtsText;
 
-    const old = prevMap.get(seg.id);
-    const canReuseAudio =
-      old?.audioUrl &&
-      old.speakerId === speakerId &&
-      old.ttsText === ttsText &&
-      (old.instructions ?? "") === (instructions ?? "");
-
-    return {
+    const candidate: ScriptSegment = {
       id: seg.id,
       type: seg.type,
       speakerId,
+      ...(variantId ? { variantId } : {}),
       displayText: seg.displayText,
       ttsText,
-      instructions,
+      ...(direction ? { direction } : {}),
+      ...(customInstructions ? { customInstructions } : {}),
       pauseAfterMs,
-      audioUrl: canReuseAudio ? old.audioUrl : undefined,
     };
+
+    const old = prevMap.get(seg.id);
+    let canReuseAudio = false;
+    if (old?.audioUrl) {
+      try {
+        const nextResolved = resolveEffectiveSpeechForSynthesis({
+          segment: candidate,
+          speakers: params.speakers,
+          episodeCast: params.episodeCast,
+        });
+        if (old.synthesizedSig) {
+          canReuseAudio = old.synthesizedSig === nextResolved.synthesizedSig;
+        } else {
+          const oldResolved = resolveEffectiveSpeechForSynthesis({
+            segment: old,
+            speakers: params.speakers,
+            episodeCast: params.episodeCast,
+          });
+          canReuseAudio = oldResolved.synthesizedSig === nextResolved.synthesizedSig;
+        }
+        if (canReuseAudio) {
+          candidate.audioUrl = old.audioUrl;
+          candidate.synthesizedSig = nextResolved.synthesizedSig;
+        }
+      } catch {
+        canReuseAudio = false;
+      }
+    }
+
+    return candidate;
   });
 
   return { segments, warnings };
 }
 
+function buildSpeakerListText(
+  speakers: SpeakerProfile[],
+  episodeCast?: EpisodeCastConfig | null,
+): string {
+  const epMap = new Map(
+    (episodeCast?.speakers ?? []).map((s) => [s.speakerId, s]),
+  );
+  return speakers
+    .map((s) => {
+      const aliasPart =
+        s.aliases && s.aliases.length > 0
+          ? ` / 別名: ${s.aliases.join("・")}`
+          : "";
+      const epDef = epMap.get(s.id);
+      const activeVar = epDef?.variantId
+        ? s.variants?.find((v) => v.id === epDef.variantId)
+        : undefined;
+      const modePart = activeVar ? ` [この話の状態: ${activeVar.label}]` : "";
+      return `- ${s.id}: ${s.name}${aliasPart}（${s.attributes}）${modePart}`;
+    })
+    .join("\n");
+}
+
 /**
- * ローカルLLMを用いて「文脈に基づく発話者特定と表現演出（instructions / pause / emotionTag）のみ」を高速注釈する。
- * よみがな変換は事前に形態素解析＋辞書引きで完了しているため、LLMはスパースな演出パッチのみを出力する。
+ * ローカルLLMを用いて台本注釈を行う。
+ *
+ * 2モードに対応:
+ * - "speaker_only"（既定・最速）:
+ *   会話文の speakerId 推定のみを行う。地の文のみのチャンクはLLM呼び出しをスキップ。
+ *   演出は一切付与せず Irodori-TTS の話者モデルに完全委任する。
+ * - "expressive":
+ *   通常セリフは speakerId のみとしつつ、感情が大きく動く要所（1〜2割）のみ
+ *   構造化演出パターン (emotion × intensity + states) を付与する。
  */
 export async function annotateDraftSegmentsWithLocalLlm(params: {
   llm: LocalLlmClient;
@@ -229,46 +386,66 @@ export async function annotateDraftSegmentsWithLocalLlm(params: {
   author: string;
   speakers: SpeakerProfile[];
   drafts: DraftSegment[];
+  episodeCast?: EpisodeCastConfig | null;
+  annotationMode?: AnnotationMode;
   chunkSize?: number;
   model?: string;
   signal?: AbortSignal;
   onProgress?: (info: { completed: number; total: number; message: string }) => void;
 }): Promise<{
   model: string;
+  annotationMode: AnnotationMode;
   annotations: Map<number, SegmentAnnotation>;
   warnings: string[];
 }> {
-  const chunkSize = Math.max(1, params.chunkSize ?? 20);
+  const mode: AnnotationMode = params.annotationMode ?? "speaker_only";
+  const defaultChunkSize = mode === "speaker_only" ? 30 : 20;
+  const chunkSize = Math.max(1, params.chunkSize ?? defaultChunkSize);
   const contextWindow = 3;
+
   const narrator =
     params.speakers.find((s) => s.id === "narrator") ?? params.speakers[0];
   if (!narrator) {
     throw new Error("登録済み話者が存在しません。先にキャスト設計を行ってください。");
   }
 
-  const annotateJsonSchema = buildAnnotateJsonSchema(params.speakers.map((s) => s.id));
-  const numCtx = chunkSize <= 12 ? 2048 : chunkSize <= 25 ? 4096 : 6144;
+  const speakerIds = params.speakers.map((s) => s.id);
+  const annotateJsonSchema =
+    mode === "speaker_only"
+      ? buildSpeakerOnlyJsonSchema(speakerIds)
+      : buildExpressiveJsonSchema(speakerIds);
+  const numCtx = chunkSize <= 15 ? 2048 : chunkSize <= 35 ? 4096 : 6144;
+  const speakerListText = buildSpeakerListText(params.speakers, params.episodeCast);
 
-  const speakerListText = params.speakers
-    .map((s) => `- ${s.id}: ${s.name}（${s.attributes}）`)
-    .join("\n");
-
-  const systemPrompt = [
-    "あなたは日本語小説の朗読演出ディレクターです。",
-    "文脈を分析し、表現演出のみを最小限の JSON {\"annotations\":[...]} で返してください（よみがな変換は不要です）。",
-    "",
-    "ルール（高速化のため不要キー・通常地の文は徹底して省略すること）:",
-    "1. type=\"dialogue\"（会話文）は必ず annotations に含め、文脈から発話者の speakerId と短い instructions（5〜20文字の感情・トーン・話速）を指定すること。",
-    "2. type=\"narration\"（地の文）は speakerId を省略すること。既定の落ち着いた語りのままでよい通常の地の文は annotations への出力自体を省略し、緊迫・抒情・場面転換など明確な演出変化がある箇所だけ含めること。",
-    "3. pauseAfterMs は通常省略（自動設定）。強い余韻(800〜1200)や素早い掛け合い(100〜180)に変えたい箇所のみ指定。",
-    "4. emotionTag は笑い・息呑みなど本当に必要な箇所のみ指定し、通常は省略すること。",
-  ].join("\n");
+  const systemPrompt =
+    mode === "speaker_only"
+      ? [
+          "あなたは日本語小説の話者特定アシスタントです。",
+          "文脈を読み、type=\"dialogue\"（会話文）の発話者 speakerId だけを JSON {\"annotations\":[{\"id\":番号,\"speakerId\":\"話者ID\"}]} で返してください。",
+          "",
+          "ルール:",
+          "1. type=\"dialogue\" のセグメントのみ全員分を出力すること。",
+          "2. type=\"narration\"（地の文）は出力不要（発話者を判断するための文脈としてのみ参照すること）。",
+          "3. 話者一覧の「別名」も参考に、同一人物は必ず同じ speakerId を選ぶこと。",
+        ].join("\n")
+      : [
+          "あなたは日本語小説の朗読演出ディレクターです。",
+          "文脈を分析し、発話者特定と「本当に必要な要所だけの構造化演出」を最小限の JSON {\"annotations\":[...]} で返してください。",
+          "",
+          "ルール（高速化と自然な朗読のため、通常発話は話者推定のみに徹すること）:",
+          "1. type=\"dialogue\"（会話文）は全件 annotations に含め、必ず speakerId を指定すること。",
+          "2. 通常の会話（全体の8〜9割）は話者の既定声質に任せるため、direction を省略して {\"id\":番号,\"speakerId\":\"話者ID\"} のみ返すこと。",
+          "3. 急な怒り・涙声・囁き・苦笑・強い驚きなど、普段の口調から明確に変えるべき要所（1〜2割）だけ direction（emotion＋intensity、および states 最大2個）を指定すること。笑いは states に \"laughing\" や \"wry_smile\" を使うこと。",
+          "4. type=\"narration\"（地の文）は speakerId を省略し、通常の語りのままでよい箇所は annotations への出力自体を省略すること。",
+          "5. pauseAfterMs は通常省略（自動設定）。強い余韻(800〜1200)や素早い掛け合い(100〜180)に変えたい箇所のみ指定。",
+        ].join("\n");
 
   const annotations = new Map<number, SegmentAnnotation>();
   const warnings: string[] = [];
   let usedModel = params.llm.resolveModel("script", params.model);
-
   const totalChunks = Math.ceil(params.drafts.length / chunkSize);
+  const modeLabel =
+    mode === "speaker_only" ? "話者推定（Irodori任せ）" : "話者推定＋要所演出";
 
   for (let c = 0; c < totalChunks; c++) {
     if (params.signal?.aborted) {
@@ -277,12 +454,31 @@ export async function annotateDraftSegmentsWithLocalLlm(params: {
 
     const start = c * chunkSize;
     const chunk = params.drafts.slice(start, start + chunkSize);
+    const hasDialogue = chunk.some((s) => s.type === "dialogue");
+
+    // speaker_only モードで会話文が1件もないチャンクは LLM 呼び出し自体をスキップ
+    if (mode === "speaker_only" && !hasDialogue) {
+      for (const seg of chunk) {
+        annotations.set(seg.id, {
+          id: seg.id,
+          speakerId: narrator.id,
+          pauseAfterMs: computeDefaultPauseAfterMs(seg),
+        });
+      }
+      params.onProgress?.({
+        completed: Math.min(params.drafts.length, start + chunk.length),
+        total: params.drafts.length,
+        message: `${modeLabel} (${c + 1}/${totalChunks}): 地の文のみのためスキップ (#${chunk[0].id}〜#${chunk[chunk.length - 1].id})`,
+      });
+      continue;
+    }
+
     const contextSegs = params.drafts.slice(Math.max(0, start - contextWindow), start);
 
     params.onProgress?.({
       completed: start,
       total: params.drafts.length,
-      message: `演出注釈中 (${c + 1}/${totalChunks} チャンク: #${chunk[0].id}〜#${chunk[chunk.length - 1].id})`,
+      message: `${modeLabel}中 (${c + 1}/${totalChunks} チャンク: #${chunk[0].id}〜#${chunk[chunk.length - 1].id})`,
     });
 
     const contextText =
@@ -306,7 +502,7 @@ export async function annotateDraftSegmentsWithLocalLlm(params: {
       "",
       `直前の文脈:\n${contextText}`,
       "",
-      `今回演出を決めるセグメント:\n${targetText}`,
+      `対象セグメント:\n${targetText}`,
     ].join("\n");
 
     const messages: Array<{ role: "system" | "user" | "assistant"; content: string }> = [
@@ -314,7 +510,15 @@ export async function annotateDraftSegmentsWithLocalLlm(params: {
       { role: "user", content: userPrompt },
     ];
 
-    let parsedChunk: Map<number, z.infer<typeof RawAnnotationSchema>> | null = null;
+    let parsedMap: Map<
+      number,
+      {
+        id: number;
+        speakerId?: string;
+        direction?: SpeechDirection;
+        pauseAfterMs?: number;
+      }
+    > | null = null;
     let lastErrMsg = "";
 
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -326,9 +530,10 @@ export async function annotateDraftSegmentsWithLocalLlm(params: {
           task: "script",
           model: params.model,
           messages,
-          schemaName: "script_annotations",
+          schemaName:
+            mode === "speaker_only" ? "speaker_attribution" : "script_annotations",
           jsonSchema: annotateJsonSchema,
-          temperature: 0.2,
+          temperature: 0.15,
           numCtx,
           signal: params.signal,
           onStreamProgress: (p) => {
@@ -336,7 +541,7 @@ export async function annotateDraftSegmentsWithLocalLlm(params: {
               params.onProgress?.({
                 completed: start,
                 total: params.drafts.length,
-                message: `演出注釈中 (${c + 1}/${totalChunks}, ${targetModel}): 文脈を読み込み中... (${p.elapsedSec}秒)`,
+                message: `${modeLabel}中 (${c + 1}/${totalChunks}, ${targetModel}): 文脈を読み込み中... (${p.elapsedSec}秒)`,
               });
               return;
             }
@@ -353,19 +558,27 @@ export async function annotateDraftSegmentsWithLocalLlm(params: {
             params.onProgress?.({
               completed: Math.min(params.drafts.length, start + maxOffset),
               total: params.drafts.length,
-              message: `演出注釈中 (${c + 1}/${totalChunks}, ${targetModel}): 演出パッチ ${patchCount}件生成 (${p.chars}文字${speedPart} / ${p.elapsedSec}秒)`,
+              message: `${modeLabel}中 (${c + 1}/${totalChunks}, ${targetModel}): ${patchCount}件処理 (${p.chars}文字${speedPart} / ${p.elapsedSec}秒)`,
             });
           },
         });
         usedModel = res.model;
-        const parsed = AnnotateChunkResponseSchema.parse(res.data);
-        parsedChunk = new Map(parsed.annotations.map((a) => [a.id, a]));
+
+        if (mode === "speaker_only") {
+          const parsed = SpeakerOnlyResponseSchema.parse(res.data);
+          parsedMap = new Map(
+            parsed.annotations.map((a) => [a.id, { id: a.id, speakerId: a.speakerId }]),
+          );
+        } else {
+          const parsed = ExpressiveResponseSchema.parse(res.data);
+          parsedMap = new Map(parsed.annotations.map((a) => [a.id, a]));
+        }
         break;
       } catch (err) {
         if (params.signal?.aborted) throw err;
         lastErrMsg = err instanceof Error ? err.message : String(err);
         console.error(
-          `[script_annotator] chunk ${c + 1}/${totalChunks} attempt ${attempt + 1} failed: ${lastErrMsg}`,
+          `[script_annotator:${mode}] chunk ${c + 1}/${totalChunks} attempt ${attempt + 1} failed: ${lastErrMsg}`,
         );
         messages.push({
           role: "user",
@@ -374,46 +587,51 @@ export async function annotateDraftSegmentsWithLocalLlm(params: {
       }
     }
 
-    if (!parsedChunk) {
+    if (!parsedMap) {
       warnings.push(
-        `チャンク ${c + 1} (#${chunk[0].id}〜#${chunk[chunk.length - 1].id}) のLLM演出注釈に失敗したため既定値へフォールバックしました: ${lastErrMsg}`,
+        `チャンク ${c + 1} (#${chunk[0].id}〜#${chunk[chunk.length - 1].id}) のLLM注釈に失敗したため既定値へフォールバックしました: ${lastErrMsg}`,
       );
     }
 
     for (const seg of chunk) {
       const defaultPause = computeDefaultPauseAfterMs(seg);
-      const raw = parsedChunk?.get(seg.id);
+      const raw = parsedMap?.get(seg.id);
       if (!raw) {
-        if (parsedChunk && seg.type === "dialogue") {
+        if (parsedMap && seg.type === "dialogue") {
           warnings.push(
-            `#${seg.id}: 会話セグメントの注釈が省略されたため "${narrator.id}" にフォールバックしました`,
+            `#${seg.id}: 会話セグメントの発話者推定が省略されたため "${narrator.id}" にフォールバックしました`,
           );
         }
         annotations.set(seg.id, {
           id: seg.id,
           speakerId: narrator.id,
-          instructions: narrator.defaultInstructions,
           pauseAfterMs: defaultPause,
         });
         continue;
       }
 
-      const resolved = resolveSpeakerId(raw.speakerId, seg.type, params.speakers, narrator.id);
+      const resolved = resolveSpeakerId(
+        raw.speakerId,
+        seg.type,
+        params.speakers,
+        narrator.id,
+      );
       if (resolved.warning) {
         warnings.push(`#${seg.id}: ${resolved.warning}`);
       }
-      const speakerObj =
-        params.speakers.find((s) => s.id === resolved.speakerId) ?? narrator;
 
       annotations.set(seg.id, {
         id: seg.id,
         speakerId: resolved.speakerId,
-        instructions: raw.instructions?.trim() || speakerObj.defaultInstructions,
+        variantId: resolved.variantId,
+        direction:
+          mode === "expressive"
+            ? normalizeSpeechDirection(raw.direction)
+            : undefined,
         pauseAfterMs:
-          raw.pauseAfterMs !== undefined
+          mode === "expressive" && raw.pauseAfterMs !== undefined
             ? Math.min(5000, Math.max(0, raw.pauseAfterMs))
             : defaultPause,
-        emotionTag: normalizeEmotionTag(raw.emotionTag),
       });
     }
   }
@@ -421,8 +639,8 @@ export async function annotateDraftSegmentsWithLocalLlm(params: {
   params.onProgress?.({
     completed: params.drafts.length,
     total: params.drafts.length,
-    message: `演出注釈完了 (${params.drafts.length} セグメント)`,
+    message: `${modeLabel}完了 (${params.drafts.length} セグメント)`,
   });
 
-  return { model: usedModel, annotations, warnings };
+  return { model: usedModel, annotationMode: mode, annotations, warnings };
 }

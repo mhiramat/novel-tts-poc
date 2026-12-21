@@ -1,18 +1,27 @@
 import path from "node:path";
+import { resolveEffectiveSpeechForSynthesis } from "../direction/resolver.js";
 import type { LocalLlmClient } from "../llm/client.js";
 import type { FetchMoreEpisodesResult, PluginRegistry } from "../plugins/base.js";
 import { applyReadingDict } from "../reading_dict.js";
 import type { WorkStore } from "../store.js";
 import type { IrodoriClient } from "../tts/irodori.js";
 import type {
+  AnnotationMode,
   EpisodeFetchStatus,
   JobPhase,
   NormalizedWork,
   ReadingDictSuggestion,
   ScriptSegment,
   SpeakerProfile,
+  SpeakerVariant,
+  SpeakerVariantKind,
+  SpeechDirection,
 } from "../types.js";
-import { designCastWithLocalLlm, type DesignedSpeaker } from "./cast_designer.js";
+import {
+  designCastWithLocalLlm,
+  type DesignedSpeaker,
+  type DesignedVariant,
+} from "./cast_designer.js";
 import {
   convertDraftSegmentsReadings,
   type ConvertedDraftSegment,
@@ -44,6 +53,7 @@ export interface PrepareWorkflowParams extends PreprocessModelOptions {
   workKey?: string;
   episodeId?: string;
   step?: "cast" | "script" | "synthesize" | "prepare";
+  annotationMode?: AnnotationMode;
   initialSegmentLimit?: number;
   synthesizeAll?: boolean;
   overwriteAudio?: boolean;
@@ -51,6 +61,13 @@ export interface PrepareWorkflowParams extends PreprocessModelOptions {
   autoApproveWorkDict?: boolean;
   signal?: AbortSignal;
   onProgress?: ProgressReporter;
+}
+
+export function resolveDefaultAnnotationMode(override?: AnnotationMode): AnnotationMode {
+  if (override === "speaker_only" || override === "expressive") return override;
+  const envVal = process.env.LOCAL_LLM_ANNOTATION_MODE?.trim().toLowerCase();
+  if (envVal === "expressive") return "expressive";
+  return "speaker_only";
 }
 
 export interface PrepareWorkflowResult {
@@ -332,6 +349,7 @@ export class NovelPreprocessPipeline {
     const { work, episodeId } = draftRes;
 
     const speakers = await this.deps.store.loadSpeakers(work.workKey);
+    const episodeCast = await this.deps.store.loadEpisodeCast(work.workKey, episodeId);
     const prevSegments = await this.deps.store
       .loadScript(work.workKey, episodeId)
       .catch(() => []);
@@ -340,6 +358,7 @@ export class NovelPreprocessPipeline {
       convertedSegments: draftRes.segments,
       patches: params.patches,
       speakers,
+      episodeCast,
       previousSegments: prevSegments,
       allowNarrationSpeakerOverride: params.allowNarrationSpeakerOverride,
     });
@@ -427,6 +446,7 @@ export class NovelPreprocessPipeline {
       const profile: SpeakerProfile = {
         id: sp.speakerId,
         name: sp.name,
+        aliases: sp.aliases,
         attributes: sp.attributes,
         voiceCaption: sp.voiceCaption,
         defaultInstructions: sp.defaultInstructions,
@@ -439,6 +459,97 @@ export class NovelPreprocessPipeline {
     }
 
     return created;
+  }
+
+  /**
+   * 既存話者に多面性(persona)または発展形(evolution)バリアントを登録する。
+   * evolution で voiceCaption が指定された場合は専用の .voice.gguf を生成する。
+   */
+  async upsertSpeakerVariantWithVoice(params: {
+    workKey: string;
+    speakerId: string;
+    variantId: string;
+    label: string;
+    kind: SpeakerVariantKind;
+    aliases?: string[];
+    attributes: string;
+    defaultDirection?: SpeechDirection;
+    voiceCaption?: string;
+    defaultInstructions?: string;
+    sampleText?: string;
+    signal?: AbortSignal;
+    onProgress?: ProgressReporter;
+  }): Promise<SpeakerProfile> {
+    throwIfAborted(params.signal);
+    const speakers = await this.deps.store.loadSpeakers(params.workKey);
+    const base = speakers.find((s) => s.id === params.speakerId);
+    if (!base) {
+      throw new Error(`話者 "${params.speakerId}" が見つかりません。`);
+    }
+
+    let voiceFile: string | undefined;
+    let sampleAudioUrl: string | undefined;
+    const voiceCaption = params.voiceCaption?.trim() || undefined;
+
+    if (params.kind === "evolution" && voiceCaption) {
+      await this.deps.llm.unloadModel();
+      throwIfAborted(params.signal);
+
+      params.onProgress?.({
+        phase: "speaker_regenerate",
+        message: `発展形声モデル生成中: ${base.name}（${params.label}）`,
+        completed: 0,
+        total: 1,
+      });
+
+      const voiceDir = this.deps.store.getVoiceDir(params.workKey);
+      const fileBase = `${params.speakerId}__${params.variantId}`;
+      const sampleWavPath = path.join(voiceDir, `${fileBase}_sample.wav`);
+      const voiceGgufPath = path.join(voiceDir, `${fileBase}.voice.gguf`);
+
+      await this.deps.tts.createVoiceFromCaption({
+        voiceCaption,
+        defaultInstructions:
+          params.defaultInstructions?.trim() || "自然な抑揚と明瞭な発音で話す。",
+        sampleText:
+          params.sampleText?.trim() || `こんにちは、${base.name}です。`,
+        sampleWavPath,
+        voiceGgufPath,
+      });
+
+      voiceFile = voiceGgufPath;
+      sampleAudioUrl = `/media/${params.workKey}/voices/${fileBase}_sample.wav`;
+
+      params.onProgress?.({
+        phase: "speaker_regenerate",
+        message: `発展形声モデル生成完了: ${base.name}（${params.label}）`,
+        completed: 1,
+        total: 1,
+      });
+    } else if (params.kind === "evolution") {
+      const prev = base.variants?.find((v) => v.id === params.variantId);
+      voiceFile = prev?.voiceFile;
+      sampleAudioUrl = prev?.sampleAudioUrl;
+    }
+
+    const variant: SpeakerVariant = {
+      id: params.variantId,
+      label: params.label,
+      kind: params.kind,
+      aliases: params.aliases,
+      attributes: params.attributes,
+      defaultDirection: params.defaultDirection,
+      voiceCaption: params.kind === "evolution" ? voiceCaption : undefined,
+      voiceFile: params.kind === "evolution" ? voiceFile : undefined,
+      sampleAudioUrl: params.kind === "evolution" ? sampleAudioUrl : undefined,
+      updatedAt: new Date().toISOString(),
+    };
+
+    return this.deps.store.upsertSpeakerVariant(
+      params.workKey,
+      params.speakerId,
+      variant,
+    );
   }
 
   /**
@@ -534,7 +645,10 @@ export class NovelPreprocessPipeline {
     await this.deps.llm.unloadModel();
 
     const speakers = await this.deps.store.loadSpeakers(params.workKey);
-    const speakerMap = new Map(speakers.map((s) => [s.id, s]));
+    const episodeCast = await this.deps.store.loadEpisodeCast(
+      params.workKey,
+      params.episodeId,
+    );
     const segments = await this.deps.store.loadScript(params.workKey, params.episodeId);
     const idSet = params.segmentIds ? new Set(params.segmentIds) : null;
 
@@ -546,16 +660,16 @@ export class NovelPreprocessPipeline {
         (params.overwrite || !seg.audioUrl),
     );
 
-    const requiredVoiceFiles: string[] = [];
-    for (const seg of targets) {
-      const speaker = speakerMap.get(seg.speakerId);
-      if (!speaker) {
-        throw new Error(
-          `未登録の speakerId="${seg.speakerId}" (segment ${seg.id})。先に話者を登録してください。`,
-        );
-      }
-      requiredVoiceFiles.push(speaker.voiceFile);
-    }
+    const resolvedList = targets.map((seg) => ({
+      seg,
+      resolved: resolveEffectiveSpeechForSynthesis({
+        segment: seg,
+        speakers,
+        episodeCast,
+      }),
+    }));
+
+    const requiredVoiceFiles = resolvedList.map((r) => r.resolved.voiceFile);
 
     if (requiredVoiceFiles.length > 0) {
       params.onProgress?.({
@@ -568,12 +682,14 @@ export class NovelPreprocessPipeline {
     }
 
     let generated = 0;
-    for (const seg of targets) {
+    for (const { seg, resolved } of resolvedList) {
       throwIfAborted(params.signal);
-      const speaker = speakerMap.get(seg.speakerId)!;
+      const labelName = resolved.activeVariant
+        ? `${resolved.baseSpeaker.name}（${resolved.activeVariant.label}）`
+        : resolved.baseSpeaker.name;
       params.onProgress?.({
         phase: "synthesize",
-        message: `音声合成中 (${generated + 1}/${targets.length}): #${seg.id} ${speaker.name}`,
+        message: `音声合成中 (${generated + 1}/${targets.length}): #${seg.id} ${labelName}`,
         completed: generated,
         total: targets.length,
       });
@@ -585,13 +701,14 @@ export class NovelPreprocessPipeline {
       );
 
       await this.deps.tts.synthesizeSegment({
-        voiceGgufPath: speaker.voiceFile,
-        text: seg.ttsText,
-        instructions: seg.instructions ?? speaker.defaultInstructions,
+        voiceGgufPath: resolved.voiceFile,
+        text: resolved.text,
+        instructions: resolved.instructions,
         outputWavPath: wavPath,
       });
 
       seg.audioUrl = `/media/${params.workKey}/episodes/${params.episodeId}/${wavName}`;
+      seg.synthesizedSig = resolved.synthesizedSig;
       await this.deps.store.saveScript(params.workKey, params.episodeId, segments, false);
       this.deps.store.emitEvent({
         type: "segment_ready",
@@ -649,9 +766,11 @@ export class NovelPreprocessPipeline {
 
     const castModel = params.castModel ?? params.model;
     const scriptModel = params.scriptModel ?? params.model;
+    const annotationMode = resolveDefaultAnnotationMode(params.annotationMode);
 
     let existingSpeakers = await this.deps.store.loadSpeakers(work.workKey);
     let designedNewSpeakers: DesignedSpeaker[] = [];
+    let designedNewVariants: DesignedVariant[] = [];
 
     const needsLlmCast =
       step === "cast" ||
@@ -668,7 +787,7 @@ export class NovelPreprocessPipeline {
           throwIfAborted(params.signal);
           params.onProgress?.({
             phase: "cast",
-            message: `ローカルLLMでキャスト設計中 (${this.deps.llm.resolveModel("cast", castModel)})`,
+            message: `ローカルLLMでキャスト照合・設計中 (${this.deps.llm.resolveModel("cast", castModel)})`,
             completed: 0,
             total: 1,
           });
@@ -690,6 +809,38 @@ export class NovelPreprocessPipeline {
           });
           modelsUsed.cast = castRes.model;
           designedNewSpeakers = castRes.newSpeakers;
+          designedNewVariants = castRes.newVariants;
+
+          // 既存キャストへの本名昇格・エイリアス追加を即時反映
+          for (const upd of castRes.matchedUpdates) {
+            await this.deps.store.updateSpeakerMetadata(
+              work.workKey,
+              upd.existingSpeakerId,
+              {
+                name: upd.promotedName,
+                addAliases: upd.addAliases,
+                keepOldNameAsAlias: true,
+              },
+            );
+          }
+          // 声共有の persona バリアントも即時反映
+          for (const v of designedNewVariants.filter((x) => x.kind === "persona")) {
+            await this.deps.store.upsertSpeakerVariant(work.workKey, v.speakerId, {
+              id: v.variantId,
+              label: v.label,
+              kind: "persona",
+              aliases: v.aliases,
+              attributes: v.attributes,
+              defaultDirection: v.defaultDirection,
+              updatedAt: new Date().toISOString(),
+            });
+          }
+          if (
+            castRes.matchedUpdates.length > 0 ||
+            designedNewVariants.some((x) => x.kind === "persona")
+          ) {
+            existingSpeakers = await this.deps.store.loadSpeakers(work.workKey);
+          }
         }
 
         // 台本注釈で参照できるよう、新規設計した話者を含めた仮の話者リストを組み立てる
@@ -698,6 +849,7 @@ export class NovelPreprocessPipeline {
           ...designedNewSpeakers.map((d) => ({
             id: d.speakerId,
             name: d.name,
+            aliases: d.aliases,
             attributes: d.attributes,
             voiceCaption: d.voiceCaption,
             defaultInstructions: d.defaultInstructions,
@@ -730,12 +882,19 @@ export class NovelPreprocessPipeline {
             customDict: scopedDict.merged,
           });
 
+          const episodeCast = await this.deps.store.loadEpisodeCast(
+            work.workKey,
+            episodeId,
+          );
+
           const annRes = await annotateDraftSegmentsWithLocalLlm({
             llm: this.deps.llm,
             title: work.title,
             author: work.author,
             speakers: combinedSpeakers,
             drafts: readingRes.segments,
+            episodeCast,
+            annotationMode,
             chunkSize: params.chunkSize,
             model: scriptModel,
             signal: params.signal,
@@ -758,6 +917,7 @@ export class NovelPreprocessPipeline {
             convertedSegments: readingRes.segments,
             patches: [...annRes.annotations.values()],
             speakers: combinedSpeakers,
+            episodeCast,
             previousSegments: prevSegments,
           });
           warnings.push(...merged.warnings);
@@ -804,7 +964,7 @@ export class NovelPreprocessPipeline {
       }
     }
 
-    // --- TTS フェーズ（新規話者の声モデル生成 ＋ セグメント音声合成） ---
+    // --- TTS フェーズ（新規話者・発展形バリアントの声モデル生成 ＋ セグメント音声合成） ---
     if (designedNewSpeakers.length > 0) {
       await this.materializeSpeakers({
         workKey: work.workKey,
@@ -812,6 +972,30 @@ export class NovelPreprocessPipeline {
         signal: params.signal,
         onProgress: params.onProgress,
       });
+      existingSpeakers = await this.deps.store.loadSpeakers(work.workKey);
+    }
+
+    const evolutionVariants = designedNewVariants.filter(
+      (v) => v.kind === "evolution",
+    );
+    if (evolutionVariants.length > 0) {
+      for (const v of evolutionVariants) {
+        await this.upsertSpeakerVariantWithVoice({
+          workKey: work.workKey,
+          speakerId: v.speakerId,
+          variantId: v.variantId,
+          label: v.label,
+          kind: "evolution",
+          aliases: v.aliases,
+          attributes: v.attributes,
+          defaultDirection: v.defaultDirection,
+          voiceCaption: v.voiceCaption,
+          defaultInstructions: v.defaultInstructions,
+          sampleText: v.sampleText,
+          signal: params.signal,
+          onProgress: params.onProgress,
+        });
+      }
       existingSpeakers = await this.deps.store.loadSpeakers(work.workKey);
     }
 
