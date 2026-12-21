@@ -1,6 +1,7 @@
 {
   "name": "novel-tts-mcp",
   "version": "0.1.0",
+  "license": "Apache-2.0",
   "description": "MCP server + local browser player for reading novels aloud with irodori-cpu (Aozora Bunko default + plugin architecture)",
   "type": "module",
   "scripts": {
