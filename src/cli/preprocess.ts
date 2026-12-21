@@ -4,6 +4,7 @@ import { parseArgs } from "node:util";
 import { LocalLlmClient } from "../llm/client.js";
 import { AozoraPlugin } from "../plugins/aozora.js";
 import { KakuyomuPlugin } from "../plugins/kakuyomu.js";
+import { NarouPlugin } from "../plugins/narou.js";
 import { PluginRegistry } from "../plugins/base.js";
 import { LocalFilePlugin } from "../plugins/local_file.js";
 import { NovelPreprocessPipeline } from "../preprocess/pipeline.js";
@@ -104,6 +105,7 @@ async function main(): Promise<void> {
   const store = new WorkStore(dataDir);
   const plugins = new PluginRegistry(new AozoraPlugin());
   plugins.register(new KakuyomuPlugin());
+  plugins.register(new NarouPlugin());
   plugins.register(new LocalFilePlugin());
   const tts = new IrodoriClient();
   const llm = new LocalLlmClient();

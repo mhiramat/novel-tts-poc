@@ -85,8 +85,8 @@ npm run build
 1. Antigravity に MCP プロンプト `prepare_novel_reading` または自然文で以下のように指示します。
    - 例: 「青空文庫の『走れメロス』（`https://www.aozora.gr.jp/cards/000035/files/1567_14913.html`）を取得して、キャスト設計と冒頭5セグメントの読み上げ準備をして」
 2. Antigravity が以下の MCP ツールを順に実行します。
-   - `fetch_work` → 青空文庫XHTML・カクヨム・ローカルテキストの取得・ルビ辞書抽出・仮想エピソード分割
-   - `fetch_more_episodes` → カクヨム等の連載作品で未取得の続きエピソードや新着更新分を追加ダウンロード（WebUI左パネルからも話数指定で並行取得可能）
+   - `fetch_work` → 青空文庫XHTML・カクヨム・小説家になろう・ローカルテキストの取得・ルビ辞書抽出・仮想エピソード分割
+   - `fetch_more_episodes` → カクヨム・小説家になろう等の連載作品で未取得の続きエピソードや新着更新分を追加ダウンロード（WebUI左パネルからも話数指定で並行取得可能）
    - `prepare_script_draft` → 本文を決定論的にセグメント分割し、単位正規化・カスタム読み辞書・作品ルビ・`MeCab + UniDic` でよみがな変換済みの省トークン台本ドラフトと読み候補（`readingSuggestions`）を取得（生の全文取得用に `get_episode_text` も利用可）
    - `upsert_reading_dict` / `resolve_reading_suggestions` / `get_reading_dict` / `delete_reading_dict_entries` → 抽出された固有名詞や作者特有の表記ゆれ・TTS誤読語（例：「石工」→「イシク」）を作品・作者・共通辞書へ登録・管理
    - `register_speaker` / `update_speaker_profile` / `merge_speakers` → 作中属性から `voice-caption` でサンプル音声＆`.voice.gguf` を生成。呼称変化（別名エイリアス）、声共有の多面性(`persona`)・別声の発展形(`evolution`)バリアント管理、重複話者の一括統合に対応
