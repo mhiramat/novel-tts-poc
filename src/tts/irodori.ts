@@ -5,6 +5,7 @@ import path from "node:path";
 import readline from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { promisify } from "node:util";
+import { sanitizeIrodoriText } from "./irodori_tags.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -406,10 +407,11 @@ export class IrodoriClient {
     const worker = await this.ensureWorkerReady(params.requiredVoices);
     const id = String(this.nextRequestId++);
 
+    const safeText = sanitizeIrodoriText(params.text) || params.text.trim();
     const payload: Record<string, unknown> = {
       type: "synthesize",
       id,
-      text: params.text,
+      text: safeText,
       voice: params.voice,
     };
     if (params.voiceCaption && params.voiceCaption.trim()) {
@@ -469,11 +471,14 @@ export class IrodoriClient {
       await fs.mkdir(path.dirname(params.sampleWavPath), { recursive: true });
       await fs.mkdir(path.dirname(params.voiceGgufPath), { recursive: true });
 
+      const safeSampleText =
+        sanitizeIrodoriText(params.sampleText) || params.sampleText.trim();
+
       if (this.mode === "worker") {
         await this.synthesizeViaWorker({
           voice: "none",
           requiredVoices: [],
-          text: params.sampleText,
+          text: safeSampleText,
           voiceCaption: params.voiceCaption,
           instructions: params.defaultInstructions,
           outputWavPath: params.sampleWavPath,
@@ -486,11 +491,12 @@ export class IrodoriClient {
           "none",
           "--voice-caption",
           params.voiceCaption,
-          "--instructions",
-          params.defaultInstructions,
+          ...(params.defaultInstructions.trim()
+            ? ["--instructions", params.defaultInstructions.trim()]
+            : []),
           ...this.commonRuntimeFlags(),
           "--text",
-          params.sampleText,
+          safeSampleText,
           "-o",
           params.sampleWavPath,
         ];
@@ -522,12 +528,14 @@ export class IrodoriClient {
     return this.enqueue(async () => {
       await fs.mkdir(path.dirname(params.outputWavPath), { recursive: true });
 
+      const safeText = sanitizeIrodoriText(params.text) || params.text.trim();
+
       if (this.mode === "worker") {
         const voiceEntry = await this.registerVoiceFile(params.voiceGgufPath);
         await this.synthesizeViaWorker({
           voice: voiceEntry.name,
           requiredVoices: [voiceEntry],
-          text: params.text,
+          text: safeText,
           instructions: params.instructions,
           outputWavPath: params.outputWavPath,
         });
@@ -541,7 +549,7 @@ export class IrodoriClient {
         params.voiceGgufPath,
         ...this.commonRuntimeFlags(),
         "--text",
-        params.text,
+        safeText,
         "-o",
         params.outputWavPath,
       ];
