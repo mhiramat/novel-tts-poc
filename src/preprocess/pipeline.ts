@@ -1,3 +1,5 @@
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
 import path from "node:path";
 import { resolveEffectiveSpeechForSynthesis } from "../direction/resolver.js";
 import type { LocalLlmClient } from "../llm/client.js";
@@ -94,6 +96,24 @@ function throwIfAborted(signal?: AbortSignal): void {
       ? signal.reason
       : new Error("処理がキャンセルされました");
   }
+}
+
+export interface VoiceCandidateItem {
+  id: string;
+  seed: number;
+  audioUrl: string;
+  filePath: string;
+}
+
+export interface VoiceCandidateBatch {
+  batchId: string;
+  workKey: string;
+  speakerId?: string;
+  voiceCaption: string;
+  defaultInstructions: string;
+  sampleText: string;
+  candidates: VoiceCandidateItem[];
+  createdAt: string;
 }
 
 export class EpisodeFetchBusyError extends Error {
@@ -625,6 +645,245 @@ export class NovelPreprocessPipeline {
     });
 
     return updated;
+  }
+
+  private getCandidatesRootDir(workKey: string): string {
+    return path.join(this.deps.store.getVoiceDir(workKey), "_candidates");
+  }
+
+  private getCandidateBatchDir(workKey: string, batchId: string): string {
+    if (!/^[a-zA-Z0-9_-]+$/.test(batchId)) {
+      throw new Error(`Invalid batchId: "${batchId}"`);
+    }
+    return path.join(this.getCandidatesRootDir(workKey), batchId);
+  }
+
+  private async pruneOldCandidateBatches(workKey: string, keep = 5): Promise<void> {
+    const root = this.getCandidatesRootDir(workKey);
+    try {
+      const entries = await fs.readdir(root, { withFileTypes: true });
+      const dirs = entries.filter((e) => e.isDirectory()).map((e) => e.name);
+      if (dirs.length <= keep) return;
+      const stats = await Promise.all(
+        dirs.map(async (name) => {
+          const p = path.join(root, name);
+          const st = await fs.stat(p).catch(() => null);
+          return { name, p, mtimeMs: st?.mtimeMs ?? 0 };
+        }),
+      );
+      stats.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      for (const old of stats.slice(keep)) {
+        await fs.rm(old.p, { recursive: true, force: true }).catch(() => {});
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  async loadVoiceCandidateBatch(
+    workKey: string,
+    batchId: string,
+  ): Promise<VoiceCandidateBatch | null> {
+    const metaPath = path.join(
+      this.getCandidateBatchDir(workKey, batchId),
+      "meta.json",
+    );
+    try {
+      const raw = await fs.readFile(metaPath, "utf-8");
+      return JSON.parse(raw) as VoiceCandidateBatch;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 同じ voiceCaption から複数シードのサンプル音声候補を生成して聴き比べ可能にする。
+   */
+  async generateVoiceCandidates(params: {
+    workKey: string;
+    batchId?: string;
+    speakerId?: string;
+    voiceCaption: string;
+    defaultInstructions?: string;
+    sampleText?: string;
+    count?: number;
+    seeds?: number[];
+    signal?: AbortSignal;
+    onProgress?: ProgressReporter;
+  }): Promise<VoiceCandidateBatch> {
+    throwIfAborted(params.signal);
+    await this.deps.llm.unloadModel();
+    throwIfAborted(params.signal);
+
+    const batchId =
+      params.batchId?.trim() ||
+      `vb_${Date.now().toString(36)}_${crypto.randomBytes(3).toString("hex")}`;
+    const count = Math.min(8, Math.max(1, Math.trunc(params.count ?? 4)));
+    const voiceCaption = params.voiceCaption.trim();
+    const defaultInstructions =
+      params.defaultInstructions?.trim() || "自然な抑揚と明瞭な発音で落ち着いて話す。";
+    const sampleText =
+      params.sampleText?.trim() ||
+      "こんにちは。これから物語を読み上げます。よろしくお願いします。";
+
+    const seeds: number[] = [];
+    if (Array.isArray(params.seeds) && params.seeds.length > 0) {
+      for (const s of params.seeds) {
+        if (Number.isInteger(s) && s >= 0) seeds.push(s);
+        if (seeds.length >= count) break;
+      }
+    }
+    while (seeds.length < count) {
+      const candidateSeed = crypto.randomInt(1, 2147483647);
+      if (!seeds.includes(candidateSeed)) {
+        seeds.push(candidateSeed);
+      }
+    }
+
+    const batchDir = this.getCandidateBatchDir(params.workKey, batchId);
+    await fs.mkdir(batchDir, { recursive: true });
+    await this.pruneOldCandidateBatches(params.workKey, 6);
+
+    const batch: VoiceCandidateBatch = {
+      batchId,
+      workKey: params.workKey,
+      speakerId: params.speakerId,
+      voiceCaption,
+      defaultInstructions,
+      sampleText,
+      candidates: [],
+      createdAt: new Date().toISOString(),
+    };
+    const metaPath = path.join(batchDir, "meta.json");
+    await fs.writeFile(metaPath, JSON.stringify(batch, null, 2), "utf-8");
+
+    for (let i = 0; i < seeds.length; i++) {
+      throwIfAborted(params.signal);
+      const seed = seeds[i];
+      const candId = `cand_${i + 1}`;
+      const wavName = `${candId}_seed_${seed}.wav`;
+      const wavPath = path.join(batchDir, wavName);
+
+      params.onProgress?.({
+        phase: "speaker_regenerate",
+        message: `声候補を生成中 (${i + 1}/${seeds.length}, seed=${seed})`,
+        completed: i,
+        total: seeds.length,
+      });
+
+      await this.deps.tts.generateVoiceSampleCandidate({
+        voiceCaption,
+        defaultInstructions,
+        sampleText,
+        seed,
+        outputWavPath: wavPath,
+      });
+
+      batch.candidates.push({
+        id: candId,
+        seed,
+        audioUrl: `/media/${params.workKey}/voices/_candidates/${batchId}/${wavName}`,
+        filePath: wavPath,
+      });
+      await fs.writeFile(metaPath, JSON.stringify(batch, null, 2), "utf-8");
+    }
+
+    params.onProgress?.({
+      phase: "speaker_regenerate",
+      message: `声候補の生成完了 (${batch.candidates.length} 件を聴き比べ可能)`,
+      completed: seeds.length,
+      total: seeds.length,
+    });
+
+    return batch;
+  }
+
+  /**
+   * 聴き比べ候補の1つを採用し、.voice.gguf を生成して既存話者の更新または新規話者登録を行う。
+   */
+  async adoptVoiceCandidate(params: {
+    workKey: string;
+    batchId: string;
+    candidateId: string;
+    createNew?: boolean;
+    speakerId?: string;
+    name?: string;
+    aliases?: string[];
+    attributes?: string;
+    voiceCaption?: string;
+    defaultInstructions?: string;
+  }): Promise<SpeakerProfile> {
+    const batch = await this.loadVoiceCandidateBatch(params.workKey, params.batchId);
+    if (!batch) {
+      throw new Error(`声候補バッチ "${params.batchId}" が見つかりません。`);
+    }
+    const chosen = batch.candidates.find((c) => c.id === params.candidateId);
+    if (!chosen) {
+      throw new Error(`声候補 "${params.candidateId}" が見つかりません。`);
+    }
+
+    const speakers = await this.deps.store.loadSpeakers(params.workKey);
+    const voiceDir = this.deps.store.getVoiceDir(params.workKey);
+    await fs.mkdir(voiceDir, { recursive: true });
+
+    let speakerId = (params.speakerId ?? batch.speakerId ?? "").trim().toLowerCase();
+    const existing = speakerId ? speakers.find((s) => s.id === speakerId) : undefined;
+
+    if (params.createNew) {
+      const usedIds = new Set(speakers.map((s) => s.id));
+      if (!speakerId) {
+        let idx = speakers.length + 1;
+        do {
+          speakerId = `char_${idx++}`;
+        } while (usedIds.has(speakerId));
+      } else if (usedIds.has(speakerId)) {
+        throw new Error(`speakerId "${speakerId}" は既に登録されています。`);
+      }
+      if (!params.name?.trim() || !params.attributes?.trim()) {
+        throw new Error("新規話者として採用する場合は表示名と人物属性が必要です。");
+      }
+    } else if (!existing) {
+      throw new Error(`更新対象の話者 "${speakerId}" が見つかりません。`);
+    }
+
+    const sampleWavPath = path.join(voiceDir, `${speakerId}_sample.wav`);
+    const voiceGgufPath = path.join(voiceDir, `${speakerId}.voice.gguf`);
+    await fs.copyFile(chosen.filePath, sampleWavPath);
+    await this.deps.tts.convertSampleWavToVoiceGguf({
+      sampleWavPath,
+      voiceGgufPath,
+    });
+
+    const profile: SpeakerProfile = existing
+      ? {
+          ...existing,
+          name: params.name?.trim() || existing.name,
+          aliases: params.aliases ?? existing.aliases,
+          attributes: params.attributes?.trim() || existing.attributes,
+          voiceCaption: params.voiceCaption?.trim() || batch.voiceCaption || existing.voiceCaption,
+          defaultInstructions:
+            params.defaultInstructions?.trim() ||
+            batch.defaultInstructions ||
+            existing.defaultInstructions,
+          voiceFile: voiceGgufPath,
+          sampleAudioUrl: `/media/${params.workKey}/voices/${speakerId}_sample.wav`,
+          updatedAt: new Date().toISOString(),
+        }
+      : {
+          id: speakerId,
+          name: params.name!.trim(),
+          aliases: params.aliases?.map((a) => a.trim()).filter(Boolean),
+          attributes: params.attributes!.trim(),
+          voiceCaption: params.voiceCaption?.trim() || batch.voiceCaption,
+          defaultInstructions:
+            params.defaultInstructions?.trim() || batch.defaultInstructions,
+          voiceFile: voiceGgufPath,
+          sampleAudioUrl: `/media/${params.workKey}/voices/${speakerId}_sample.wav`,
+          updatedAt: new Date().toISOString(),
+        };
+
+    await this.deps.store.upsertSpeaker(params.workKey, profile);
+    return profile;
   }
 
   /**

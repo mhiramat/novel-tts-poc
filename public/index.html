@@ -387,6 +387,36 @@
       align-items: center;
       gap: 6px;
     }
+    .voice-builder-box {
+      padding: 8px;
+      border-radius: 6px;
+      background: #f6f8f8;
+      border: 1px solid #d9e6e5;
+      margin-top: 4px;
+    }
+    .voice-builder-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      margin-bottom: 6px;
+    }
+    .candidate-list {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      margin-top: 6px;
+    }
+    .candidate-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: #fff;
+      border: 1px solid var(--border);
+      font-size: 12px;
+    }
     .chip-group {
       display: flex;
       flex-wrap: wrap;
@@ -585,7 +615,8 @@
           </div>
           <div class="field">
             <label>声質描写 voiceCaption (必須: 誰の声かのみ記述)</label>
-            <textarea id="newSpCapInput" rows="2" placeholder="例: 10代後半の柔らかく澄んだ若い女性の声。落ち着いた中音域。"></textarea>
+            <div id="vb-slot-new"></div>
+            <textarea id="newSpCapInput" rows="2" placeholder="例: 10代の若い女性の声。やや高めの音域で、澄んで透明感のある響きと柔らかく優しい質感。"></textarea>
           </div>
           <div class="field">
             <label>サンプル生成時の基本口調（任意・年齢や性別は書かない）</label>
@@ -596,9 +627,16 @@
             <input id="newSpSampleInput" type="text" placeholder="空欄なら既定の挨拶文で生成" />
           </div>
           <div class="row">
-            <button id="createSpeakerBtn" class="primary small" type="button">声モデルを生成して追加</button>
+            <button id="createSpeakerBtn" class="primary small" type="button">1発で生成して追加</button>
+            <select id="cand-count-new" style="flex:0 0 82px;">
+              <option value="3">3候補</option>
+              <option value="4" selected>4候補</option>
+              <option value="5">5候補</option>
+            </select>
+            <button class="small" type="button" onclick="generateVoiceCandidates('new', true)">複数候補を聴き比べ</button>
             <button id="cancelNewSpeakerBtn" class="small" type="button">キャンセル</button>
           </div>
+          <div id="cand-slot-new"></div>
         </div>
         <div id="speakerList" class="empty">まだ話者が登録されていません</div>
       </div>
@@ -712,6 +750,9 @@
       speakers: [],
       episodeCast: { episodeId: "ep_001", speakers: [], updatedAt: "" },
       directionCatalog: { maxStates: 2, emotions: [], intensities: [], states: [] },
+      voiceBuilderCatalog: { maxTextures: 2, genders: [], ages: [], pitches: [], resonances: [], textures: [] },
+      voiceBuilderSelections: {},
+      voiceCandidateBatches: {},
       segments: [],
       readingDict: { merged: [], scoped: { work: [], author: [], global: [] } },
       readingSuggestions: [],
@@ -1012,15 +1053,276 @@
 
     async function loadDirectionCatalog() {
       try {
-        const res = await apiJson("/api/direction-presets");
-        state.directionCatalog = res;
-        if (res.defaultAnnotationMode && els.annotationModeSelect) {
-          els.annotationModeSelect.value = res.defaultAnnotationMode;
+        const [dirRes, vbRes] = await Promise.all([
+          apiJson("/api/direction-presets"),
+          apiJson("/api/voice-builder-presets"),
+        ]);
+        state.directionCatalog = dirRes;
+        state.voiceBuilderCatalog = vbRes;
+        if (dirRes.defaultAnnotationMode && els.annotationModeSelect) {
+          els.annotationModeSelect.value = dirRes.defaultAnnotationMode;
         }
+        renderVoiceBuilderSlot("new");
       } catch (err) {
-        console.error("Failed to load direction presets:", err);
+        console.error("Failed to load presets:", err);
       }
     }
+
+    function getVoiceBuilderState(prefix) {
+      if (!state.voiceBuilderSelections[prefix]) {
+        state.voiceBuilderSelections[prefix] = {
+          gender: "female",
+          age: "teen",
+          pitch: "mid_high",
+          resonance: "clear",
+          textures: ["smooth"],
+        };
+      }
+      return state.voiceBuilderSelections[prefix];
+    }
+
+    function buildCaptionFromBuilder(sel) {
+      const cat = state.voiceBuilderCatalog;
+      const findPhrase = (list, id) => (list || []).find((x) => x.id === id)?.phrase || "";
+      const age = findPhrase(cat.ages, sel.age);
+      const gender = findPhrase(cat.genders, sel.gender);
+      const pitch = findPhrase(cat.pitches, sel.pitch);
+      const res = findPhrase(cat.resonances, sel.resonance);
+      const texPhrases = (sel.textures || [])
+        .map((id) => findPhrase(cat.textures, id))
+        .filter(Boolean);
+      const head = `${age}${gender}の声。`;
+      const bodyParts = [];
+      if (pitch) bodyParts.push(`${pitch}で`);
+      if (res) bodyParts.push(`${res}を持ち`);
+      if (texPhrases.length > 0) bodyParts.push(`${texPhrases.join("、")}`);
+      return bodyParts.length > 0 ? `${head}${bodyParts.join("、")}。` : head;
+    }
+
+    function renderVoiceBuilderHtml(prefix) {
+      const cat = state.voiceBuilderCatalog;
+      if (!cat || !cat.genders || !cat.genders.length) return "";
+      const sel = getVoiceBuilderState(prefix);
+      const mkOpts = (list, current) =>
+        list.map((o) => `<option value="${escapeHtml(o.id)}" ${o.id === current ? "selected" : ""}>${escapeHtml(o.label)}</option>`).join("");
+      const texChips = cat.textures
+        .map((t) => {
+          const active = sel.textures.includes(t.id) ? "selected" : "";
+          return `<button type="button" class="chip ${active}" onclick="toggleVoiceBuilderTexture('${escapeHtml(prefix)}', '${escapeHtml(t.id)}')">${escapeHtml(t.label)}</button>`;
+        })
+        .join("");
+
+      return `
+        <details class="sub-box" style="margin-top:2px; margin-bottom:6px; border-top:none; padding-top:0;">
+          <summary style="font-size:11px; color:var(--accent); font-weight:600;">声質ビルダーで組み立てる</summary>
+          <div class="voice-builder-box">
+            <div class="voice-builder-grid">
+              <select id="vb-gender-${escapeHtml(prefix)}" onchange="updateVoiceBuilder('${escapeHtml(prefix)}')">${mkOpts(cat.genders, sel.gender)}</select>
+              <select id="vb-age-${escapeHtml(prefix)}" onchange="updateVoiceBuilder('${escapeHtml(prefix)}')">${mkOpts(cat.ages, sel.age)}</select>
+              <select id="vb-pitch-${escapeHtml(prefix)}" onchange="updateVoiceBuilder('${escapeHtml(prefix)}')">${mkOpts(cat.pitches, sel.pitch)}</select>
+              <select id="vb-res-${escapeHtml(prefix)}" onchange="updateVoiceBuilder('${escapeHtml(prefix)}')">${mkOpts(cat.resonances, sel.resonance)}</select>
+            </div>
+            <div style="font-size:11px; color:var(--muted);">質感（最大2つ）</div>
+            <div class="chip-group" id="vb-tex-${escapeHtml(prefix)}">${texChips}</div>
+            <div class="row" style="margin-top:6px;">
+              <button class="small primary" type="button" onclick="applyVoiceBuilderCaption('${escapeHtml(prefix)}')">この条件を声質描写へ反映</button>
+            </div>
+          </div>
+        </details>
+      `;
+    }
+
+    function renderVoiceBuilderSlot(prefix) {
+      const slot = document.getElementById(`vb-slot-${prefix}`);
+      if (slot) slot.innerHTML = renderVoiceBuilderHtml(prefix);
+    }
+
+    window.updateVoiceBuilder = function (prefix) {
+      const sel = getVoiceBuilderState(prefix);
+      sel.gender = document.getElementById(`vb-gender-${prefix}`)?.value || sel.gender;
+      sel.age = document.getElementById(`vb-age-${prefix}`)?.value || sel.age;
+      sel.pitch = document.getElementById(`vb-pitch-${prefix}`)?.value || sel.pitch;
+      sel.resonance = document.getElementById(`vb-res-${prefix}`)?.value || sel.resonance;
+      window.applyVoiceBuilderCaption(prefix);
+    };
+
+    window.toggleVoiceBuilderTexture = function (prefix, texId) {
+      const sel = getVoiceBuilderState(prefix);
+      const maxTex = state.voiceBuilderCatalog.maxTextures || 2;
+      const idx = sel.textures.indexOf(texId);
+      if (idx >= 0) {
+        sel.textures.splice(idx, 1);
+      } else {
+        if (sel.textures.length >= maxTex) sel.textures.shift();
+        sel.textures.push(texId);
+      }
+      const box = document.getElementById(`vb-tex-${prefix}`);
+      if (box) {
+        box.innerHTML = (state.voiceBuilderCatalog.textures || [])
+          .map((t) => {
+            const active = sel.textures.includes(t.id) ? "selected" : "";
+            return `<button type="button" class="chip ${active}" onclick="toggleVoiceBuilderTexture('${escapeHtml(prefix)}', '${escapeHtml(t.id)}')">${escapeHtml(t.label)}</button>`;
+          })
+          .join("");
+      }
+      window.applyVoiceBuilderCaption(prefix);
+    };
+
+    window.applyVoiceBuilderCaption = function (prefix) {
+      const sel = getVoiceBuilderState(prefix);
+      const caption = buildCaptionFromBuilder(sel);
+      const targetEl =
+        prefix === "new"
+          ? els.newSpCapInput
+          : document.getElementById(`sp-cap-${prefix}`);
+      if (targetEl) targetEl.value = caption;
+    };
+
+    function renderVoiceCandidatesHtml(prefix, isNew) {
+      const entry = state.voiceCandidateBatches[prefix];
+      if (!entry) return "";
+      const cands = entry.candidates || [];
+      if (!cands.length) {
+        return `<div class="speaker-meta">声候補を生成しています...（完了した候補からここに表示されます）</div>`;
+      }
+      return `
+        <div class="candidate-list">
+          <div style="font-size:11px; font-weight:600; color:var(--accent);">聴き比べ候補（${cands.length}件）</div>
+          ${cands
+            .map(
+              (c, i) => `
+            <div class="candidate-item">
+              <span><strong>候補 #${i + 1}</strong> <span class="speaker-id">seed:${c.seed}</span></span>
+              <div class="row" style="flex:0 0 auto;">
+                <button class="small" type="button" onclick="previewSpeaker('${escapeHtml(c.audioUrl)}')">試聴</button>
+                <button class="primary small" type="button" onclick="adoptVoiceCandidate('${escapeHtml(prefix)}', '${escapeHtml(entry.batchId)}', '${escapeHtml(c.id)}', ${isNew ? "true" : "false"})">この声を採用</button>
+              </div>
+            </div>
+          `,
+            )
+            .join("")}
+        </div>
+      `;
+    }
+
+    function renderVoiceCandidatesSlot(prefix, isNew) {
+      const slot = document.getElementById(`cand-slot-${prefix}`);
+      if (slot) slot.innerHTML = renderVoiceCandidatesHtml(prefix, isNew);
+    }
+
+    async function refreshVoiceCandidateBatch(prefix, batchId, isNew) {
+      if (!state.workKey || !batchId) return;
+      try {
+        const res = await apiJson(
+          `/api/works/${encodeURIComponent(state.workKey)}/voice-candidates/${encodeURIComponent(batchId)}`,
+        );
+        if (res.batch) {
+          state.voiceCandidateBatches[prefix] = res.batch;
+          renderVoiceCandidatesSlot(prefix, isNew);
+        }
+      } catch {
+        // ignore while initializing
+      }
+    }
+
+    window.generateVoiceCandidates = async function (prefix, isNew) {
+      if (!state.workKey) return;
+      const capEl = isNew ? els.newSpCapInput : document.getElementById(`sp-cap-${prefix}`);
+      const instEl = isNew ? els.newSpInstInput : document.getElementById(`sp-inst-${prefix}`);
+      const sampleEl = isNew ? els.newSpSampleInput : document.getElementById(`sp-sample-${prefix}`);
+      const countEl = document.getElementById(`cand-count-${prefix}`);
+
+      const voiceCaption = capEl?.value.trim();
+      if (!voiceCaption) {
+        showToast("声質描写 (voiceCaption) を入力または声質ビルダーで組み立ててください");
+        return;
+      }
+      const defaultInstructions = instEl?.value.trim() || undefined;
+      const sampleText = sampleEl?.value.trim() || undefined;
+      const count = Math.min(8, Math.max(1, Number(countEl?.value || 4)));
+
+      try {
+        const res = await apiJson(
+          `/api/works/${encodeURIComponent(state.workKey)}/voice-candidates`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              speakerId: isNew ? undefined : prefix,
+              voiceCaption,
+              defaultInstructions,
+              sampleText,
+              count,
+            }),
+          },
+        );
+        state.voiceCandidateBatches[prefix] = {
+          batchId: res.batchId,
+          isNew,
+          candidates: [],
+        };
+        renderVoiceCandidatesSlot(prefix, isNew);
+        renderJobStatus(res.job);
+        showToast(`${count} パターンの声候補を生成開始しました`);
+      } catch (err) {
+        showToast(`候補生成エラー: ${err.message}`);
+      }
+    };
+
+    window.adoptVoiceCandidate = async function (prefix, batchId, candidateId, isNew) {
+      if (!state.workKey) return;
+      const payload = { candidateId, createNew: isNew };
+      if (isNew) {
+        const name = els.newSpNameInput.value.trim();
+        const attributes = els.newSpAttrInput.value.trim();
+        if (!name || !attributes) {
+          showToast("新規話者として採用するには表示名と人物属性を入力してください");
+          return;
+        }
+        const aliases = (els.newSpAliasesInput.value || "")
+          .split(/[,、，\n]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        payload.speakerId = els.newSpIdInput.value.trim() || undefined;
+        payload.name = name;
+        payload.aliases = aliases.length ? aliases : undefined;
+        payload.attributes = attributes;
+        payload.voiceCaption = els.newSpCapInput.value.trim() || undefined;
+        payload.defaultInstructions = els.newSpInstInput.value.trim() || undefined;
+      } else {
+        payload.speakerId = prefix;
+        payload.voiceCaption = document.getElementById(`sp-cap-${prefix}`)?.value.trim() || undefined;
+        payload.defaultInstructions = document.getElementById(`sp-inst-${prefix}`)?.value.trim() || undefined;
+      }
+
+      try {
+        const res = await apiJson(
+          `/api/works/${encodeURIComponent(state.workKey)}/voice-candidates/${encodeURIComponent(batchId)}/adopt`,
+          {
+            method: "POST",
+            body: JSON.stringify(payload),
+          },
+        );
+        delete state.voiceCandidateBatches[prefix];
+        if (isNew) {
+          els.newSpIdInput.value = "";
+          els.newSpNameInput.value = "";
+          els.newSpAliasesInput.value = "";
+          els.newSpAttrInput.value = "";
+          els.newSpCapInput.value = "";
+          els.newSpInstInput.value = "";
+          els.newSpSampleInput.value = "";
+          els.newSpeakerForm.style.display = "none";
+          renderVoiceCandidatesSlot("new", true);
+        } else {
+          state.editingSpeakerId = null;
+          state.editingSpeakerTab = null;
+        }
+        showToast(`「${res.speaker.name}」に選択した声モデルを採用しました`);
+        await loadEpisode();
+      } catch (err) {
+        showToast(`採用エラー: ${err.message}`);
+      }
+    };
 
     function formatDirectionLabelClient(dir) {
       if (!dir) return "";
@@ -1220,6 +1522,7 @@
             <div class="inline-editor">
               <div class="field">
                 <label>声質描写 (voiceCaption: 誰の声かのみ記述)</label>
+                <div id="vb-slot-${escapeHtml(sp.id)}">${renderVoiceBuilderHtml(sp.id)}</div>
                 <textarea id="sp-cap-${escapeHtml(sp.id)}" rows="2">${escapeHtml(sp.voiceCaption)}</textarea>
               </div>
               <div class="field">
@@ -1231,9 +1534,16 @@
                 <input id="sp-sample-${escapeHtml(sp.id)}" type="text" placeholder="空欄なら既定文で生成" />
               </div>
               <div class="row">
-                <button class="primary small" type="button" onclick="regenerateSpeaker('${escapeHtml(sp.id)}')">声モデル再生成</button>
+                <button class="primary small" type="button" onclick="regenerateSpeaker('${escapeHtml(sp.id)}')">1発で再生成</button>
+                <select id="cand-count-${escapeHtml(sp.id)}" style="flex:0 0 82px;">
+                  <option value="3">3候補</option>
+                  <option value="4" selected>4候補</option>
+                  <option value="5">5候補</option>
+                </select>
+                <button class="small" type="button" onclick="generateVoiceCandidates('${escapeHtml(sp.id)}', false)">複数候補を聴き比べ</button>
                 <button class="small" type="button" onclick="toggleEditSpeaker(null)">キャンセル</button>
               </div>
+              <div id="cand-slot-${escapeHtml(sp.id)}">${renderVoiceCandidatesHtml(sp.id, false)}</div>
             </div>
           `
               : ""
@@ -2340,6 +2650,14 @@
           const ev = JSON.parse(msg.data);
           if (ev.type === "job_updated") {
             renderJobStatus(ev.job);
+            if (ev.job?.kind && ev.job.kind.startsWith("voice_candidates:")) {
+              const batchId = ev.job.kind.slice("voice_candidates:".length);
+              for (const [prefix, info] of Object.entries(state.voiceCandidateBatches)) {
+                if (info && info.batchId === batchId) {
+                  await refreshVoiceCandidateBatch(prefix, batchId, prefix === "new");
+                }
+              }
+            }
             if (!ev.job.running && state.workKey && !state.editingSegmentId && !state.editingSpeakerId) {
               await loadEpisode();
             }

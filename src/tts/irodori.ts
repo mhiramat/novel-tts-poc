@@ -402,6 +402,7 @@ export class IrodoriClient {
     text: string;
     voiceCaption?: string;
     instructions?: string;
+    seed?: number;
     outputWavPath: string;
   }): Promise<void> {
     const worker = await this.ensureWorkerReady(params.requiredVoices);
@@ -419,6 +420,9 @@ export class IrodoriClient {
     }
     if (params.instructions && params.instructions.trim()) {
       payload.instructions = params.instructions.trim();
+    }
+    if (typeof params.seed === "number" && Number.isInteger(params.seed) && params.seed >= 0) {
+      payload.seed = params.seed;
     }
 
     const pcm = await new Promise<Buffer>((resolve, reject) => {
@@ -457,6 +461,76 @@ export class IrodoriClient {
   }
 
   /**
+   * voice-caption ＋ 任意シードから試聴用の候補サンプル音声(WAV)のみを生成する（聴き比べ用）。
+   */
+  async generateVoiceSampleCandidate(params: {
+    voiceCaption: string;
+    defaultInstructions?: string;
+    sampleText: string;
+    seed?: number;
+    outputWavPath: string;
+  }): Promise<void> {
+    return this.enqueue(async () => {
+      await fs.mkdir(path.dirname(params.outputWavPath), { recursive: true });
+      const safeSampleText =
+        sanitizeIrodoriText(params.sampleText) || params.sampleText.trim();
+      const instructions = params.defaultInstructions?.trim() || undefined;
+
+      if (this.mode === "worker") {
+        await this.synthesizeViaWorker({
+          voice: "none",
+          requiredVoices: [],
+          text: safeSampleText,
+          voiceCaption: params.voiceCaption,
+          instructions,
+          seed: params.seed,
+          outputWavPath: params.outputWavPath,
+        });
+        return;
+      }
+
+      const sayArgs = [
+        "say",
+        this.model,
+        "--voice",
+        "none",
+        "--voice-caption",
+        params.voiceCaption,
+        ...(instructions ? ["--instructions", instructions] : []),
+        ...(typeof params.seed === "number" && Number.isInteger(params.seed) && params.seed >= 0
+          ? ["--seed", String(params.seed)]
+          : []),
+        ...this.commonRuntimeFlags(),
+        "--text",
+        safeSampleText,
+        "-o",
+        params.outputWavPath,
+      ];
+      await this.runIrodori(sayArgs);
+    });
+  }
+
+  /**
+   * 既存のサンプルWAVファイルを .voice.gguf へ変換して登録する（聴き比べ候補の採用用）。
+   */
+  async convertSampleWavToVoiceGguf(params: {
+    sampleWavPath: string;
+    voiceGgufPath: string;
+  }): Promise<void> {
+    return this.enqueue(async () => {
+      await fs.mkdir(path.dirname(params.voiceGgufPath), { recursive: true });
+      await this.runIrodori([
+        "voice",
+        "--model",
+        this.model,
+        params.sampleWavPath,
+        params.voiceGgufPath,
+      ]);
+      await this.registerVoiceFile(params.voiceGgufPath);
+    });
+  }
+
+  /**
    * 1. voice-caption からサンプル音声(WAV)を生成
    * 2. 声質固定のため .voice.gguf ファイルへ変換（--model 明示で不要なモデルDLを防止）
    */
@@ -464,6 +538,7 @@ export class IrodoriClient {
     voiceCaption: string;
     defaultInstructions: string;
     sampleText: string;
+    seed?: number;
     sampleWavPath: string;
     voiceGgufPath: string;
   }): Promise<void> {
@@ -481,6 +556,7 @@ export class IrodoriClient {
           text: safeSampleText,
           voiceCaption: params.voiceCaption,
           instructions: params.defaultInstructions,
+          seed: params.seed,
           outputWavPath: params.sampleWavPath,
         });
       } else {
@@ -493,6 +569,9 @@ export class IrodoriClient {
           params.voiceCaption,
           ...(params.defaultInstructions.trim()
             ? ["--instructions", params.defaultInstructions.trim()]
+            : []),
+          ...(typeof params.seed === "number" && Number.isInteger(params.seed) && params.seed >= 0
+            ? ["--seed", String(params.seed)]
             : []),
           ...this.commonRuntimeFlags(),
           "--text",

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { Hono } from "hono";
@@ -27,6 +28,7 @@ import {
 } from "../preprocess/pipeline.js";
 import { applyReadingDict } from "../reading_dict.js";
 import type { WorkStore } from "../store.js";
+import { getVoiceBuilderCatalog } from "../tts/voice_builder.js";
 import type { ReadingDictScope } from "../types.js";
 
 const FetchWorkBodySchema = z.object({
@@ -117,6 +119,29 @@ const DeleteSpeakerBodySchema = z.object({
 
 const LinkSpeakerAliasBodySchema = z.object({
   targetSpeakerId: z.string().min(1).nullable(),
+});
+
+const GenerateVoiceCandidatesBodySchema = z.object({
+  speakerId: z.string().min(1).optional(),
+  voiceCaption: z.string().min(1),
+  defaultInstructions: z.string().optional(),
+  sampleText: z.string().optional(),
+  count: z.number().int().min(1).max(8).default(4),
+  seeds: z.array(z.number().int().min(0)).optional(),
+});
+
+const AdoptVoiceCandidateBodySchema = z.object({
+  candidateId: z.string().min(1),
+  createNew: z.boolean().optional(),
+  speakerId: z
+    .string()
+    .regex(/^[a-z0-9_-]+$/, "speakerIdは半角小文字英数字・ハイフン・アンダースコアのみ")
+    .optional(),
+  name: z.string().min(1).optional(),
+  aliases: z.array(z.string()).optional(),
+  attributes: z.string().min(1).optional(),
+  voiceCaption: z.string().min(1).optional(),
+  defaultInstructions: z.string().optional(),
 });
 
 const PutEpisodeCastBodySchema = z.object({
@@ -236,6 +261,11 @@ export function createWebApp(deps: {
       defaultAnnotationMode: resolveDefaultAnnotationMode(),
       ...getDirectionPresetsCatalog(),
     });
+  });
+
+  // 声質ビルダー（Voice Caption Builder）マスタ取得API
+  app.get("/api/voice-builder-presets", (c) => {
+    return c.json(getVoiceBuilderCatalog());
   });
 
   // ローカルLLM設定・利用可能モデル一覧API
@@ -818,6 +848,85 @@ export function createWebApp(deps: {
         targetSpeakerId: body.targetSpeakerId,
       });
       return c.json({ status: "updated", ...res });
+    } catch (err) {
+      return c.json({ error: errorMessageFor(err) }, errorStatusFor(err));
+    }
+  });
+
+  // 声質複数候補生成（シードガチャ・聴き比べ）ジョブ起動API
+  app.post("/api/works/:workKey/voice-candidates", async (c) => {
+    if (!pipeline || !jobs) {
+      return c.json({ error: "Preprocess pipeline is not configured" }, 503);
+    }
+    const { workKey } = c.req.param();
+    try {
+      const body = GenerateVoiceCandidatesBodySchema.parse(await c.req.json());
+      const batchId = `vb_${Date.now().toString(36)}_${crypto.randomBytes(3).toString("hex")}`;
+      const { job } = jobs.startJob(
+        {
+          kind: `voice_candidates:${batchId}`,
+          workKey,
+          initialPhase: "speaker_regenerate",
+          initialMessage: `声候補を ${body.count} 件生成中...`,
+        },
+        ({ signal, report }) =>
+          pipeline.generateVoiceCandidates({
+            workKey,
+            batchId,
+            speakerId: body.speakerId,
+            voiceCaption: body.voiceCaption,
+            defaultInstructions: body.defaultInstructions,
+            sampleText: body.sampleText,
+            count: body.count,
+            seeds: body.seeds,
+            signal,
+            onProgress: report,
+          }),
+      );
+      return c.json({ status: "started", batchId, job }, 202);
+    } catch (err) {
+      return c.json({ error: errorMessageFor(err) }, errorStatusFor(err));
+    }
+  });
+
+  // 生成済み（または生成中）の声候補一覧取得API
+  app.get("/api/works/:workKey/voice-candidates/:batchId", async (c) => {
+    if (!pipeline) {
+      return c.json({ error: "Preprocess pipeline is not configured" }, 503);
+    }
+    const { workKey, batchId } = c.req.param();
+    try {
+      const batch = await pipeline.loadVoiceCandidateBatch(workKey, batchId);
+      if (!batch) {
+        return c.json({ error: "Candidate batch not found" }, 404);
+      }
+      return c.json({ batch });
+    } catch (err) {
+      return c.json({ error: errorMessageFor(err) }, errorStatusFor(err));
+    }
+  });
+
+  // 聴き比べ候補の1つを採用して .voice.gguf 化＆話者更新/作成API
+  app.post("/api/works/:workKey/voice-candidates/:batchId/adopt", async (c) => {
+    if (!pipeline) {
+      return c.json({ error: "Preprocess pipeline is not configured" }, 503);
+    }
+    const { workKey, batchId } = c.req.param();
+    try {
+      const body = AdoptVoiceCandidateBodySchema.parse(await c.req.json());
+      const speaker = await pipeline.adoptVoiceCandidate({
+        workKey,
+        batchId,
+        candidateId: body.candidateId,
+        createNew: body.createNew,
+        speakerId: body.speakerId,
+        name: body.name,
+        aliases: body.aliases,
+        attributes: body.attributes,
+        voiceCaption: body.voiceCaption,
+        defaultInstructions: body.defaultInstructions,
+      });
+      return c.json({ status: "adopted", speaker });
     } catch (err) {
       return c.json({ error: errorMessageFor(err) }, errorStatusFor(err));
     }
