@@ -1270,7 +1270,12 @@
 
     window.adoptVoiceCandidate = async function (prefix, batchId, candidateId, isNew) {
       if (!state.workKey) return;
-      const payload = { candidateId, createNew: isNew };
+      const payload = {
+        candidateId,
+        createNew: isNew,
+        episodeId: state.episodeId,
+        resynthesizeSegments: !isNew,
+      };
       if (isNew) {
         const name = els.newSpNameInput.value.trim();
         const attributes = els.newSpAttrInput.value.trim();
@@ -1317,7 +1322,12 @@
           state.editingSpeakerId = null;
           state.editingSpeakerTab = null;
         }
-        showToast(`「${res.speaker.name}」に選択した声モデルを採用しました`);
+        if (res.job) renderJobStatus(res.job);
+        showToast(
+          res.job
+            ? `「${res.speaker.name}」の声を採用し、発言フレーズの再合成を開始しました`
+            : `「${res.speaker.name}」に選択した声モデルを採用しました`,
+        );
         await loadEpisode();
       } catch (err) {
         showToast(`採用エラー: ${err.message}`);
@@ -1723,6 +1733,8 @@
               attributes,
               defaultDirection,
               voiceCaption: kind === "evolution" ? voiceCaption || undefined : undefined,
+              episodeId: state.episodeId,
+              resynthesizeSegments: true,
             }),
           },
         );
@@ -1855,13 +1867,16 @@
               voiceCaption: capEl?.value.trim() || undefined,
               defaultInstructions: instEl?.value.trim() || undefined,
               sampleText: sampleEl?.value.trim() || undefined,
+              episodeId: state.episodeId,
+              resynthesizeSegments: true,
             }),
           },
         );
         state.editingSpeakerId = null;
+        state.editingSpeakerTab = null;
         renderSpeakers();
         renderJobStatus(res.job);
-        showToast("声モデルの再生成を開始しました");
+        showToast("声モデルの再生成と対象フレーズの再合成を開始しました");
       } catch (err) {
         showToast(`エラー: ${err.message}`);
       }

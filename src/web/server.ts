@@ -72,6 +72,8 @@ const RegenerateSpeakerBodySchema = z.object({
   voiceCaption: z.string().min(1).optional(),
   defaultInstructions: z.string().min(1).optional(),
   sampleText: z.string().min(1).optional(),
+  episodeId: z.string().min(1).optional(),
+  resynthesizeSegments: z.boolean().default(true),
 });
 
 const PatchSpeakerBodySchema = z.object({
@@ -94,6 +96,8 @@ const UpsertVariantBodySchema = z.object({
   voiceCaption: z.string().optional(),
   defaultInstructions: z.string().optional(),
   sampleText: z.string().optional(),
+  episodeId: z.string().min(1).optional(),
+  resynthesizeSegments: z.boolean().default(true),
 });
 
 const MergeSpeakerBodySchema = z.object({
@@ -142,6 +146,8 @@ const AdoptVoiceCandidateBodySchema = z.object({
   attributes: z.string().min(1).optional(),
   voiceCaption: z.string().min(1).optional(),
   defaultInstructions: z.string().optional(),
+  episodeId: z.string().min(1).optional(),
+  resynthesizeSegments: z.boolean().default(true),
 });
 
 const PutEpisodeCastBodySchema = z.object({
@@ -692,11 +698,12 @@ export function createWebApp(deps: {
           {
             kind: `variant_voice:${speakerId}:${body.variantId}`,
             workKey,
+            episodeId: body.episodeId,
             initialPhase: "speaker_regenerate",
             initialMessage: `発展形バリアント声モデル生成中 (${speakerId}:${body.variantId})`,
           },
-          ({ signal, report }) =>
-            pipeline.upsertSpeakerVariantWithVoice({
+          async ({ signal, report }) => {
+            const updatedSpeaker = await pipeline.upsertSpeakerVariantWithVoice({
               workKey,
               speakerId,
               variantId: body.variantId,
@@ -710,7 +717,19 @@ export function createWebApp(deps: {
               sampleText: body.sampleText,
               signal,
               onProgress: report,
-            }),
+            });
+            const savedVar = updatedSpeaker.variants?.find((v) => v.id === body.variantId);
+            if (body.resynthesizeSegments && savedVar?.voiceFile) {
+              await pipeline.resynthesizeAffectedByVoiceFile({
+                workKey,
+                voiceFile: savedVar.voiceFile,
+                preferredEpisodeId: body.episodeId,
+                signal,
+                onProgress: report,
+              });
+            }
+            return updatedSpeaker;
+          },
         );
         return c.json({ status: "started", job }, 202);
       }
@@ -906,7 +925,7 @@ export function createWebApp(deps: {
     }
   });
 
-  // 聴き比べ候補の1つを採用して .voice.gguf 化＆話者更新/作成API
+  // 聴き比べ候補の1つを採用して .voice.gguf 化＆話者更新/作成API（既存話者更新時は発言フレーズを自動再合成）
   app.post("/api/works/:workKey/voice-candidates/:batchId/adopt", async (c) => {
     if (!pipeline) {
       return c.json({ error: "Preprocess pipeline is not configured" }, 503);
@@ -926,13 +945,36 @@ export function createWebApp(deps: {
         voiceCaption: body.voiceCaption,
         defaultInstructions: body.defaultInstructions,
       });
-      return c.json({ status: "adopted", speaker });
+
+      let startedJob = null;
+      if (!body.createNew && body.resynthesizeSegments && jobs) {
+        const { job } = jobs.startJob(
+          {
+            kind: `speaker_resynth:${speaker.id}`,
+            workKey,
+            episodeId: body.episodeId,
+            initialPhase: "synthesize",
+            initialMessage: `${speaker.name} の声質変更に伴い発言フレーズを再合成中...`,
+          },
+          ({ signal, report }) =>
+            pipeline.resynthesizeAffectedByVoiceFile({
+              workKey,
+              voiceFile: speaker.voiceFile,
+              preferredEpisodeId: body.episodeId,
+              signal,
+              onProgress: report,
+            }),
+        );
+        startedJob = job;
+      }
+
+      return c.json({ status: "adopted", speaker, job: startedJob });
     } catch (err) {
       return c.json({ error: errorMessageFor(err) }, errorStatusFor(err));
     }
   });
 
-  // キャスト声質編集＆再生成API
+  // キャスト声質編集＆再生成API（再生成後、対象話者の生成済みフレーズを自動再合成）
   app.post("/api/works/:workKey/speakers/:speakerId/regenerate", async (c) => {
     if (!pipeline || !jobs) {
       return c.json({ error: "Preprocess pipeline is not configured" }, 503);
@@ -944,11 +986,12 @@ export function createWebApp(deps: {
         {
           kind: `speaker_regenerate:${speakerId}`,
           workKey,
+          episodeId: body.episodeId,
           initialPhase: "speaker_regenerate",
           initialMessage: `話者 ${speakerId} の声モデルを再生成中`,
         },
-        ({ signal, report }) =>
-          pipeline.regenerateSpeaker({
+        async ({ signal, report }) => {
+          const updated = await pipeline.regenerateSpeaker({
             workKey,
             speakerId,
             name: body.name,
@@ -958,7 +1001,18 @@ export function createWebApp(deps: {
             sampleText: body.sampleText,
             signal,
             onProgress: report,
-          }),
+          });
+          if (body.resynthesizeSegments) {
+            await pipeline.resynthesizeAffectedByVoiceFile({
+              workKey,
+              voiceFile: updated.voiceFile,
+              preferredEpisodeId: body.episodeId,
+              signal,
+              onProgress: report,
+            });
+          }
+          return updated;
+        },
       );
       return c.json({ status: "started", job }, 202);
     } catch (err) {

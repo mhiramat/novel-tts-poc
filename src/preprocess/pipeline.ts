@@ -647,6 +647,119 @@ export class NovelPreprocessPipeline {
     return updated;
   }
 
+  /**
+   * 指定した .voice.gguf を使っている全エピソードの生成済みセグメントを検出し、
+   * 古い音声を無効化したうえで新しい声モデルで一括再合成する。
+   * preferredEpisodeId が指定された場合はそのエピソードを最優先で再合成する。
+   */
+  async resynthesizeAffectedByVoiceFile(params: {
+    workKey: string;
+    voiceFile: string;
+    preferredEpisodeId?: string;
+    signal?: AbortSignal;
+    onProgress?: ProgressReporter;
+  }): Promise<{ totalRegenerated: number; updatedEpisodes: string[] }> {
+    throwIfAborted(params.signal);
+    const targetVoiceAbs = path.resolve(params.voiceFile);
+    const speakers = await this.deps.store.loadSpeakers(params.workKey);
+    const episodesRoot = path.join(this.deps.store.getWorkDir(params.workKey), "episodes");
+
+    let epDirs: string[] = [];
+    try {
+      const entries = await fs.readdir(episodesRoot, { withFileTypes: true });
+      epDirs = entries
+        .filter((e) => e.isDirectory() && /^[a-zA-Z0-9_-]+$/.test(e.name))
+        .map((e) => e.name)
+        .sort();
+    } catch {
+      epDirs = [];
+    }
+
+    if (params.preferredEpisodeId && epDirs.includes(params.preferredEpisodeId)) {
+      epDirs = [
+        params.preferredEpisodeId,
+        ...epDirs.filter((id) => id !== params.preferredEpisodeId),
+      ];
+    }
+
+    const plan: Array<{ episodeId: string; segmentIds: number[] }> = [];
+    let grandTotal = 0;
+
+    for (const epId of epDirs) {
+      let segments: ScriptSegment[];
+      try {
+        segments = await this.deps.store.loadScript(params.workKey, epId);
+      } catch {
+        continue;
+      }
+      const episodeCast = await this.deps.store.loadEpisodeCast(params.workKey, epId);
+      const affectedIds: number[] = [];
+
+      for (const seg of segments) {
+        if (!seg.audioUrl) continue;
+        try {
+          const resolved = resolveEffectiveSpeechForSynthesis({
+            segment: seg,
+            speakers,
+            episodeCast,
+          });
+          if (path.resolve(resolved.voiceFile) === targetVoiceAbs) {
+            seg.audioUrl = undefined;
+            seg.synthesizedSig = undefined;
+            affectedIds.push(seg.id);
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      if (affectedIds.length > 0) {
+        await this.deps.store.saveScript(params.workKey, epId, segments, true);
+        plan.push({ episodeId: epId, segmentIds: affectedIds });
+        grandTotal += affectedIds.length;
+      }
+    }
+
+    if (grandTotal === 0) {
+      return { totalRegenerated: 0, updatedEpisodes: [] };
+    }
+
+    let completedSoFar = 0;
+    const updatedEpisodes: string[] = [];
+
+    for (const item of plan) {
+      throwIfAborted(params.signal);
+      const baseOffset = completedSoFar;
+      const res = await this.synthesizeRange({
+        workKey: params.workKey,
+        episodeId: item.episodeId,
+        segmentIds: item.segmentIds,
+        overwrite: true,
+        signal: params.signal,
+        onProgress: (u) => {
+          const localDone = u.completed ?? 0;
+          params.onProgress?.({
+            phase: "synthesize",
+            message: `声質変更に伴う再合成 (${item.episodeId}: ${baseOffset + localDone}/${grandTotal}) ${u.message}`,
+            completed: Math.min(grandTotal, baseOffset + localDone),
+            total: grandTotal,
+          });
+        },
+      });
+      completedSoFar += res.generated;
+      updatedEpisodes.push(item.episodeId);
+    }
+
+    params.onProgress?.({
+      phase: "synthesize",
+      message: `声質変更に伴う再合成が完了しました (${completedSoFar} フレーズ / ${updatedEpisodes.length} エピソード)`,
+      completed: grandTotal,
+      total: grandTotal,
+    });
+
+    return { totalRegenerated: completedSoFar, updatedEpisodes };
+  }
+
   private getCandidatesRootDir(workKey: string): string {
     return path.join(this.deps.store.getVoiceDir(workKey), "_candidates");
   }
