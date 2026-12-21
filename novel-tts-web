@@ -249,7 +249,11 @@ start_server() {
   local pid
   (
     cd "$ROOT_DIR"
-    nohup node "$ROOT_DIR/dist/index.js" --web-only >> "$LOG_FILE" 2>&1 </dev/null &
+    if command -v setsid >/dev/null 2>&1; then
+      setsid node "$ROOT_DIR/dist/index.js" --web-only >> "$LOG_FILE" 2>&1 </dev/null &
+    else
+      nohup node "$ROOT_DIR/dist/index.js" --web-only >> "$LOG_FILE" 2>&1 </dev/null &
+    fi
     echo $! > "$PID_FILE"
   )
   pid="$(tr -d '[:space:]' < "$PID_FILE")"
