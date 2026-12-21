@@ -290,16 +290,34 @@ export function createWebApp(deps: {
     return c.json(result);
   });
 
-  // 現在のジョブ状態取得・キャンセルAPI
+  // 現在のジョブ状態・待機キュー取得・キャンセル・キュー管理API
   app.get("/api/jobs/current", (c) => {
-    return c.json({ job: jobs?.getCurrentJob() ?? null });
+    return c.json({
+      job: jobs?.getCurrentJob() ?? null,
+      queue: jobs?.getQueue() ?? [],
+    });
   });
 
   app.post("/api/jobs/cancel", (c) => {
     if (!jobs) {
-      return c.json({ cancelled: false, job: null });
+      return c.json({ cancelled: false, job: null, queue: [] });
     }
     return c.json(jobs.cancelCurrentJob());
+  });
+
+  app.delete("/api/jobs/queue/:jobId", (c) => {
+    if (!jobs) {
+      return c.json({ removed: false, queue: [] });
+    }
+    const { jobId } = c.req.param();
+    return c.json(jobs.removeQueuedJob(jobId));
+  });
+
+  app.delete("/api/jobs/queue", (c) => {
+    if (!jobs) {
+      return c.json({ removedCount: 0, queue: [] });
+    }
+    return c.json(jobs.clearQueue());
   });
 
   // 保存済み作品一覧API
@@ -412,6 +430,7 @@ export function createWebApp(deps: {
         },
         readingSuggestions,
         currentJob: jobs?.getCurrentJob() ?? null,
+        jobQueue: jobs?.getQueue() ?? [],
         episodeFetchStatus: pipeline?.getActiveEpisodeFetch(work.workKey) ?? null,
       });
     } catch {
@@ -459,7 +478,7 @@ export function createWebApp(deps: {
     }
   });
 
-  // 台本セグメント音声合成ジョブ起動API（範囲指定・単体指定・残り全件）
+  // 台本セグメント音声合成ジョブ起動API（範囲指定・単体指定・残り全件 / 実行中はFIFOキューへ追加）
   app.post("/api/works/:workKey/episodes/:epId/synthesize", async (c) => {
     if (!pipeline || !jobs) {
       return c.json({ error: "Preprocess pipeline is not configured" }, 503);
@@ -467,13 +486,35 @@ export function createWebApp(deps: {
     const { workKey, epId } = c.req.param();
     try {
       const body = SynthesizeBodySchema.parse(await c.req.json().catch(() => ({})));
-      const { job } = jobs.startJob(
+      let epLabel = epId;
+      try {
+        const work = await store.loadWork(workKey);
+        const ep = work.episodes.find((e) => e.episodeId === epId);
+        if (ep?.title) epLabel = `${epId} ${ep.title}`;
+      } catch {
+        // ignore
+      }
+      const rangeSuffix =
+        body.segmentIds && body.segmentIds.length > 0
+          ? ` (${body.segmentIds.length}件指定)`
+          : body.fromId != null || body.toId != null
+            ? ` (#${body.fromId ?? 1}〜#${body.toId ?? "末尾"})`
+            : body.overwrite
+              ? " (全件再合成)"
+              : " (未生成すべて)";
+      const isFullUnready =
+        !body.segmentIds && body.fromId == null && body.toId == null && !body.overwrite;
+
+      const { job, queued, queuePosition, queue } = jobs.startJob(
         {
           kind: "synthesize",
           workKey,
           episodeId: epId,
           initialPhase: "synthesize",
-          initialMessage: "音声合成を開始します",
+          initialMessage: `音声合成を開始します (${epLabel})`,
+          label: `音声合成: ${epLabel}${rangeSuffix}`,
+          allowQueue: true,
+          dedupeKey: isFullUnready ? `synthesize:${workKey}:${epId}:all_unready` : undefined,
         },
         ({ signal, report }) =>
           pipeline.synthesizeRange({
@@ -487,7 +528,16 @@ export function createWebApp(deps: {
             onProgress: report,
           }),
       );
-      return c.json({ status: "started", job }, 202);
+      return c.json(
+        {
+          status: queued ? "queued" : "started",
+          queued,
+          queuePosition,
+          job,
+          queue,
+        },
+        202,
+      );
     } catch (err) {
       return c.json({ error: errorMessageFor(err) }, errorStatusFor(err));
     }
@@ -649,14 +699,20 @@ export function createWebApp(deps: {
       await store.saveScript(workKey, epId, segments, true);
 
       let startedJob = null;
+      let queued = false;
+      let queuePosition = 0;
+      let queue = jobs?.getQueue() ?? [];
       if (body.resynthesize && pipeline && jobs) {
-        const { job } = jobs.startJob(
+        const res = jobs.startJob(
           {
             kind: `synthesize:seg_${segId}`,
             workKey,
             episodeId: epId,
             initialPhase: "synthesize",
             initialMessage: `セグメント #${segId} を再合成中`,
+            label: `単体再合成: ${epId} #${segId}`,
+            allowQueue: true,
+            dedupeKey: `synthesize:${workKey}:${epId}:seg_${segId}`,
           },
           ({ signal, report }) =>
             pipeline.synthesizeRange({
@@ -668,10 +724,20 @@ export function createWebApp(deps: {
               onProgress: report,
             }),
         );
-        startedJob = job;
+        startedJob = res.job;
+        queued = res.queued;
+        queuePosition = res.queuePosition;
+        queue = res.queue;
       }
 
-      return c.json({ status: "updated", segment: target, job: startedJob });
+      return c.json({
+        status: "updated",
+        segment: target,
+        job: startedJob,
+        queued,
+        queuePosition,
+        queue,
+      });
     } catch (err) {
       return c.json({ error: errorMessageFor(err) }, errorStatusFor(err));
     }
@@ -1094,6 +1160,8 @@ export function createWebApp(deps: {
               episodeId: body.episodeId,
               initialPhase: "synthesize",
               initialMessage: `辞書反映した ${affectedSegmentIds.length} セグメントを再合成中`,
+              label: `辞書反映再合成: ${body.episodeId} (${affectedSegmentIds.length}件)`,
+              allowQueue: true,
             },
             ({ signal, report }) =>
               pipeline.synthesizeRange({
@@ -1178,6 +1246,8 @@ export function createWebApp(deps: {
               episodeId: body.episodeId,
               initialPhase: "synthesize",
               initialMessage: `承認した辞書を反映した ${affectedSegmentIds.length} セグメントを再合成中`,
+              label: `辞書承認再合成: ${body.episodeId} (${affectedSegmentIds.length}件)`,
+              allowQueue: true,
             },
             ({ signal, report }) =>
               pipeline.synthesizeRange({

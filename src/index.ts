@@ -120,6 +120,7 @@ async function main() {
   console.error(`[novel-tts-mcp] Data directory: ${DATA_DIR}`);
 
   const cleanup = () => {
+    jobs.clearQueue();
     jobs.cancelCurrentJob();
     pipeline.cancelAllEpisodeFetches();
     tts.dispose();

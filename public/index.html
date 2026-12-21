@@ -214,6 +214,33 @@
       gap: 8px;
       font-weight: 600;
     }
+    .job-queue-box {
+      margin-top: 8px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: #fcfbf9;
+      border: 1px dashed var(--border);
+      font-size: 12px;
+      display: none;
+    }
+    .job-queue-box.visible { display: block; }
+    .job-queue-list {
+      margin-top: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .job-queue-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 6px;
+      border-radius: 5px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-size: 11px;
+    }
     .progress-bar {
       height: 6px;
       border-radius: 999px;
@@ -592,6 +619,14 @@
           <div id="jobMessage" style="margin-top:4px;"></div>
           <div class="progress-bar"><div id="jobProgressFill" class="progress-fill"></div></div>
         </div>
+
+        <div id="jobQueueBox" class="job-queue-box">
+          <div class="job-head">
+            <span id="jobQueueTitle">待機キュー (0件)</span>
+            <button id="clearJobQueueBtn" class="small danger" type="button">全解除</button>
+          </div>
+          <div id="jobQueueList" class="job-queue-list"></div>
+        </div>
       </div>
 
       <!-- 2. キャスト / 声モデル試聴＆再生成 -->
@@ -770,6 +805,7 @@
       episodeFetchStatus: null,
       fetchMoreHideTimer: null,
       currentJob: null,
+      jobQueue: [],
       editingSegmentId: null,
       editingSegmentStates: [],
       editingSpeakerId: null,
@@ -815,6 +851,10 @@
       jobMessage: document.getElementById("jobMessage"),
       jobProgressFill: document.getElementById("jobProgressFill"),
       cancelJobBtn: document.getElementById("cancelJobBtn"),
+      jobQueueBox: document.getElementById("jobQueueBox"),
+      jobQueueTitle: document.getElementById("jobQueueTitle"),
+      clearJobQueueBtn: document.getElementById("clearJobQueueBtn"),
+      jobQueueList: document.getElementById("jobQueueList"),
       speakerList: document.getElementById("speakerList"),
       toggleNewSpeakerBtn: document.getElementById("toggleNewSpeakerBtn"),
       newSpeakerForm: document.getElementById("newSpeakerForm"),
@@ -927,13 +967,58 @@
       }
     }
 
-    function renderJobStatus(job) {
+    function renderJobQueue(queue) {
+      if (Array.isArray(queue)) {
+        state.jobQueue = queue;
+      }
+      const list = state.jobQueue || [];
+      if (list.length === 0) {
+        els.jobQueueBox.classList.remove("visible");
+        els.jobQueueList.innerHTML = "";
+        return;
+      }
+      els.jobQueueBox.classList.add("visible");
+      els.jobQueueTitle.textContent = `待機キュー (${list.length}件)`;
+      els.jobQueueList.innerHTML = list
+        .map(
+          (item, idx) => `
+          <div class="job-queue-item">
+            <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">#${idx + 1} ${escapeHtml(item.label || item.kind)}</span>
+            <button class="small danger" type="button" onclick="removeQueuedJob('${escapeHtml(item.id)}')">取消</button>
+          </div>
+        `,
+        )
+        .join("");
+    }
+
+    window.removeQueuedJob = async function (jobId) {
+      try {
+        const res = await apiJson(`/api/jobs/queue/${encodeURIComponent(jobId)}`, {
+          method: "DELETE",
+        });
+        renderJobQueue(res.queue || []);
+        if (res.removed) showToast("待機キューから取り消しました");
+      } catch (err) {
+        showToast(`取消失敗: ${err.message}`);
+      }
+    };
+
+    function renderJobStatus(job, queue) {
       state.currentJob = job;
       const busy = Boolean(job && job.running);
-      [els.prepareBtn, els.castOnlyBtn, els.scriptOnlyBtn, els.synthRestBtn].forEach((b) => {
+      [els.prepareBtn, els.castOnlyBtn, els.scriptOnlyBtn].forEach((b) => {
         b.disabled = busy || !state.workKey;
       });
+      els.synthRestBtn.disabled = !state.workKey;
+      els.synthRestBtn.textContent = busy
+        ? "未生成セグメントを音声合成キューへ追加"
+        : "未生成セグメントをすべて音声合成";
       els.cancelJobBtn.style.display = busy ? "inline-block" : "none";
+      if (Array.isArray(queue)) {
+        renderJobQueue(queue);
+      } else {
+        renderJobQueue(state.jobQueue);
+      }
 
       if (!job) {
         els.jobBox.classList.remove("visible", "error");
@@ -1394,7 +1479,7 @@
       renderSuggestions();
       renderReadingDict();
       renderSegments();
-      renderJobStatus(data.currentJob ?? state.currentJob);
+      renderJobStatus(data.currentJob ?? state.currentJob, data.jobQueue);
       updateUrlParams();
     }
 
@@ -2250,8 +2335,13 @@
         );
         state.editingSegmentId = null;
         state.editingSegmentStates = [];
-        if (res.job) renderJobStatus(res.job);
-        showToast(resynthesize ? `セグメント #${segId} を保存し再合成を開始しました` : `セグメント #${segId} を保存しました`);
+        if (res.queued) {
+          renderJobQueue(res.queue || []);
+          showToast(`セグメント #${segId} を保存し、再合成を待機キュー (#${res.queuePosition}) に追加しました`);
+        } else {
+          if (res.job) renderJobStatus(res.job, res.queue);
+          showToast(resynthesize ? `セグメント #${segId} を保存し再合成を開始しました` : `セグメント #${segId} を保存しました`);
+        }
         await loadEpisode();
       } catch (err) {
         showToast(`エラー: ${err.message}`);
@@ -2702,7 +2792,12 @@
           `/api/works/${encodeURIComponent(state.workKey)}/episodes/${encodeURIComponent(state.episodeId)}/synthesize`,
           { method: "POST", body: JSON.stringify({ overwrite: false }) },
         );
-        renderJobStatus(res.job);
+        if (res.queued) {
+          renderJobQueue(res.queue || []);
+          showToast(`音声合成を待機キュー (#${res.queuePosition}) に追加しました`);
+        } else {
+          renderJobStatus(res.job, res.queue);
+        }
       } catch (err) {
         showToast(`音声合成エラー: ${err.message}`);
       }
@@ -2711,10 +2806,22 @@
     els.cancelJobBtn.addEventListener("click", async () => {
       try {
         const res = await apiJson("/api/jobs/cancel", { method: "POST" });
-        if (res.job) renderJobStatus(res.job);
+        if (res.job) renderJobStatus(res.job, res.queue);
         showToast("キャンセルを要求しました");
       } catch (err) {
         showToast(`キャンセル失敗: ${err.message}`);
+      }
+    });
+
+    els.clearJobQueueBtn.addEventListener("click", async () => {
+      try {
+        const res = await apiJson("/api/jobs/queue", { method: "DELETE" });
+        renderJobQueue(res.queue || []);
+        if (res.removedCount > 0) {
+          showToast(`待機キュー ${res.removedCount} 件をすべて解除しました`);
+        }
+      } catch (err) {
+        showToast(`キュー解除失敗: ${err.message}`);
       }
     });
 
@@ -2806,7 +2913,7 @@
         try {
           const ev = JSON.parse(msg.data);
           if (ev.type === "job_updated") {
-            renderJobStatus(ev.job);
+            renderJobStatus(ev.job, ev.queue);
             if (ev.job?.kind && ev.job.kind.startsWith("voice_candidates:")) {
               const batchId = ev.job.kind.slice("voice_candidates:".length);
               for (const [prefix, info] of Object.entries(state.voiceCandidateBatches)) {
@@ -2818,6 +2925,8 @@
             if (!ev.job.running && state.workKey && !state.editingSegmentId && !state.editingSpeakerId) {
               await loadEpisode();
             }
+          } else if (ev.type === "job_queue_updated") {
+            renderJobQueue(ev.queue || []);
           } else if (ev.type === "episode_fetch_updated") {
             const st = ev.status;
             if (st && st.workKey === state.workKey) {
@@ -2922,8 +3031,8 @@
       if (state.workKey) {
         await loadEpisode();
       } else {
-        const j = await apiJson("/api/jobs/current").catch(() => ({ job: null }));
-        renderJobStatus(j.job);
+        const j = await apiJson("/api/jobs/current").catch(() => ({ job: null, queue: [] }));
+        renderJobStatus(j.job, j.queue);
       }
       connectSSE();
     })();

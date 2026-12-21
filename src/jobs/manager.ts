@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import type { WorkStore } from "../store.js";
-import type { JobPhase, JobStatus } from "../types.js";
+import type { JobPhase, JobStatus, QueuedJobInfo } from "../types.js";
 import type { ProgressReporter } from "../preprocess/pipeline.js";
 
 export class JobBusyError extends Error {
@@ -10,10 +10,42 @@ export class JobBusyError extends Error {
   }
 }
 
+export interface StartJobMeta {
+  kind: string;
+  workKey?: string;
+  episodeId?: string;
+  initialPhase: JobPhase;
+  initialMessage: string;
+  /** キュー表示用の人間向けラベル（省略時は initialMessage） */
+  label?: string;
+  /** true の場合、他ジョブ実行中でも FIFO 待機キューへ積む */
+  allowQueue?: boolean;
+  /** 同一キーのジョブが既に実行中または待機中の場合に重複追加を防ぐキー */
+  dedupeKey?: string;
+}
+
+export interface JobRunContext {
+  signal: AbortSignal;
+  report: ProgressReporter;
+  setContext: (ctxPatch: { workKey?: string; episodeId?: string }) => void;
+}
+
+interface InternalQueuedEntry<T = unknown> {
+  id: string;
+  meta: StartJobMeta;
+  label: string;
+  enqueuedAt: string;
+  runner: (ctx: JobRunContext) => Promise<T>;
+  resolve: (value: T) => void;
+  reject: (err: unknown) => void;
+}
+
 export class JobManager {
   private currentJob: JobStatus | null = null;
+  private currentDedupeKey: string | null = null;
   private activeAbortController: AbortController | null = null;
   private activePromise: Promise<unknown> | null = null;
+  private queue: Array<InternalQueuedEntry<any>> = [];
 
   constructor(private readonly store: WorkStore) {}
 
@@ -21,20 +53,62 @@ export class JobManager {
     return this.currentJob ? { ...this.currentJob } : null;
   }
 
+  getQueue(): QueuedJobInfo[] {
+    return this.queue.map((item) => ({
+      id: item.id,
+      kind: item.meta.kind,
+      workKey: item.meta.workKey,
+      episodeId: item.meta.episodeId,
+      label: item.label,
+      enqueuedAt: item.enqueuedAt,
+    }));
+  }
+
   isRunning(): boolean {
     return Boolean(this.currentJob?.running);
   }
 
-  cancelCurrentJob(): { cancelled: boolean; job: JobStatus | null } {
+  private emitQueueUpdate(): void {
+    this.store.emitEvent({
+      type: "job_queue_updated",
+      queue: this.getQueue(),
+    });
+  }
+
+  cancelCurrentJob(): { cancelled: boolean; job: JobStatus | null; queue: QueuedJobInfo[] } {
     if (!this.currentJob?.running || !this.activeAbortController) {
-      return { cancelled: false, job: this.getCurrentJob() };
+      return { cancelled: false, job: this.getCurrentJob(), queue: this.getQueue() };
     }
     this.activeAbortController.abort(new Error("ユーザーによりキャンセルされました"));
     this.updateJob({
       phase: "cancelled",
       message: "キャンセル要求を受け付けました...",
     });
-    return { cancelled: true, job: this.getCurrentJob() };
+    return { cancelled: true, job: this.getCurrentJob(), queue: this.getQueue() };
+  }
+
+  removeQueuedJob(jobId: string): { removed: boolean; queue: QueuedJobInfo[] } {
+    const idx = this.queue.findIndex((item) => item.id === jobId);
+    if (idx < 0) {
+      return { removed: false, queue: this.getQueue() };
+    }
+    const [removed] = this.queue.splice(idx, 1);
+    removed.reject(new Error("待機キューから取り消されました"));
+    this.emitQueueUpdate();
+    return { removed: true, queue: this.getQueue() };
+  }
+
+  clearQueue(): { removedCount: number; queue: QueuedJobInfo[] } {
+    const removedCount = this.queue.length;
+    if (removedCount === 0) {
+      return { removedCount: 0, queue: [] };
+    }
+    const items = this.queue.splice(0, this.queue.length);
+    for (const item of items) {
+      item.reject(new Error("待機キューがクリアされました"));
+    }
+    this.emitQueueUpdate();
+    return { removedCount, queue: [] };
   }
 
   private updateJob(patch: Partial<JobStatus>): void {
@@ -44,37 +118,25 @@ export class JobManager {
       ...patch,
       updatedAt: new Date().toISOString(),
     };
-    this.store.emitEvent({ type: "job_updated", job: { ...this.currentJob } });
+    this.store.emitEvent({
+      type: "job_updated",
+      job: { ...this.currentJob },
+      queue: this.getQueue(),
+    });
   }
 
-  /**
-   * 排他的に1つのバックグラウンド／同期ジョブを実行する。
-   * 既に別のジョブが実行中の場合は JobBusyError を送出する。
-   */
-  startJob<T>(
-    meta: {
-      kind: string;
-      workKey?: string;
-      episodeId?: string;
-      initialPhase: JobPhase;
-      initialMessage: string;
-    },
-    runner: (ctx: {
-      signal: AbortSignal;
-      report: ProgressReporter;
-      setContext: (ctxPatch: { workKey?: string; episodeId?: string }) => void;
-    }) => Promise<T>,
+  private executeNow<T>(
+    id: string,
+    meta: StartJobMeta,
+    runner: (ctx: JobRunContext) => Promise<T>,
   ): { job: JobStatus; promise: Promise<T> } {
-    if (this.currentJob?.running) {
-      throw new JobBusyError(this.currentJob);
-    }
-
     const now = new Date().toISOString();
     const controller = new AbortController();
     this.activeAbortController = controller;
+    this.currentDedupeKey = meta.dedupeKey ?? null;
 
     this.currentJob = {
-      id: crypto.randomBytes(6).toString("hex"),
+      id,
       kind: meta.kind,
       workKey: meta.workKey,
       episodeId: meta.episodeId,
@@ -86,7 +148,11 @@ export class JobManager {
       startedAt: now,
       updatedAt: now,
     };
-    this.store.emitEvent({ type: "job_updated", job: { ...this.currentJob } });
+    this.store.emitEvent({
+      type: "job_updated",
+      job: { ...this.currentJob },
+      queue: this.getQueue(),
+    });
 
     const report: ProgressReporter = (update) => {
       this.updateJob({
@@ -128,7 +194,9 @@ export class JobManager {
         if (this.activeAbortController === controller) {
           this.activeAbortController = null;
           this.activePromise = null;
+          this.currentDedupeKey = null;
         }
+        this.drainNext();
       }
     })();
 
@@ -137,5 +205,127 @@ export class JobManager {
     promise.catch(() => {});
 
     return { job: { ...this.currentJob }, promise };
+  }
+
+  private drainNext(): void {
+    if (this.currentJob?.running || this.queue.length === 0) return;
+    const next = this.queue.shift()!;
+    this.emitQueueUpdate();
+    const { promise } = this.executeNow(next.id, next.meta, next.runner);
+    promise.then(next.resolve, next.reject);
+  }
+
+  /**
+   * 排他的に1つのジョブを実行する。
+   * 既に別ジョブが実行中の場合、allowQueue=true なら FIFO 待機キューへ積み、false なら JobBusyError を送出する。
+   */
+  startJob<T>(
+    meta: StartJobMeta,
+    runner: (ctx: JobRunContext) => Promise<T>,
+  ): {
+    job: JobStatus;
+    promise: Promise<T>;
+    queued: boolean;
+    queuePosition: number;
+    queue: QueuedJobInfo[];
+  } {
+    if (this.currentJob?.running) {
+      if (!meta.allowQueue) {
+        throw new JobBusyError(this.currentJob);
+      }
+
+      // 同一キーが既に実行中または待機中なら重複追加を防ぐ
+      if (meta.dedupeKey) {
+        if (this.currentDedupeKey === meta.dedupeKey) {
+          return {
+            job: { ...this.currentJob },
+            promise: Promise.resolve(undefined as T),
+            queued: false,
+            queuePosition: 0,
+            queue: this.getQueue(),
+          };
+        }
+        const existingIdx = this.queue.findIndex((q) => q.meta.dedupeKey === meta.dedupeKey);
+        if (existingIdx >= 0) {
+          const existing = this.queue[existingIdx];
+          return {
+            job: {
+              id: existing.id,
+              kind: existing.meta.kind,
+              workKey: existing.meta.workKey,
+              episodeId: existing.meta.episodeId,
+              phase: existing.meta.initialPhase,
+              message: `待機キューに登録済み (#${existingIdx + 1}): ${existing.label}`,
+              completed: 0,
+              total: 0,
+              running: false,
+              startedAt: existing.enqueuedAt,
+              updatedAt: existing.enqueuedAt,
+            },
+            promise: Promise.resolve(undefined as T),
+            queued: true,
+            queuePosition: existingIdx + 1,
+            queue: this.getQueue(),
+          };
+        }
+      }
+
+      const id = crypto.randomBytes(6).toString("hex");
+      const enqueuedAt = new Date().toISOString();
+      const label = meta.label?.trim() || meta.initialMessage;
+
+      let resolveFn!: (value: T) => void;
+      let rejectFn!: (err: unknown) => void;
+      const promise = new Promise<T>((resolve, reject) => {
+        resolveFn = resolve;
+        rejectFn = reject;
+      });
+      promise.catch(() => {});
+
+      this.queue.push({
+        id,
+        meta,
+        label,
+        enqueuedAt,
+        runner,
+        resolve: resolveFn,
+        reject: rejectFn,
+      });
+
+      const queuePosition = this.queue.length;
+      const queueSnapshot = this.getQueue();
+      this.emitQueueUpdate();
+
+      const queuedJobStatus: JobStatus = {
+        id,
+        kind: meta.kind,
+        workKey: meta.workKey,
+        episodeId: meta.episodeId,
+        phase: meta.initialPhase,
+        message: `待機キューに追加しました (#${queuePosition}): ${label}`,
+        completed: 0,
+        total: 0,
+        running: false,
+        startedAt: enqueuedAt,
+        updatedAt: enqueuedAt,
+      };
+
+      return {
+        job: queuedJobStatus,
+        promise,
+        queued: true,
+        queuePosition,
+        queue: queueSnapshot,
+      };
+    }
+
+    const id = crypto.randomBytes(6).toString("hex");
+    const started = this.executeNow(id, meta, runner);
+    return {
+      ...started,
+      queued: false,
+      queuePosition: 0,
+      queue: this.getQueue(),
+    };
   }
 }

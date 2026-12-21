@@ -63,6 +63,15 @@ export interface JobStatus {
   error?: string;
 }
 
+export interface QueuedJobInfo {
+  id: string;
+  kind: string;
+  workKey?: string;
+  episodeId?: string;
+  label: string;
+  enqueuedAt: string;
+}
+
 export interface EpisodeChunk {
   episodeId: string;
   title: string;
@@ -190,6 +199,11 @@ export type PlayerEvent =
   | {
       type: "job_updated";
       job: JobStatus;
+      queue?: QueuedJobInfo[];
+    }
+  | {
+      type: "job_queue_updated";
+      queue: QueuedJobInfo[];
     }
   | {
       type: "episode_fetch_updated";
