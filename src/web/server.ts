@@ -375,6 +375,21 @@ export function createWebApp(deps: {
       });
       const readingSuggestions = await store.loadReadingSuggestions(work.workKey);
       const currentEpisode = work.episodes.find((e) => e.episodeId === epId);
+      const episodesSummary = await Promise.all(
+        work.episodes.map(async (e) => {
+          const epSegs =
+            e.episodeId === epId
+              ? segments
+              : await store.loadScript(workKey, e.episodeId).catch(() => []);
+          const readySegments = epSegs.filter((s) => Boolean(s.audioUrl)).length;
+          return {
+            episodeId: e.episodeId,
+            title: e.title,
+            readySegments,
+            totalSegments: epSegs.length,
+          };
+        }),
+      );
 
       return c.json({
         workKey: work.workKey,
@@ -387,10 +402,7 @@ export function createWebApp(deps: {
         totalEpisodes: work.episodes.length,
         totalRemoteEpisodes: work.totalRemoteEpisodes ?? null,
         canFetchMore: pipeline ? pipeline.canFetchMoreEpisodes(work) : false,
-        episodes: work.episodes.map((e) => ({
-          episodeId: e.episodeId,
-          title: e.title,
-        })),
+        episodes: episodesSummary,
         speakers,
         episodeCast,
         segments,

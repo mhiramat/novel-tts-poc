@@ -705,6 +705,10 @@
             <input id="autoScrollChk" type="checkbox" checked />
             自動スクロール
           </label>
+          <label style="font-size:12px; display:flex; align-items:center; gap:4px;" title="話末まで再生したら自動で次のエピソードへ進みます（前後ボタンのエピソード跨ぎも有効）">
+            <input id="autoNextEpChk" type="checkbox" checked />
+            連続再生
+          </label>
           <span style="display:inline-flex; align-items:center; gap:4px;">
             <select id="exportFormatSelect" style="width:auto; padding:4px 6px; font-size:12px;">
               <option value="mp3" selected>MP3</option>
@@ -743,8 +747,12 @@
   <audio id="previewAudio" preload="none"></audio>
 
   <script>
+    const AUTO_NEXT_STORAGE_KEY = "novelTts.autoNextEpisode";
+    const EPISODE_TRANSITION_PAUSE_MS = 1500;
+
     const state = {
       works: [],
+      episodes: [],
       workKey: "",
       episodeId: "ep_001",
       speakers: [],
@@ -768,6 +776,7 @@
       editingSpeakerTab: null,
       currentIndex: -1,
       isPlaying: false,
+      playSessionId: 0,
       waitingForIndex: -1,
       pauseTimer: null,
       toastTimer: null,
@@ -842,6 +851,7 @@
       nextBtn: document.getElementById("nextBtn"),
       rateSelect: document.getElementById("rateSelect"),
       autoScrollChk: document.getElementById("autoScrollChk"),
+      autoNextEpChk: document.getElementById("autoNextEpChk"),
       exportFormatSelect: document.getElementById("exportFormatSelect"),
       exportAudioBtn: document.getElementById("exportAudioBtn"),
       mainAudio: document.getElementById("mainAudio"),
@@ -1007,6 +1017,20 @@
       els.fetchMoreProgressFill.style.width = `${pct}%`;
     }
 
+    function renderEpisodeOptions(episodes) {
+      state.episodes = episodes || [];
+      els.epSelect.innerHTML = state.episodes
+        .map((e) => {
+          const badge =
+            typeof e.totalSegments === "number" && e.totalSegments > 0
+              ? ` [${e.readySegments ?? 0}/${e.totalSegments}]`
+              : "";
+          return `<option value="${escapeHtml(e.episodeId)}">${escapeHtml(e.title)}${badge}</option>`;
+        })
+        .join("");
+      els.epSelect.value = state.episodeId;
+    }
+
     async function refreshWorkEpisodesOnly() {
       if (!state.workKey) return;
       const res = await fetch(
@@ -1019,13 +1043,7 @@
       state.totalEpisodes = data.totalEpisodes ?? (data.episodes || []).length;
       state.totalRemoteEpisodes = data.totalRemoteEpisodes ?? null;
 
-      els.epSelect.innerHTML = (data.episodes || [])
-        .map(
-          (e) =>
-            `<option value="${escapeHtml(e.episodeId)}">${escapeHtml(e.title)}</option>`,
-        )
-        .join("");
-      els.epSelect.value = state.episodeId;
+      renderEpisodeOptions(data.episodes);
       renderFetchMoreSection();
     }
 
@@ -1352,19 +1370,7 @@
       return parts.join(" ＋ ");
     }
 
-    async function loadEpisode() {
-      if (!state.workKey) {
-        state.canFetchMore = false;
-        renderFetchMoreSection();
-        renderJobStatus(state.currentJob);
-        return;
-      }
-      const res = await fetch(
-        `/api/works/${encodeURIComponent(state.workKey)}/episodes/${encodeURIComponent(state.episodeId)}`,
-      );
-      if (!res.ok) return;
-      const data = await res.json();
-
+    function applyLoadedEpisodeData(data) {
       state.speakers = data.speakers || [];
       state.episodeCast = data.episodeCast || { episodeId: state.episodeId, speakers: [], updatedAt: "" };
       state.segments = data.segments || [];
@@ -1380,13 +1386,7 @@
       els.workTitle.textContent = data.title || "無題";
       els.workAuthor.textContent = `${data.author || ""} / ${data.episodeTitle || ""}`;
 
-      els.epSelect.innerHTML = (data.episodes || [])
-        .map(
-          (e) =>
-            `<option value="${escapeHtml(e.episodeId)}">${escapeHtml(e.title)}</option>`,
-        )
-        .join("");
-      els.epSelect.value = state.episodeId;
+      renderEpisodeOptions(data.episodes);
 
       renderFetchMoreSection();
       renderSpeakers();
@@ -1396,6 +1396,21 @@
       renderSegments();
       renderJobStatus(data.currentJob ?? state.currentJob);
       updateUrlParams();
+    }
+
+    async function loadEpisode() {
+      if (!state.workKey) {
+        state.canFetchMore = false;
+        renderFetchMoreSection();
+        renderJobStatus(state.currentJob);
+        return;
+      }
+      const res = await fetch(
+        `/api/works/${encodeURIComponent(state.workKey)}/episodes/${encodeURIComponent(state.episodeId)}`,
+      );
+      if (!res.ok) return;
+      const data = await res.json();
+      applyLoadedEpisodeData(data);
     }
 
     function renderEpisodeCastBar() {
@@ -2286,10 +2301,104 @@
 
     function stopPlayback() {
       clearPauseTimer();
+      state.playSessionId++;
       state.isPlaying = false;
       state.waitingForIndex = -1;
       els.mainAudio.pause();
       els.mainAudio.currentTime = 0;
+    }
+
+    async function fetchEpisodePayload(episodeId) {
+      const res = await fetch(
+        `/api/works/${encodeURIComponent(state.workKey)}/episodes/${encodeURIComponent(episodeId)}`,
+      );
+      if (!res.ok) return null;
+      return await res.json();
+    }
+
+    async function advanceToNextEpisodeIfReady(sessionId, delayMs) {
+      const epIdx = state.episodes.findIndex((e) => e.episodeId === state.episodeId);
+      const nextEp = epIdx >= 0 ? state.episodes[epIdx + 1] : null;
+      if (!nextEp) {
+        stopPlayback();
+        showToast("最終話まで再生を完了しました");
+        return;
+      }
+
+      // インターバル待機と並行して次エピソードのデータを先読み
+      const nextDataPromise = fetchEpisodePayload(nextEp.episodeId).catch(() => null);
+      await new Promise((resolve) => {
+        state.pauseTimer = setTimeout(() => {
+          state.pauseTimer = null;
+          resolve();
+        }, delayMs);
+      });
+
+      if (sessionId !== state.playSessionId || !state.isPlaying) return;
+
+      const nextData = await nextDataPromise;
+      if (sessionId !== state.playSessionId || !state.isPlaying) return;
+
+      if (!nextData || !Array.isArray(nextData.segments) || nextData.segments.length === 0 || !nextData.segments[0]?.audioUrl) {
+        stopPlayback();
+        showToast(`次の話（${nextEp.title}）はまだ音声未生成のため再生を停止しました`);
+        return;
+      }
+
+      state.episodeId = nextEp.episodeId;
+      state.currentIndex = -1;
+      state.editingSegmentId = null;
+      applyLoadedEpisodeData(nextData);
+      showToast(`次の話へ移動: ${nextEp.title}`);
+      window.playFrom(0);
+    }
+
+    async function navigateAdjacentEpisode(delta) {
+      const epIdx = state.episodes.findIndex((e) => e.episodeId === state.episodeId);
+      const targetEp = epIdx >= 0 ? state.episodes[epIdx + delta] : null;
+      if (!targetEp) {
+        showToast(delta > 0 ? "これが最終話です" : "これが最初の話です");
+        return;
+      }
+
+      const wasPlaying = state.isPlaying;
+      const targetData = await fetchEpisodePayload(targetEp.episodeId).catch(() => null);
+      if (!targetData || !Array.isArray(targetData.segments) || targetData.segments.length === 0) {
+        showToast(`${delta > 0 ? "次の話" : "前の話"}（${targetEp.title}）の台本がまだありません`);
+        return;
+      }
+
+      let startIdx = 0;
+      if (delta > 0) {
+        if (!targetData.segments[0]?.audioUrl) {
+          showToast(`次の話（${targetEp.title}）はまだ音声未生成です`);
+          return;
+        }
+        startIdx = 0;
+      } else {
+        let lastReadyIdx = -1;
+        for (let i = targetData.segments.length - 1; i >= 0; i--) {
+          if (targetData.segments[i]?.audioUrl) {
+            lastReadyIdx = i;
+            break;
+          }
+        }
+        if (lastReadyIdx < 0) {
+          showToast(`前の話（${targetEp.title}）はまだ音声未生成です`);
+          return;
+        }
+        startIdx = lastReadyIdx;
+      }
+
+      stopPlayback();
+      state.episodeId = targetEp.episodeId;
+      state.currentIndex = -1;
+      state.editingSegmentId = null;
+      applyLoadedEpisodeData(targetData);
+      showToast(`${delta > 0 ? "次の話" : "前の話"}へ移動: ${targetEp.title}`);
+      if (wasPlaying || true) {
+        window.playFrom(startIdx);
+      }
     }
 
     els.mainAudio.addEventListener("ended", () => {
@@ -2299,7 +2408,15 @@
       const nextIdx = state.currentIndex + 1;
 
       if (nextIdx >= state.segments.length) {
-        state.isPlaying = false;
+        if (els.autoNextEpChk.checked) {
+          const sessionId = state.playSessionId;
+          advanceToNextEpisodeIfReady(sessionId, EPISODE_TRANSITION_PAUSE_MS).catch((err) => {
+            console.error("Auto-next episode failed:", err);
+            stopPlayback();
+          });
+        } else {
+          state.isPlaying = false;
+        }
         return;
       }
       state.pauseTimer = setTimeout(() => {
@@ -2320,13 +2437,38 @@
 
     els.pauseBtn.addEventListener("click", () => {
       clearPauseTimer();
+      state.playSessionId++;
       state.isPlaying = false;
       els.mainAudio.pause();
     });
 
     els.stopBtn.addEventListener("click", stopPlayback);
-    els.prevBtn.addEventListener("click", () => window.playFrom(Math.max(0, state.currentIndex - 1)));
-    els.nextBtn.addEventListener("click", () => window.playFrom(state.currentIndex + 1));
+    els.prevBtn.addEventListener("click", () => {
+      if (state.currentIndex <= 0 && els.autoNextEpChk.checked && state.episodes.length > 1) {
+        navigateAdjacentEpisode(-1).catch((err) => console.error(err));
+        return;
+      }
+      window.playFrom(Math.max(0, state.currentIndex - 1));
+    });
+    els.nextBtn.addEventListener("click", () => {
+      if (
+        state.segments.length > 0 &&
+        state.currentIndex >= state.segments.length - 1 &&
+        els.autoNextEpChk.checked &&
+        state.episodes.length > 1
+      ) {
+        navigateAdjacentEpisode(1).catch((err) => console.error(err));
+        return;
+      }
+      window.playFrom(state.currentIndex + 1);
+    });
+    els.autoNextEpChk.addEventListener("change", () => {
+      try {
+        localStorage.setItem(AUTO_NEXT_STORAGE_KEY, els.autoNextEpChk.checked ? "1" : "0");
+      } catch {
+        // ignore storage errors
+      }
+    });
     els.rateSelect.addEventListener("change", () => {
       els.mainAudio.playbackRate = Number(els.rateSelect.value || "1");
     });
@@ -2764,6 +2906,14 @@
     }
 
     (async function init() {
+      try {
+        const savedAutoNext = localStorage.getItem(AUTO_NEXT_STORAGE_KEY);
+        if (savedAutoNext === "0") {
+          els.autoNextEpChk.checked = false;
+        }
+      } catch {
+        // ignore
+      }
       const params = new URLSearchParams(window.location.search);
       if (params.get("work")) state.workKey = params.get("work");
       if (params.get("ep")) state.episodeId = params.get("ep");
