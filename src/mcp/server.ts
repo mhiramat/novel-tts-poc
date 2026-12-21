@@ -2,6 +2,14 @@ import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { exportEpisodeAudio } from "../audio/export.js";
+import {
+  DELIVERY_STATES,
+  EMOTION_INTENSITIES,
+  EMOTION_TYPES,
+  MAX_DELIVERY_STATES,
+  normalizeSpeechDirection,
+} from "../direction/presets.js";
+import { resolveEffectiveSpeechForSynthesis } from "../direction/resolver.js";
 import type { JobManager } from "../jobs/manager.js";
 import type { LocalLlmClient } from "../llm/client.js";
 import type { PluginRegistry } from "../plugins/base.js";
@@ -12,11 +20,20 @@ import type { ScriptSegment, SpeakerProfile } from "../types.js";
 import { applyReadingDict } from "../reading_dict.js";
 import { convertDraftSegmentsReadings } from "../preprocess/reading_converter.js";
 import {
-  ALLOWED_INLINE_TAGS_LIST,
   mergeAnnotationsIntoConvertedSegments,
   type SparseAnnotationInput,
 } from "../preprocess/script_annotator.js";
 import { splitEpisodeIntoDraftSegments } from "../preprocess/splitter.js";
+
+const McpDirectionSchema = z.object({
+  emotion: z.enum(EMOTION_TYPES).optional().describe("基本感情 (neutral/joy/anger/sadness/fear/surprise/disgust/affection/shame/tension)"),
+  intensity: z.enum(EMOTION_INTENSITIES).optional().describe("感情の強度 (weak/medium/strong)"),
+  states: z
+    .array(z.enum(DELIVERY_STATES))
+    .max(MAX_DELIVERY_STATES)
+    .optional()
+    .describe("状態・態度表現（最大2個。例: calm, wry_smile, laughing, sullen, whisper, tearful）"),
+});
 
 function jsonResult(data: unknown) {
   return {
@@ -252,8 +269,14 @@ export function createNovelMcpServer(deps: {
         registeredSpeakers: speakers.map((s) => ({
           id: s.id,
           name: s.name,
+          aliases: s.aliases ?? [],
           attributes: s.attributes,
-          defaultInstructions: s.defaultInstructions,
+          variants: (s.variants ?? []).map((v) => ({
+            id: v.id,
+            label: v.label,
+            kind: v.kind,
+            aliases: v.aliases ?? [],
+          })),
         })),
         readingSuggestions: readingRes.suggestions,
         ...(includeTtsText
@@ -299,15 +322,19 @@ export function createNovelMcpServer(deps: {
         .string()
         .regex(/^[a-z0-9_-]+$/, "speakerIdは半角小文字英数字・ハイフン・アンダースコアのみ"),
       name: z.string().min(1).describe("表示名（例: ナレーター、メロス）"),
+      aliases: z
+        .array(z.string().min(1))
+        .optional()
+        .describe("同一人物の別呼称・肩書き（例: [\"彼女\", \"クラスメイト\", \"大和\"]）"),
       attributes: z.string().min(1).describe("作中から抽出した話者属性の要約"),
       voiceCaption: z
         .string()
         .min(1)
-        .describe("irodori-cpu --voice-caption に渡す声質の説明（日本語）"),
+        .describe("irodori-cpu --voice-caption に渡す声質の説明（日本語・誰の声かのみ記述）"),
       defaultInstructions: z
         .string()
         .min(1)
-        .describe("基本的な話し方・トーンの指示"),
+        .describe("サンプル音声生成時の基本口調（年齢・性別・役柄名は含めないこと）"),
       sampleText: z
         .string()
         .default("こんにちは。これから物語を読み上げます。")
@@ -330,6 +357,7 @@ export function createNovelMcpServer(deps: {
       const speaker: SpeakerProfile = {
         id: args.speakerId,
         name: args.name,
+        aliases: args.aliases,
         attributes: args.attributes,
         voiceCaption: args.voiceCaption,
         defaultInstructions: args.defaultInstructions,
@@ -347,10 +375,121 @@ export function createNovelMcpServer(deps: {
     },
   );
 
-  // 7. 表現演出パッチのみによる省トークン台本保存（推奨）
+  // 6.2. 話者のエイリアス更新・多面性/発展形バリアント登録
+  server.tool(
+    "update_speaker_profile",
+    "既存話者の代表名・エイリアス・属性を更新、または多面性(persona=声共有)/発展形(evolution=別声)バリアントを追加・更新する",
+    {
+      workKey: z.string().min(1),
+      speakerId: z.string().min(1),
+      name: z.string().min(1).optional().describe("新しい代表名（旧名は自動でaliasesへ保存）"),
+      addAliases: z.array(z.string().min(1)).optional().describe("追加する別呼称"),
+      aliases: z.array(z.string().min(1)).optional().describe("別呼称一覧を上書きする場合"),
+      attributes: z.string().min(1).optional(),
+      variant: z
+        .object({
+          variantId: z.string().regex(/^[a-z0-9_-]+$/),
+          label: z.string().min(1),
+          kind: z.enum(["persona", "evolution"]),
+          aliases: z.array(z.string().min(1)).optional(),
+          attributes: z.string().min(1),
+          defaultDirection: McpDirectionSchema.optional(),
+          voiceCaption: z.string().optional().describe("evolution時に別声を生成する場合に指定"),
+          sampleText: z.string().optional(),
+        })
+        .optional(),
+    },
+    async (args) => {
+      let speaker = await deps.store.updateSpeakerMetadata(args.workKey, args.speakerId, {
+        name: args.name,
+        addAliases: args.addAliases,
+        aliases: args.aliases,
+        attributes: args.attributes,
+      });
+      if (args.variant) {
+        if (args.variant.kind === "evolution" && args.variant.voiceCaption && deps.pipeline) {
+          speaker = await deps.pipeline.upsertSpeakerVariantWithVoice({
+            workKey: args.workKey,
+            speakerId: args.speakerId,
+            variantId: args.variant.variantId,
+            label: args.variant.label,
+            kind: "evolution",
+            aliases: args.variant.aliases,
+            attributes: args.variant.attributes,
+            defaultDirection: normalizeSpeechDirection(args.variant.defaultDirection),
+            voiceCaption: args.variant.voiceCaption,
+            sampleText: args.variant.sampleText,
+          });
+        } else {
+          speaker = await deps.store.upsertSpeakerVariant(args.workKey, args.speakerId, {
+            id: args.variant.variantId,
+            label: args.variant.label,
+            kind: args.variant.kind,
+            aliases: args.variant.aliases,
+            attributes: args.variant.attributes,
+            defaultDirection: normalizeSpeechDirection(args.variant.defaultDirection),
+            updatedAt: new Date().toISOString(),
+          });
+        }
+      }
+      return jsonResult({ status: "ok", speaker });
+    },
+  );
+
+  // 6.3. 重複登録された話者を既存の基本形へ統合
+  server.tool(
+    "merge_speakers",
+    "同一人物が別人として重複登録された場合、sourceSpeakerId の名前・エイリアス・全エピソード台本を targetSpeakerId へ統合する",
+    {
+      workKey: z.string().min(1),
+      sourceSpeakerId: z.string().min(1).describe("統合されて消える重複側の speakerId"),
+      targetSpeakerId: z.string().min(1).describe("残す基本形側の speakerId"),
+    },
+    async ({ workKey, sourceSpeakerId, targetSpeakerId }) => {
+      const res = await deps.store.mergeSpeakers({
+        workKey,
+        sourceSpeakerId,
+        targetSpeakerId,
+      });
+      return jsonResult({ status: "merged", ...res });
+    },
+  );
+
+  // 6.4. エピソード（＝1シーン）単位の各話者デフォルト設定
+  server.tool(
+    "set_episode_cast_defaults",
+    "指定エピソード（1シーン）における各話者の使用バリアントやシーン既定演出を設定する",
+    {
+      workKey: z.string().min(1),
+      episodeId: z.string().default("ep_001"),
+      speakers: z.array(
+        z.object({
+          speakerId: z.string().min(1),
+          variantId: z.string().optional(),
+          defaultDirection: McpDirectionSchema.optional(),
+          note: z.string().optional(),
+        }),
+      ),
+    },
+    async ({ workKey, episodeId, speakers }) => {
+      const saved = await deps.store.saveEpisodeCast(workKey, episodeId, {
+        episodeId,
+        speakers: speakers.map((s) => ({
+          speakerId: s.speakerId,
+          variantId: s.variantId?.trim() || undefined,
+          defaultDirection: normalizeSpeechDirection(s.defaultDirection),
+          note: s.note?.trim() || undefined,
+        })),
+        updatedAt: new Date().toISOString(),
+      });
+      return jsonResult({ status: "saved", episodeCast: saved });
+    },
+  );
+
+  // 7. 話者推定・構造化演出パッチによる省トークン台本保存（推奨）
   server.tool(
     "apply_script_annotations",
-    "prepare_script_draftのセグメントIDに対し、発話者・演技指示・間・感情タグの演出パッチのみを適用して台本を保存する（本文・よみがなの再出力不要。よみがなはMeCab+UniDicと辞書で自動変換）",
+    "prepare_script_draftのセグメントIDに対し、発話者(speakerId)と必要な要所のみの構造化演出パッチを適用して台本を保存する（通常セリフはspeakerIdのみでIrodori任せ。よみがなはMeCab+UniDicと辞書で自動変換）",
     {
       workKey: z.string().min(1),
       episodeId: z.string().default("ep_001"),
@@ -375,10 +514,18 @@ export function createNovelMcpServer(deps: {
               .min(1)
               .optional()
               .describe("会話文(dialogue)の発話者ID。地の文は省略で自動narrator"),
-            instructions: z
+            variantId: z
+              .string()
+              .min(1)
+              .optional()
+              .describe("このセリフだけ話者のバリアントを切り替える場合のみ指定"),
+            direction: McpDirectionSchema.optional().describe(
+              "普段の話し方から明確に変える要所のみ指定（通常セリフは省略してIrodoriに任せる）",
+            ),
+            customInstructions: z
               .string()
               .optional()
-              .describe("感情・トーン・話速の短い演出指示（省略時は話者のdefaultInstructions）"),
+              .describe("例外的に自由記述の演出で上書きする場合のみ指定（通常は省略）"),
             pauseAfterMs: z
               .number()
               .int()
@@ -386,10 +533,6 @@ export function createNovelMcpServer(deps: {
               .max(5000)
               .optional()
               .describe("セグメント後の無音(ms)。省略時は自動(通常300/余韻500/段落末600)"),
-            emotionTag: z
-              .enum(ALLOWED_INLINE_TAGS_LIST)
-              .optional()
-              .describe("先頭に付与するインライン感情タグ（必要な箇所のみ）"),
             ttsTextOverride: z
               .string()
               .min(1)
@@ -418,6 +561,7 @@ export function createNovelMcpServer(deps: {
         throw new Error("登録済み話者が存在しません。先に register_speaker で話者を登録してください。");
       }
 
+      const episodeCast = await deps.store.loadEpisodeCast(work.workKey, episodeId);
       const drafts = splitEpisodeIntoDraftSegments(ep.plainText);
       const readingDict = await deps.store.loadScopedReadingDicts({
         workKey: work.workKey,
@@ -436,19 +580,13 @@ export function createNovelMcpServer(deps: {
       const patchMap = new Map<number, SparseAnnotationInput>();
       if (mergeWithExisting && prevSegments.length > 0) {
         for (const prev of prevSegments) {
-          let inheritedTag: string | undefined;
-          for (const tag of ALLOWED_INLINE_TAGS_LIST) {
-            if (prev.ttsText.startsWith(tag)) {
-              inheritedTag = tag;
-              break;
-            }
-          }
           patchMap.set(prev.id, {
             id: prev.id,
             speakerId: prev.speakerId,
-            instructions: prev.instructions,
+            variantId: prev.variantId,
+            direction: prev.direction,
+            customInstructions: prev.customInstructions,
             pauseAfterMs: prev.pauseAfterMs,
-            emotionTag: inheritedTag,
           });
         }
       }
@@ -457,9 +595,10 @@ export function createNovelMcpServer(deps: {
         patchMap.set(ann.id, {
           id: ann.id,
           speakerId: ann.speakerId ?? base?.speakerId,
-          instructions: ann.instructions ?? base?.instructions,
+          variantId: ann.variantId ?? base?.variantId,
+          direction: ann.direction ?? base?.direction,
+          customInstructions: ann.customInstructions ?? base?.customInstructions,
           pauseAfterMs: ann.pauseAfterMs ?? base?.pauseAfterMs,
-          emotionTag: ann.emotionTag ?? base?.emotionTag,
           ttsTextOverride: ann.ttsTextOverride,
         });
       }
@@ -468,6 +607,7 @@ export function createNovelMcpServer(deps: {
         convertedSegments: readingRes.segments,
         patches: [...patchMap.values()],
         speakers,
+        episodeCast,
         previousSegments: prevSegments,
         allowNarrationSpeakerOverride,
       });
@@ -624,7 +764,7 @@ export function createNovelMcpServer(deps: {
     async ({ workKey, episodeId, fromId, toId, overwrite }) => {
       await deps.llm?.unloadModel();
       const speakers = await deps.store.loadSpeakers(workKey);
-      const speakerMap = new Map(speakers.map((s) => [s.id, s]));
+      const episodeCast = await deps.store.loadEpisodeCast(workKey, episodeId);
       const segments = await deps.store.loadScript(workKey, episodeId);
 
       const targets = segments.filter(
@@ -634,36 +774,34 @@ export function createNovelMcpServer(deps: {
           (overwrite || !seg.audioUrl),
       );
 
-      // 合成開始前に全対象セグメントの話者を検証し、worker へ一括ロードする
-      const requiredVoiceFiles: string[] = [];
-      for (const seg of targets) {
-        const speaker = speakerMap.get(seg.speakerId);
-        if (!speaker) {
-          throw new Error(
-            `未登録の speakerId="${seg.speakerId}" (segment ${seg.id})。先に register_speaker を呼んでください。`,
-          );
-        }
-        requiredVoiceFiles.push(speaker.voiceFile);
-      }
+      // 合成開始前に全対象セグメントの実効話者・実効演出を動的解決し、worker へ一括ロードする
+      const resolvedList = targets.map((seg) => ({
+        seg,
+        resolved: resolveEffectiveSpeechForSynthesis({
+          segment: seg,
+          speakers,
+          episodeCast,
+        }),
+      }));
+      const requiredVoiceFiles = resolvedList.map((r) => r.resolved.voiceFile);
       if (requiredVoiceFiles.length > 0) {
         await deps.tts.prepareVoices(requiredVoiceFiles);
       }
 
       let generated = 0;
-      for (const seg of targets) {
-        const speaker = speakerMap.get(seg.speakerId)!;
-
+      for (const { seg, resolved } of resolvedList) {
         const wavName = `seg_${String(seg.id).padStart(4, "0")}.wav`;
         const wavPath = path.join(deps.store.getEpisodeDir(workKey, episodeId), wavName);
 
         await deps.tts.synthesizeSegment({
-          voiceGgufPath: speaker.voiceFile,
-          text: seg.ttsText,
-          instructions: seg.instructions ?? speaker.defaultInstructions,
+          voiceGgufPath: resolved.voiceFile,
+          text: resolved.text,
+          instructions: resolved.instructions,
           outputWavPath: wavPath,
         });
 
         seg.audioUrl = `/media/${workKey}/episodes/${episodeId}/${wavName}`;
+        seg.synthesizedSig = resolved.synthesizedSig;
         await deps.store.saveScript(workKey, episodeId, segments, false);
         deps.store.emitEvent({
           type: "segment_ready",
@@ -855,6 +993,10 @@ export function createNovelMcpServer(deps: {
         .enum(["prepare", "cast", "script", "synthesize"])
         .default("prepare")
         .describe("実行段階: prepare=一通り下ごしらえ, cast=話者設計のみ, script=台本注釈のみ, synthesize=音声合成のみ"),
+      annotationMode: z
+        .enum(["speaker_only", "expressive"])
+        .optional()
+        .describe("台本注釈モード: speaker_only=話者推定＋MeCab辞書よみがなのみ（演出はIrodori任せ・既定）, expressive=要所のみ感情パターン演出を付与"),
       model: z.string().optional().describe("共通ローカルLLMモデル名の上書き"),
       castModel: z.string().optional().describe("キャスト設計用モデル名の上書き"),
       scriptModel: z.string().optional().describe("台本注釈用モデル名の上書き"),
@@ -889,6 +1031,7 @@ export function createNovelMcpServer(deps: {
             workKey: args.workKey,
             episodeId: args.episodeId,
             step: args.step,
+            annotationMode: args.annotationMode,
             model: args.model,
             castModel: args.castModel,
             scriptModel: args.scriptModel,
@@ -1002,10 +1145,15 @@ export function createNovelMcpServer(deps: {
         .string()
         .optional()
         .describe("最初に音声生成するセグメント数（既定: 5）"),
+      annotationMode: z
+        .enum(["speaker_only", "expressive"])
+        .optional()
+        .describe("台本モード: speaker_only=話者推定＋MeCab辞書よみがなのみ（既定）, expressive=要所のみ構造化演出"),
     },
-    ({ input, episodeId, initialSegmentLimit }) => {
+    ({ input, episodeId, initialSegmentLimit, annotationMode }) => {
       const targetEp = episodeId || "ep_001";
       const limit = initialSegmentLimit || "5";
+      const mode = annotationMode || "speaker_only";
       return {
         messages: [
           {
@@ -1015,16 +1163,17 @@ export function createNovelMcpServer(deps: {
               text: [
                 `次の作品を読み上げ用に下ごしらえし、ブラウザプレイヤーで再生できる状態にしてください。`,
                 `対象: ${input}`,
+                `モード: ${mode} (${mode === "speaker_only" ? "話者推定＋MeCab辞書よみがなのみ・演出はIrodori任せ" : "話者推定＋要所の構造化演出"})`,
                 ``,
                 `### 手順（省トークン・高速フロー）`,
-                `1. fetch_work で作品を取得し、prepare_script_draft(episodeId: "${targetEp}") で分割・よみがな変換（MeCab+UniDic＋ルビ＋カスタム辞書）済みの番号付きドラフトと読み候補(readingSuggestions)を取得する。`,
-                `2. readingSuggestions（人名固有名詞や多読語など）を確認し、作品固有の読みや表記ゆれ補正が必要であれば upsert_reading_dict（または resolve_reading_suggestions）で work / author / global 辞書へ登録する。`,
-                `3. ナレーター(speakerId: "narrator")と主要登場人物を抽出し、作中の属性描写（年齢・性別・性格・雰囲気）から声質(voiceCaption)と基本口調(defaultInstructions)を設計して、それぞれ register_speaker で登録する。`,
-                `   - 注意: 実在の人物の声を模倣する指定は行わないこと。`,
-                `4. 文脈から表現演出のみを決定し、apply_script_annotations で台本を保存する（本文 displayText / ttsText の再出力は不要）。`,
-                `   - type="dialogue"（会話文）は全件、発話者の speakerId と短い instructions（感情・トーン・話速）を指定する。`,
-                `   - type="narration"（地の文）は通常の落ち着いた語りのままでよいセグメントは省略し、緊迫・抒情・場面転換など演出を変えたい箇所だけ instructions や pauseAfterMs を指定する。`,
-                `   - emotionTag は必要な箇所のみ控えめに [笑い] [pause] [soft breathy giggle] [sharp gasp] を使う。`,
+                `1. fetch_work で作品を取得し、prepare_script_draft(episodeId: "${targetEp}") で分割・よみがな変換（MeCab+UniDic＋ルビ＋カスタム辞書）済みの番号付きドラフトと読み候補(readingSuggestions)・登録済み話者一覧を取得する。`,
+                `2. readingSuggestions を確認し、作品固有の読みや表記ゆれ補正が必要であれば upsert_reading_dict / resolve_reading_suggestions で辞書登録する。`,
+                `3. 既存話者の aliases と照合し、同一人物の呼称違い・本名判明は新規登録せず update_speaker_profile でエイリアス更新／代表名昇格を行う。未登録の主要登場人物（および未登録なら narrator）のみ register_speaker で登録する。`,
+                `   - 注意: 実在の人物の声を模倣しないこと。defaultInstructions には年齢・性別・役柄名を書かないこと。`,
+                `4. apply_script_annotations で台本を保存する（本文 displayText / ttsText の再出力は不要、[笑い] 等の非対応日本語タグは絶対に使わない）。`,
+                mode === "speaker_only"
+                  ? `   - 会話文(type="dialogue")のみ { id, speakerId } を指定し、direction は付けず Irodori の声モデルに任せる（地の文は省略）。`
+                  : `   - 会話文(type="dialogue")は全件 speakerId を指定し、通常セリフは direction 省略。明確な感情変化がある要所（1〜2割）のみ構造化 direction (emotion/intensity/states) を付与する。`,
                 `5. まず最初の ${limit} セグメントを synthesize_segments(fromId: 1, toId: ${limit}) で音声合成する。`,
                 `6. 最後にブラウザプレイヤーの URL と登録したキャスト一覧を提示し、声の調整や残りセグメントの生成を行うかユーザーに確認する。`,
               ].join("\n"),

@@ -27,6 +27,8 @@ function printHelp(): void {
   --work <workKey>          既存作品キーを指定
   --ep <episodeId>          対象エピソードID（既定: ep_001）
   --step <mode>             実行段階: prepare | cast | script | synthesize（既定: prepare）
+  --annotation-mode <mode>  台本注釈モード: speaker_only（既定・Irodori任せ） | expressive（要所演出）
+  --speaker-only            --annotation-mode speaker_only の短縮指定
   --limit <N>               最初に合成するセグメント数（既定: 5）
   --all                     全セグメントを音声合成する
   --overwrite               既存WAVも上書き再合成する
@@ -47,6 +49,8 @@ async function main(): Promise<void> {
       work: { type: "string" },
       ep: { type: "string" },
       step: { type: "string" },
+      "annotation-mode": { type: "string" },
+      "speaker-only": { type: "boolean", default: false },
       limit: { type: "string" },
       all: { type: "boolean", default: false },
       overwrite: { type: "boolean", default: false },
@@ -74,6 +78,21 @@ async function main(): Promise<void> {
   const stepRaw = values.step ?? "prepare";
   if (!["prepare", "cast", "script", "synthesize"].includes(stepRaw)) {
     throw new Error(`不正な --step 指定です: "${stepRaw}" (prepare | cast | script | synthesize)`);
+  }
+
+  let annotationMode: "speaker_only" | "expressive" | undefined;
+  if (values["speaker-only"]) {
+    annotationMode = "speaker_only";
+  } else if (values["annotation-mode"]) {
+    if (
+      values["annotation-mode"] !== "speaker_only" &&
+      values["annotation-mode"] !== "expressive"
+    ) {
+      throw new Error(
+        `不正な --annotation-mode 指定です: "${values["annotation-mode"]}" (speaker_only | expressive)`,
+      );
+    }
+    annotationMode = values["annotation-mode"];
   }
 
   const dataDir = process.env.NOVEL_DATA_DIR
@@ -106,6 +125,7 @@ async function main(): Promise<void> {
       workKey: values.work,
       episodeId: values.ep,
       step: stepRaw as "prepare" | "cast" | "script" | "synthesize",
+      annotationMode,
       initialSegmentLimit: values.limit ? Number(values.limit) : undefined,
       synthesizeAll: values.all,
       overwriteAudio: values.overwrite,

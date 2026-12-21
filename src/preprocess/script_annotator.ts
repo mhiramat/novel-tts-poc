@@ -19,11 +19,6 @@ import type {
 import type { ConvertedDraftSegment } from "./reading_converter.js";
 import type { DraftSegment } from "./splitter.js";
 
-/**
- * @deprecated Step 4 の MCP 更新までの過渡的互換定数（[笑い] は完全廃止済み）
- */
-export const ALLOWED_INLINE_TAGS_LIST = ["[pause]"] as const;
-
 export interface SparseAnnotationInput {
   id: number;
   speakerId?: string;

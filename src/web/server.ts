@@ -9,9 +9,22 @@ import {
   mimeTypeForAudioExt,
   type AudioExportFormat,
 } from "../audio/export.js";
+import {
+  DELIVERY_STATES,
+  EMOTION_INTENSITIES,
+  EMOTION_TYPES,
+  MAX_DELIVERY_STATES,
+  getDirectionPresetsCatalog,
+  normalizeSpeechDirection,
+} from "../direction/presets.js";
+import { resolveEffectiveSpeechForSynthesis } from "../direction/resolver.js";
 import { JobBusyError, type JobManager } from "../jobs/manager.js";
 import type { LocalLlmClient } from "../llm/client.js";
-import { EpisodeFetchBusyError, type NovelPreprocessPipeline } from "../preprocess/pipeline.js";
+import {
+  EpisodeFetchBusyError,
+  resolveDefaultAnnotationMode,
+  type NovelPreprocessPipeline,
+} from "../preprocess/pipeline.js";
 import { applyReadingDict } from "../reading_dict.js";
 import type { WorkStore } from "../store.js";
 import type { ReadingDictScope } from "../types.js";
@@ -25,8 +38,15 @@ const FetchMoreBodySchema = z.object({
   count: z.number().int().min(0).max(200).optional(),
 });
 
+const DirectionSchema = z.object({
+  emotion: z.enum(EMOTION_TYPES).optional(),
+  intensity: z.enum(EMOTION_INTENSITIES).optional(),
+  states: z.array(z.enum(DELIVERY_STATES)).max(MAX_DELIVERY_STATES).optional(),
+});
+
 const PreprocessBodySchema = z.object({
   step: z.enum(["prepare", "cast", "script", "synthesize"]).default("prepare"),
+  annotationMode: z.enum(["speaker_only", "expressive"]).optional(),
   model: z.string().optional(),
   castModel: z.string().optional(),
   scriptModel: z.string().optional(),
@@ -52,10 +72,51 @@ const RegenerateSpeakerBodySchema = z.object({
   sampleText: z.string().min(1).optional(),
 });
 
+const PatchSpeakerBodySchema = z.object({
+  name: z.string().min(1).optional(),
+  aliases: z.array(z.string()).optional(),
+  attributes: z.string().min(1).optional(),
+  defaultInstructions: z.string().min(1).optional(),
+  keepOldNameAsAlias: z.boolean().optional(),
+});
+
+const UpsertVariantBodySchema = z.object({
+  variantId: z
+    .string()
+    .regex(/^[a-z0-9_-]+$/, "variantIdは半角小文字英数字・ハイフン・アンダースコアのみ"),
+  label: z.string().min(1),
+  kind: z.enum(["persona", "evolution"]),
+  aliases: z.array(z.string()).optional(),
+  attributes: z.string().min(1),
+  defaultDirection: DirectionSchema.nullable().optional(),
+  voiceCaption: z.string().optional(),
+  defaultInstructions: z.string().optional(),
+  sampleText: z.string().optional(),
+});
+
+const MergeSpeakerBodySchema = z.object({
+  targetSpeakerId: z.string().min(1),
+});
+
+const PutEpisodeCastBodySchema = z.object({
+  speakers: z.array(
+    z.object({
+      speakerId: z.string().min(1),
+      variantId: z.string().nullable().optional(),
+      defaultDirection: DirectionSchema.nullable().optional(),
+      note: z.string().optional(),
+    }),
+  ),
+});
+
 const PatchSegmentBodySchema = z.object({
   speakerId: z.string().min(1).optional(),
+  variantId: z.string().nullable().optional(),
   type: z.enum(["narration", "dialogue"]).optional(),
   ttsText: z.string().min(1).optional(),
+  direction: DirectionSchema.nullable().optional(),
+  customInstructions: z.string().nullable().optional(),
+  /** @deprecated 後方互換用 */
   instructions: z.string().optional(),
   pauseAfterMs: z.number().int().min(0).max(5000).optional(),
   resynthesize: z.boolean().optional(),
@@ -146,6 +207,14 @@ export function createWebApp(deps: {
   app.get("/", async (c) => {
     const html = await fs.readFile(path.join(publicDir, "index.html"), "utf-8");
     return c.html(html);
+  });
+
+  // 構造化演出プリセットマスタ取得API
+  app.get("/api/direction-presets", (c) => {
+    return c.json({
+      defaultAnnotationMode: resolveDefaultAnnotationMode(),
+      ...getDirectionPresetsCatalog(),
+    });
   });
 
   // ローカルLLM設定・利用可能モデル一覧API
@@ -241,6 +310,7 @@ export function createWebApp(deps: {
     try {
       const work = await store.loadWork(workKey);
       const speakers = await store.loadSpeakers(workKey);
+      const episodeCast = await store.loadEpisodeCast(workKey, epId);
       const segments = await store.loadScript(workKey, epId).catch(() => []);
       const readingDict = await store.loadScopedReadingDicts({
         workKey: work.workKey,
@@ -265,6 +335,7 @@ export function createWebApp(deps: {
           title: e.title,
         })),
         speakers,
+        episodeCast,
         segments,
         readingDict: {
           merged: readingDict.merged,
@@ -300,6 +371,7 @@ export function createWebApp(deps: {
             workKey,
             episodeId: epId,
             step: body.step,
+            annotationMode: body.annotationMode,
             model: body.model,
             castModel: body.castModel,
             scriptModel: body.scriptModel,
@@ -352,6 +424,82 @@ export function createWebApp(deps: {
     }
   });
 
+  // エピソード（＝1シーン）単位の話者デフォルト設定更新API
+  app.put("/api/works/:workKey/episodes/:epId/cast", async (c) => {
+    const { workKey, epId } = c.req.param();
+    try {
+      const body = PutEpisodeCastBodySchema.parse(await c.req.json());
+      const speakers = await store.loadSpeakers(workKey);
+      const speakerMap = new Map(speakers.map((s) => [s.id, s]));
+
+      for (const entry of body.speakers) {
+        const sp = speakerMap.get(entry.speakerId);
+        if (!sp) {
+          return c.json({ error: `未登録の speakerId: "${entry.speakerId}"` }, 400);
+        }
+        if (entry.variantId && !sp.variants?.some((v) => v.id === entry.variantId)) {
+          return c.json(
+            { error: `話者 "${entry.speakerId}" に未登録の variantId: "${entry.variantId}"` },
+            400,
+          );
+        }
+      }
+
+      const prevCast = await store.loadEpisodeCast(workKey, epId);
+      const nextCast = await store.saveEpisodeCast(workKey, epId, {
+        episodeId: epId,
+        speakers: body.speakers.map((s) => ({
+          speakerId: s.speakerId,
+          variantId: s.variantId?.trim() || undefined,
+          defaultDirection: normalizeSpeechDirection(s.defaultDirection),
+          note: s.note?.trim() || undefined,
+        })),
+        updatedAt: new Date().toISOString(),
+      });
+
+      // 実効合成署名が変わったセグメントの audioUrl を無効化
+      let invalidatedCount = 0;
+      try {
+        const segments = await store.loadScript(workKey, epId);
+        let changed = false;
+        for (const seg of segments) {
+          if (!seg.audioUrl) continue;
+          try {
+            const prevSig =
+              seg.synthesizedSig ??
+              resolveEffectiveSpeechForSynthesis({
+                segment: seg,
+                speakers,
+                episodeCast: prevCast,
+              }).synthesizedSig;
+            const nextSig = resolveEffectiveSpeechForSynthesis({
+              segment: seg,
+              speakers,
+              episodeCast: nextCast,
+            }).synthesizedSig;
+            if (prevSig !== nextSig) {
+              seg.audioUrl = undefined;
+              seg.synthesizedSig = undefined;
+              changed = true;
+              invalidatedCount++;
+            }
+          } catch {
+            // ignore
+          }
+        }
+        if (changed) {
+          await store.saveScript(workKey, epId, segments, true);
+        }
+      } catch {
+        // script.json 未作成時は無視
+      }
+
+      return c.json({ status: "updated", episodeCast: nextCast, invalidatedCount });
+    } catch (err) {
+      return c.json({ error: errorMessageFor(err) }, errorStatusFor(err));
+    }
+  });
+
   // 人間による個別セグメントの台本・演出インライン編集（＋任意で即単体再合成）API
   app.patch("/api/works/:workKey/episodes/:epId/segments/:segId", async (c) => {
     const { workKey, epId, segId: segIdRaw } = c.req.param();
@@ -362,31 +510,71 @@ export function createWebApp(deps: {
 
     try {
       const body = PatchSegmentBodySchema.parse(await c.req.json());
+      const speakers = await store.loadSpeakers(workKey);
+      const episodeCast = await store.loadEpisodeCast(workKey, epId);
       const segments = await store.loadScript(workKey, epId);
       const target = segments.find((s) => s.id === segId);
       if (!target) {
         return c.json({ error: `Segment #${segId} not found` }, 404);
       }
 
-      if (body.speakerId !== undefined) {
-        const speakers = await store.loadSpeakers(workKey);
-        if (!speakers.some((s) => s.id === body.speakerId)) {
-          return c.json({ error: `未登録の speakerId: "${body.speakerId}"` }, 400);
-        }
+      const nextSpeakerId = body.speakerId ?? target.speakerId;
+      const nextSpeaker = speakers.find((s) => s.id === nextSpeakerId);
+      if (!nextSpeaker) {
+        return c.json({ error: `未登録の speakerId: "${nextSpeakerId}"` }, 400);
       }
 
-      const prevKey = `${target.speakerId}\0${target.ttsText}\0${target.instructions ?? ""}`;
-      if (body.speakerId !== undefined) target.speakerId = body.speakerId;
+      let prevSig: string | undefined;
+      try {
+        prevSig =
+          target.synthesizedSig ??
+          resolveEffectiveSpeechForSynthesis({
+            segment: target,
+            speakers,
+            episodeCast,
+          }).synthesizedSig;
+      } catch {
+        prevSig = undefined;
+      }
+
+      if (body.speakerId !== undefined) {
+        if (body.speakerId !== target.speakerId && body.variantId === undefined) {
+          // 話者変更時は旧話者に紐づく variantId を自動クリア
+          target.variantId = undefined;
+        }
+        target.speakerId = body.speakerId;
+      }
+      if (body.variantId !== undefined) {
+        const cleanVid = body.variantId?.trim() || undefined;
+        if (cleanVid && !nextSpeaker.variants?.some((v) => v.id === cleanVid)) {
+          return c.json(
+            { error: `話者 "${nextSpeaker.id}" に未登録の variantId: "${cleanVid}"` },
+            400,
+          );
+        }
+        target.variantId = cleanVid;
+      }
       if (body.type !== undefined) target.type = body.type;
       if (body.ttsText !== undefined) target.ttsText = body.ttsText.trim();
-      if (body.instructions !== undefined) {
-        target.instructions = body.instructions.trim() || undefined;
+      if (body.direction !== undefined) {
+        target.direction = normalizeSpeechDirection(body.direction);
+      }
+      if (body.customInstructions !== undefined) {
+        target.customInstructions = body.customInstructions?.trim() || undefined;
+      } else if (body.instructions !== undefined) {
+        target.customInstructions = body.instructions.trim() || undefined;
       }
       if (body.pauseAfterMs !== undefined) target.pauseAfterMs = body.pauseAfterMs;
 
-      const nextKey = `${target.speakerId}\0${target.ttsText}\0${target.instructions ?? ""}`;
-      if (prevKey !== nextKey || body.resynthesize) {
+      const nextSig = resolveEffectiveSpeechForSynthesis({
+        segment: target,
+        speakers,
+        episodeCast,
+      }).synthesizedSig;
+
+      if (prevSig !== nextSig || body.resynthesize) {
         target.audioUrl = undefined;
+        target.synthesizedSig = undefined;
       }
 
       await store.saveScript(workKey, epId, segments, true);
@@ -415,6 +603,104 @@ export function createWebApp(deps: {
       }
 
       return c.json({ status: "updated", segment: target, job: startedJob });
+    } catch (err) {
+      return c.json({ error: errorMessageFor(err) }, errorStatusFor(err));
+    }
+  });
+
+  // キャスト基本情報・エイリアス軽量編集API（声モデル再生成なし）
+  app.patch("/api/works/:workKey/speakers/:speakerId", async (c) => {
+    const { workKey, speakerId } = c.req.param();
+    try {
+      const body = PatchSpeakerBodySchema.parse(await c.req.json());
+      const updated = await store.updateSpeakerMetadata(workKey, speakerId, {
+        name: body.name,
+        aliases: body.aliases,
+        attributes: body.attributes,
+        defaultInstructions: body.defaultInstructions,
+        keepOldNameAsAlias: body.keepOldNameAsAlias,
+      });
+      return c.json({ status: "updated", speaker: updated });
+    } catch (err) {
+      return c.json({ error: errorMessageFor(err) }, errorStatusFor(err));
+    }
+  });
+
+  // キャスト多面性(persona)／発展形(evolution)バリアント追加・更新API
+  app.post("/api/works/:workKey/speakers/:speakerId/variants", async (c) => {
+    const { workKey, speakerId } = c.req.param();
+    try {
+      const body = UpsertVariantBodySchema.parse(await c.req.json());
+      const normalizedDir = normalizeSpeechDirection(body.defaultDirection);
+
+      if (body.kind === "evolution" && body.voiceCaption?.trim()) {
+        if (!pipeline || !jobs) {
+          return c.json({ error: "Preprocess pipeline is not configured" }, 503);
+        }
+        const { job } = jobs.startJob(
+          {
+            kind: `variant_voice:${speakerId}:${body.variantId}`,
+            workKey,
+            initialPhase: "speaker_regenerate",
+            initialMessage: `発展形バリアント声モデル生成中 (${speakerId}:${body.variantId})`,
+          },
+          ({ signal, report }) =>
+            pipeline.upsertSpeakerVariantWithVoice({
+              workKey,
+              speakerId,
+              variantId: body.variantId,
+              label: body.label,
+              kind: "evolution",
+              aliases: body.aliases,
+              attributes: body.attributes,
+              defaultDirection: normalizedDir,
+              voiceCaption: body.voiceCaption,
+              defaultInstructions: body.defaultInstructions,
+              sampleText: body.sampleText,
+              signal,
+              onProgress: report,
+            }),
+        );
+        return c.json({ status: "started", job }, 202);
+      }
+
+      const speaker = await store.upsertSpeakerVariant(workKey, speakerId, {
+        id: body.variantId,
+        label: body.label,
+        kind: body.kind,
+        aliases: body.aliases,
+        attributes: body.attributes,
+        defaultDirection: normalizedDir,
+        updatedAt: new Date().toISOString(),
+      });
+      return c.json({ status: "updated", speaker });
+    } catch (err) {
+      return c.json({ error: errorMessageFor(err) }, errorStatusFor(err));
+    }
+  });
+
+  // キャストバリアント削除API
+  app.delete("/api/works/:workKey/speakers/:speakerId/variants/:variantId", async (c) => {
+    const { workKey, speakerId, variantId } = c.req.param();
+    try {
+      const speaker = await store.deleteSpeakerVariant(workKey, speakerId, variantId);
+      return c.json({ status: "deleted", speaker });
+    } catch (err) {
+      return c.json({ error: errorMessageFor(err) }, errorStatusFor(err));
+    }
+  });
+
+  // 重複話者の統合（マージ）API
+  app.post("/api/works/:workKey/speakers/:speakerId/merge", async (c) => {
+    const { workKey, speakerId } = c.req.param();
+    try {
+      const body = MergeSpeakerBodySchema.parse(await c.req.json());
+      const res = await store.mergeSpeakers({
+        workKey,
+        sourceSpeakerId: speakerId,
+        targetSpeakerId: body.targetSpeakerId,
+      });
+      return c.json({ status: "merged", ...res });
     } catch (err) {
       return c.json({ error: errorMessageFor(err) }, errorStatusFor(err));
     }

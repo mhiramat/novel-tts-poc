@@ -73,6 +73,7 @@ npm run build
 | `LOCAL_LLM_MODEL` | `qwen3:8b` | ローカルLLM前処理の共通既定モデル |
 | `LOCAL_LLM_MODEL_CAST` | （未指定＝既定モデル） | キャスト設計専用モデルの上書き |
 | `LOCAL_LLM_MODEL_SCRIPT` | （未指定＝既定モデル） | 台本注釈専用モデルの上書き |
+| `LOCAL_LLM_ANNOTATION_MODE` | `speaker_only` | 台本注釈の既定モード: `speaker_only`（話者推定＋MeCab辞書よみがなのみ・演出はIrodori任せ） / `expressive`（要所のみ感情パターン演出を付与） |
 | `LOCAL_LLM_THINK` | `false` | Ollama 利用時の thinking 有効化（CPU環境は `false` 推奨） |
 | `LOCAL_LLM_NUM_GPU` | （未指定＝自動） | Ollama の GPU オフロード層数（`0` で純 CPU 推論を強制。旧 GPU＋NVK で遅い場合に有効） |
 | `LOCAL_LLM_NUM_THREAD` | （未指定＝自動） | Ollama の推論スレッド数上書き |
@@ -88,8 +89,9 @@ npm run build
    - `fetch_more_episodes` → カクヨム等の連載作品で未取得の続きエピソードや新着更新分を追加ダウンロード（WebUI左パネルからも話数指定で並行取得可能）
    - `prepare_script_draft` → 本文を決定論的にセグメント分割し、単位正規化・カスタム読み辞書・作品ルビ・`MeCab + UniDic` でよみがな変換済みの省トークン台本ドラフトと読み候補（`readingSuggestions`）を取得（生の全文取得用に `get_episode_text` も利用可）
    - `upsert_reading_dict` / `resolve_reading_suggestions` / `get_reading_dict` / `delete_reading_dict_entries` → 抽出された固有名詞や作者特有の表記ゆれ・TTS誤読語（例：「石工」→「イシク」）を作品・作者・共通辞書へ登録・管理
-   - `register_speaker` → 作中属性から `voice-caption` でサンプル音声＆`.voice.gguf` を生成
-   - `apply_script_annotations` → 本文の再出力を行わず、会話の発話者特定と表現演出（感情トーン・間・感情タグ）の差分パッチのみで高速に台本を保存（全文直接指定用の `save_script_segments` も互換維持）
+   - `register_speaker` / `update_speaker_profile` / `merge_speakers` → 作中属性から `voice-caption` でサンプル音声＆`.voice.gguf` を生成。呼称変化（別名エイリアス）、声共有の多面性(`persona`)・別声の発展形(`evolution`)バリアント管理、重複話者の一括統合に対応
+   - `set_episode_cast_defaults` → 1エピソード＝1シーン単位で各話者の使用バリアントやシーン既定演出を設定
+   - `apply_script_annotations` → 本文の再出力を行わず、会話の発話者特定と必要な要所のみの構造化演出（基本感情×3段階＋状態最大2個）で台本を保存（通常セリフや `speaker_only` モードでは話者のみ指定し、演出は Irodori-TTS の声モデルへ委任。未対応タグ `[笑い]` 等は自動除去）
    - `synthesize_segments` → `irodori-cpu` でチャンク別WAVを生成（完了ごとにSSEでUI通知）
 3. 返却されたURL（`http://127.0.0.1:3456/?work=...`）をブラウザで開きます。
    - 左パネルで各話者の声を試聴し、イメージと違えば Antigravity に声の再調整を指示できます。
@@ -114,10 +116,10 @@ ollama pull qwen3:8b
   フォアグラウンド起動したい場合は `npm run dev:web`（または `npm run start:web`）も利用できます。
 - **CLIから実行する**:
   ```bash
-  # 作品取得＋キャスト設計＋台本注釈＋冒頭5件合成
+  # 作品取得＋キャスト設計＋話者推定＆MeCab辞書よみがな（演出はIrodori任せ）＋冒頭5件合成
   npm run preprocess -- "https://www.aozora.gr.jp/cards/000035/files/1567_14913.html"
-  # タスク別モデル指定や全件合成
-  npm run preprocess -- --work aozora_1567_14913 --ep ep_001 --script-model qwen3:4b --all
+  # 要所演出モードやタスク別モデル指定・全件合成
+  npm run preprocess -- --work aozora_1567_14913 --ep ep_001 --annotation-mode expressive --script-model qwen3:4b --all
   ```
 - **MCPツールから呼ぶ**: Antigravity 経由で `preprocess_episode_local` / `list_reading_suggestions` / `resolve_reading_suggestions` も利用できます。
 

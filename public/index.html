@@ -361,6 +361,79 @@
       gap: 4px;
       flex-wrap: wrap;
     }
+    .alias-bar {
+      display: flex;
+      gap: 4px;
+      flex-wrap: wrap;
+      margin-top: 4px;
+    }
+    .alias-pill {
+      font-size: 11px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: #f1efe9;
+      color: var(--muted);
+      border: 1px solid var(--border);
+    }
+    .variant-item {
+      font-size: 11px;
+      padding: 5px 7px;
+      margin-top: 4px;
+      border-radius: 6px;
+      background: #f7f9f9;
+      border: 1px solid #d9e6e5;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+    }
+    .chip-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 4px;
+    }
+    .chip {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: #fff;
+      color: var(--text);
+      cursor: pointer;
+    }
+    .chip.selected {
+      background: var(--accent);
+      color: #fff;
+      border-color: var(--accent);
+      font-weight: 600;
+    }
+    .episode-cast-bar {
+      margin-bottom: 12px;
+      padding: 8px 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #faf9f6;
+    }
+    .episode-cast-bar summary {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--accent);
+      cursor: pointer;
+      user-select: none;
+    }
+    .episode-cast-row {
+      display: grid;
+      grid-template-columns: 140px 1fr 1fr;
+      gap: 6px;
+      align-items: center;
+      padding: 5px 0;
+      border-bottom: 1px dashed var(--border);
+      font-size: 12px;
+    }
+    @media (max-width: 720px) {
+      .episode-cast-row { grid-template-columns: 1fr; }
+    }
     .dict-list {
       max-height: 220px;
       overflow-y: auto;
@@ -442,6 +515,14 @@
             <div id="fetchMoreMessage" style="margin-top:4px;"></div>
             <div class="progress-bar"><div id="fetchMoreProgressFill" class="progress-fill"></div></div>
           </div>
+        </div>
+
+        <div class="field">
+          <label for="annotationModeSelect">台本注釈モード</label>
+          <select id="annotationModeSelect">
+            <option value="speaker_only" selected>シンプル（話者推定＋MeCab辞書よみがなのみ／演出はIrodori任せ）</option>
+            <option value="expressive">要所演出（話者推定＋要所の感情パターン演出）</option>
+          </select>
         </div>
 
         <div class="field">
@@ -572,6 +653,13 @@
           <h1 id="workTitle" class="work-title">作品が選択されていません</h1>
           <p id="workAuthor" class="work-author">左パネルから作品を取得してローカルLLMで下ごしらえするか、MCP経由で登録すると自動反映されます</p>
         </div>
+        <details id="episodeCastDetails" class="episode-cast-bar" style="display:none;">
+          <summary>このエピソードの話者デフォルト（1話＝1シーン設定）</summary>
+          <div id="episodeCastList" style="margin-top:8px;"></div>
+          <div class="row" style="margin-top:8px; justify-content:flex-end;">
+            <button id="saveEpisodeCastBtn" class="primary small" type="button">この話の設定を保存</button>
+          </div>
+        </details>
         <div id="segmentList" class="segment-list">
           <div class="empty">台本セグメントがまだありません。</div>
         </div>
@@ -589,6 +677,8 @@
       workKey: "",
       episodeId: "ep_001",
       speakers: [],
+      episodeCast: { episodeId: "ep_001", speakers: [], updatedAt: "" },
+      directionCatalog: { maxStates: 2, emotions: [], intensities: [], states: [] },
       segments: [],
       readingDict: { merged: [], scoped: { work: [], author: [], global: [] } },
       readingSuggestions: [],
@@ -599,7 +689,9 @@
       fetchMoreHideTimer: null,
       currentJob: null,
       editingSegmentId: null,
+      editingSegmentStates: [],
       editingSpeakerId: null,
+      editingSpeakerTab: null,
       currentIndex: -1,
       isPlaying: false,
       waitingForIndex: -1,
@@ -625,6 +717,7 @@
       fetchMoreMessage: document.getElementById("fetchMoreMessage"),
       fetchMoreProgressFill: document.getElementById("fetchMoreProgressFill"),
       refreshModelsBtn: document.getElementById("refreshModelsBtn"),
+      annotationModeSelect: document.getElementById("annotationModeSelect"),
       modelInput: document.getElementById("modelInput"),
       castModelInput: document.getElementById("castModelInput"),
       scriptModelInput: document.getElementById("scriptModelInput"),
@@ -652,6 +745,9 @@
       dictList: document.getElementById("dictList"),
       workTitle: document.getElementById("workTitle"),
       workAuthor: document.getElementById("workAuthor"),
+      episodeCastDetails: document.getElementById("episodeCastDetails"),
+      episodeCastList: document.getElementById("episodeCastList"),
+      saveEpisodeCastBtn: document.getElementById("saveEpisodeCastBtn"),
       segmentList: document.getElementById("segmentList"),
       progressText: document.getElementById("progressText"),
       playBtn: document.getElementById("playBtn"),
@@ -870,6 +966,36 @@
       renderJobStatus(state.currentJob);
     }
 
+    async function loadDirectionCatalog() {
+      try {
+        const res = await apiJson("/api/direction-presets");
+        state.directionCatalog = res;
+        if (res.defaultAnnotationMode && els.annotationModeSelect) {
+          els.annotationModeSelect.value = res.defaultAnnotationMode;
+        }
+      } catch (err) {
+        console.error("Failed to load direction presets:", err);
+      }
+    }
+
+    function formatDirectionLabelClient(dir) {
+      if (!dir) return "";
+      const parts = [];
+      if (dir.emotion && dir.emotion !== "neutral") {
+        const em = (state.directionCatalog.emotions || []).find((e) => e.id === dir.emotion);
+        const level = dir.intensity || "medium";
+        parts.push(em?.shortLabels?.[level] || dir.emotion);
+      }
+      if (Array.isArray(dir.states) && dir.states.length > 0) {
+        const stLabels = dir.states.map((id) => {
+          const st = (state.directionCatalog.states || []).find((x) => x.id === id);
+          return st ? st.label : id;
+        });
+        parts.push(stLabels.join("・"));
+      }
+      return parts.join(" ＋ ");
+    }
+
     async function loadEpisode() {
       if (!state.workKey) {
         state.canFetchMore = false;
@@ -884,6 +1010,7 @@
       const data = await res.json();
 
       state.speakers = data.speakers || [];
+      state.episodeCast = data.episodeCast || { episodeId: state.episodeId, speakers: [], updatedAt: "" };
       state.segments = data.segments || [];
       state.readingDict = data.readingDict || { merged: [], scoped: { work: [], author: [], global: [] } };
       state.readingSuggestions = data.readingSuggestions || [];
@@ -907,6 +1034,7 @@
 
       renderFetchMoreSection();
       renderSpeakers();
+      renderEpisodeCastBar();
       renderSuggestions();
       renderReadingDict();
       renderSegments();
@@ -914,14 +1042,97 @@
       updateUrlParams();
     }
 
+    function renderEpisodeCastBar() {
+      if (!state.workKey || !state.speakers.length) {
+        els.episodeCastDetails.style.display = "none";
+        return;
+      }
+      els.episodeCastDetails.style.display = "block";
+      const epMap = new Map((state.episodeCast?.speakers || []).map((s) => [s.speakerId, s]));
+      const emotions = state.directionCatalog.emotions || [];
+      const states = state.directionCatalog.states || [];
+
+      els.episodeCastList.innerHTML = state.speakers
+        .map((sp) => {
+          const cur = epMap.get(sp.id) || {};
+          const curDir = cur.defaultDirection || {};
+          const curState = Array.isArray(curDir.states) ? curDir.states[0] || "" : "";
+          const variantOpts = [
+            `<option value="">基本形 (${escapeHtml(sp.name)})</option>`,
+            ...(sp.variants || []).map(
+              (v) =>
+                `<option value="${escapeHtml(v.id)}" ${cur.variantId === v.id ? "selected" : ""}>${escapeHtml(v.label)} [${v.kind === "evolution" ? "別声" : "多面性"}]</option>`,
+            ),
+          ].join("");
+          const emotionOpts = emotions
+            .map(
+              (e) =>
+                `<option value="${escapeHtml(e.id)}" ${(curDir.emotion || "neutral") === e.id ? "selected" : ""}>${escapeHtml(e.label)}</option>`,
+            )
+            .join("");
+          const stateOpts = [
+            `<option value="">状態なし（Irodori任せ）</option>`,
+            ...states.map(
+              (st) =>
+                `<option value="${escapeHtml(st.id)}" ${curState === st.id ? "selected" : ""}>${escapeHtml(st.label)}</option>`,
+            ),
+          ].join("");
+          return `
+            <div class="episode-cast-row">
+              <strong>${escapeHtml(sp.name)}</strong>
+              <select id="epcast-var-${escapeHtml(sp.id)}">${variantOpts}</select>
+              <div class="row">
+                <select id="epcast-em-${escapeHtml(sp.id)}" title="この話での既定感情">${emotionOpts}</select>
+                <select id="epcast-st-${escapeHtml(sp.id)}" title="この話での既定状態">${stateOpts}</select>
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+    }
+
     function renderSpeakers() {
       if (!state.speakers.length) {
         els.speakerList.innerHTML = '<div class="empty">まだ話者が登録されていません</div>';
         return;
       }
+      const emotions = state.directionCatalog.emotions || [];
+      const states = state.directionCatalog.states || [];
+
       els.speakerList.innerHTML = state.speakers
         .map((sp) => {
-          const isEditing = state.editingSpeakerId === sp.id;
+          const isVoiceEdit = state.editingSpeakerId === sp.id && state.editingSpeakerTab === "voice";
+          const isMetaEdit = state.editingSpeakerId === sp.id && state.editingSpeakerTab === "meta";
+          const aliasesHtml =
+            sp.aliases && sp.aliases.length > 0
+              ? `<div class="alias-bar">${sp.aliases.map((a) => `<span class="alias-pill">別名: ${escapeHtml(a)}</span>`).join("")}</div>`
+              : "";
+          const variantsHtml =
+            sp.variants && sp.variants.length > 0
+              ? sp.variants
+                  .map((v) => {
+                    const dirLabel = formatDirectionLabelClient(v.defaultDirection);
+                    return `
+                      <div class="variant-item">
+                        <div>
+                          <strong>${escapeHtml(v.label)}</strong>
+                          <span class="badge">${v.kind === "evolution" ? "発展形(別声)" : "多面性(声共有)"}</span>
+                          ${dirLabel ? `<div style="color:var(--muted);">既定演出: ${escapeHtml(dirLabel)}</div>` : ""}
+                        </div>
+                        <div class="row" style="flex:0 0 auto;">
+                          ${v.sampleAudioUrl ? `<button class="small" type="button" onclick="previewSpeaker('${escapeHtml(v.sampleAudioUrl)}')">試聴</button>` : ""}
+                          <button class="small danger" type="button" onclick="deleteSpeakerVariant('${escapeHtml(sp.id)}', '${escapeHtml(v.id)}')">削除</button>
+                        </div>
+                      </div>
+                    `;
+                  })
+                  .join("")
+              : "";
+          const mergeTargets = state.speakers
+            .filter((other) => other.id !== sp.id)
+            .map((other) => `<option value="${escapeHtml(other.id)}">${escapeHtml(other.name)} (${escapeHtml(other.id)})</option>`)
+            .join("");
+
           return `
         <div class="speaker-card">
           <div class="speaker-head">
@@ -931,23 +1142,26 @@
             </div>
             <div class="row">
               <button class="small" type="button" onclick="previewSpeaker('${escapeHtml(sp.sampleAudioUrl)}')">試聴</button>
-              <button class="small" type="button" onclick="toggleEditSpeaker('${escapeHtml(sp.id)}')">${isEditing ? "閉じる" : "声質編集"}</button>
+              <button class="small" type="button" onclick="toggleEditSpeaker('${escapeHtml(sp.id)}', 'voice')">${isVoiceEdit ? "閉じる" : "声質"}</button>
+              <button class="small" type="button" onclick="toggleEditSpeaker('${escapeHtml(sp.id)}', 'meta')">${isMetaEdit ? "閉じる" : "別名・形態"}</button>
             </div>
           </div>
+          ${aliasesHtml}
           <div class="speaker-meta">
             <div><strong>属性:</strong> ${escapeHtml(sp.attributes)}</div>
             <div><strong>声指定:</strong> ${escapeHtml(sp.voiceCaption)}</div>
           </div>
+          ${variantsHtml}
           ${
-            isEditing
+            isVoiceEdit
               ? `
             <div class="inline-editor">
               <div class="field">
-                <label>声質描写 (voiceCaption)</label>
+                <label>声質描写 (voiceCaption: 誰の声かのみ記述)</label>
                 <textarea id="sp-cap-${escapeHtml(sp.id)}" rows="2">${escapeHtml(sp.voiceCaption)}</textarea>
               </div>
               <div class="field">
-                <label>基本口調 (defaultInstructions)</label>
+                <label>サンプル生成時の基本口調 (年齢・性別・役柄名は含めない)</label>
                 <input id="sp-inst-${escapeHtml(sp.id)}" type="text" value="${escapeHtml(sp.defaultInstructions)}" />
               </div>
               <div class="field">
@@ -958,6 +1172,72 @@
                 <button class="primary small" type="button" onclick="regenerateSpeaker('${escapeHtml(sp.id)}')">声モデル再生成</button>
                 <button class="small" type="button" onclick="toggleEditSpeaker(null)">キャンセル</button>
               </div>
+            </div>
+          `
+              : ""
+          }
+          ${
+            isMetaEdit
+              ? `
+            <div class="inline-editor">
+              <div class="field">
+                <label>代表名</label>
+                <input id="sp-name-${escapeHtml(sp.id)}" type="text" value="${escapeHtml(sp.name)}" />
+              </div>
+              <div class="field">
+                <label>別名・呼称エイリアス（カンマ・読点区切り）</label>
+                <input id="sp-aliases-${escapeHtml(sp.id)}" type="text" value="${escapeHtml((sp.aliases || []).join(", "))}" placeholder="例: 彼女, クラスメイト, 大和" />
+              </div>
+              <div class="row">
+                <button class="primary small" type="button" onclick="saveSpeakerMeta('${escapeHtml(sp.id)}')">名前・別名を保存</button>
+              </div>
+
+              <details class="sub-box">
+                <summary>多面性・発展形バリアントを追加</summary>
+                <div class="field" style="margin-top:6px;">
+                  <label>種別</label>
+                  <select id="var-kind-${escapeHtml(sp.id)}">
+                    <option value="persona">多面性（声は基本形を共有・態度のみ変更）</option>
+                    <option value="evolution">発展形（成長・別人格・別声を生成）</option>
+                  </select>
+                </div>
+                <div class="row" style="margin-bottom:6px;">
+                  <input id="var-id-${escapeHtml(sp.id)}" type="text" placeholder="ID (例: polite_mode)" />
+                  <input id="var-label-${escapeHtml(sp.id)}" type="text" placeholder="表示名 (例: よそ行き)" />
+                </div>
+                <div class="field">
+                  <label>この形態の人物描写・態度</label>
+                  <input id="var-attr-${escapeHtml(sp.id)}" type="text" placeholder="例: 先輩の前で緊張し丁寧になる" />
+                </div>
+                <div class="row" style="margin-bottom:6px;">
+                  <select id="var-em-${escapeHtml(sp.id)}">
+                    ${emotions.map((e) => `<option value="${escapeHtml(e.id)}">${escapeHtml(e.label)}</option>`).join("")}
+                  </select>
+                  <select id="var-st-${escapeHtml(sp.id)}">
+                    <option value="">状態なし</option>
+                    ${states.map((st) => `<option value="${escapeHtml(st.id)}">${escapeHtml(st.label)}</option>`).join("")}
+                  </select>
+                </div>
+                <div class="field">
+                  <label>発展形用の声質描写（evolution時のみ）</label>
+                  <input id="var-cap-${escapeHtml(sp.id)}" type="text" placeholder="別声を生成する場合のみ入力" />
+                </div>
+                <button class="primary small" type="button" onclick="addSpeakerVariant('${escapeHtml(sp.id)}')">バリアントを登録</button>
+              </details>
+
+              ${
+                mergeTargets
+                  ? `
+              <details class="sub-box">
+                <summary>重複キャラを別の話者へ統合（マージ）</summary>
+                <div class="row" style="margin-top:6px;">
+                  <select id="merge-target-${escapeHtml(sp.id)}">${mergeTargets}</select>
+                  <button class="danger small" type="button" onclick="mergeSpeakerInto('${escapeHtml(sp.id)}')">統合する</button>
+                </div>
+              </details>
+              `
+                  : ""
+              }
             </div>
           `
               : ""
@@ -973,9 +1253,123 @@
       els.previewAudio.play().catch((err) => console.error(err));
     };
 
-    window.toggleEditSpeaker = function (speakerId) {
-      state.editingSpeakerId = state.editingSpeakerId === speakerId ? null : speakerId;
+    window.toggleEditSpeaker = function (speakerId, tab = "voice") {
+      if (!speakerId || (state.editingSpeakerId === speakerId && state.editingSpeakerTab === tab)) {
+        state.editingSpeakerId = null;
+        state.editingSpeakerTab = null;
+      } else {
+        state.editingSpeakerId = speakerId;
+        state.editingSpeakerTab = tab;
+      }
       renderSpeakers();
+    };
+
+    window.saveSpeakerMeta = async function (speakerId) {
+      if (!state.workKey) return;
+      const name = document.getElementById(`sp-name-${speakerId}`)?.value.trim();
+      const aliasesRaw = document.getElementById(`sp-aliases-${speakerId}`)?.value || "";
+      const aliases = aliasesRaw
+        .split(/[,、，\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      try {
+        await apiJson(
+          `/api/works/${encodeURIComponent(state.workKey)}/speakers/${encodeURIComponent(speakerId)}`,
+          {
+            method: "PATCH",
+            body: JSON.stringify({ name, aliases }),
+          },
+        );
+        state.editingSpeakerId = null;
+        state.editingSpeakerTab = null;
+        showToast("話者の代表名・別名を更新しました");
+        await loadEpisode();
+      } catch (err) {
+        showToast(`更新エラー: ${err.message}`);
+      }
+    };
+
+    window.addSpeakerVariant = async function (speakerId) {
+      if (!state.workKey) return;
+      const kind = document.getElementById(`var-kind-${speakerId}`)?.value || "persona";
+      const variantId = document.getElementById(`var-id-${speakerId}`)?.value.trim();
+      const label = document.getElementById(`var-label-${speakerId}`)?.value.trim();
+      const attributes = document.getElementById(`var-attr-${speakerId}`)?.value.trim();
+      const emotion = document.getElementById(`var-em-${speakerId}`)?.value;
+      const st = document.getElementById(`var-st-${speakerId}`)?.value;
+      const voiceCaption = document.getElementById(`var-cap-${speakerId}`)?.value.trim();
+      if (!variantId || !label || !attributes) {
+        showToast("ID・表示名・人物描写を入力してください");
+        return;
+      }
+      const defaultDirection =
+        (emotion && emotion !== "neutral") || st
+          ? {
+              ...(emotion && emotion !== "neutral" ? { emotion, intensity: "medium" } : {}),
+              ...(st ? { states: [st] } : {}),
+            }
+          : undefined;
+      try {
+        const res = await apiJson(
+          `/api/works/${encodeURIComponent(state.workKey)}/speakers/${encodeURIComponent(speakerId)}/variants`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              variantId,
+              label,
+              kind,
+              attributes,
+              defaultDirection,
+              voiceCaption: kind === "evolution" ? voiceCaption || undefined : undefined,
+            }),
+          },
+        );
+        state.editingSpeakerId = null;
+        state.editingSpeakerTab = null;
+        if (res.job) renderJobStatus(res.job);
+        showToast(res.job ? "発展形バリアントの声モデル生成を開始しました" : "バリアントを追加しました");
+        await loadEpisode();
+      } catch (err) {
+        showToast(`登録エラー: ${err.message}`);
+      }
+    };
+
+    window.deleteSpeakerVariant = async function (speakerId, variantId) {
+      if (!state.workKey) return;
+      try {
+        await apiJson(
+          `/api/works/${encodeURIComponent(state.workKey)}/speakers/${encodeURIComponent(speakerId)}/variants/${encodeURIComponent(variantId)}`,
+          { method: "DELETE" },
+        );
+        showToast("バリアントを削除しました");
+        await loadEpisode();
+      } catch (err) {
+        showToast(`削除エラー: ${err.message}`);
+      }
+    };
+
+    window.mergeSpeakerInto = async function (sourceSpeakerId) {
+      if (!state.workKey) return;
+      const targetSpeakerId = document.getElementById(`merge-target-${sourceSpeakerId}`)?.value;
+      if (!targetSpeakerId) return;
+      if (!confirm(`話者 "${sourceSpeakerId}" を "${targetSpeakerId}" に統合します。全エピソード台本の話者IDも書き換わります。よろしいですか？`)) {
+        return;
+      }
+      try {
+        const res = await apiJson(
+          `/api/works/${encodeURIComponent(state.workKey)}/speakers/${encodeURIComponent(sourceSpeakerId)}/merge`,
+          {
+            method: "POST",
+            body: JSON.stringify({ targetSpeakerId }),
+          },
+        );
+        state.editingSpeakerId = null;
+        state.editingSpeakerTab = null;
+        showToast(`統合完了（${res.updatedSegmentCount || 0} セグメントを更新）`);
+        await loadEpisode();
+      } catch (err) {
+        showToast(`統合エラー: ${err.message}`);
+      }
     };
 
     window.regenerateSpeaker = async function (speakerId) {
@@ -1139,6 +1533,10 @@
         return;
       }
 
+      const emotions = state.directionCatalog.emotions || [];
+      const intensities = state.directionCatalog.intensities || [];
+      const statesCatalog = state.directionCatalog.states || [];
+
       els.segmentList.innerHTML = state.segments
         .map((seg, idx) => {
           const isEditing = state.editingSegmentId === seg.id;
@@ -1149,17 +1547,38 @@
             idx === state.currentIndex ? "active" : "",
           ].join(" ");
           const statusLabel = seg.audioUrl ? "再生可" : "生成待ち";
+          const speakerObj = state.speakers.find((s) => s.id === seg.speakerId);
           const speakerOptions = state.speakers
             .map(
               (sp) =>
                 `<option value="${escapeHtml(sp.id)}" ${sp.id === seg.speakerId ? "selected" : ""}>${escapeHtml(sp.name)} (${escapeHtml(sp.id)})</option>`,
             )
             .join("");
+          const variantList = speakerObj?.variants || [];
+          const variantOptions = [
+            `<option value="">エピソード既定（基本形）</option>`,
+            ...variantList.map(
+              (v) =>
+                `<option value="${escapeHtml(v.id)}" ${v.id === seg.variantId ? "selected" : ""}>${escapeHtml(v.label)}</option>`,
+            ),
+          ].join("");
+
+          const dirLabel = formatDirectionLabelClient(seg.direction);
+          let noteHtml = `<div class="seg-note">演出: Irodoriデフォルト（間: ${seg.pauseAfterMs ?? 300}ms）</div>`;
+          if (seg.customInstructions) {
+            noteHtml = `<div class="seg-note">カスタム演出: ${escapeHtml(seg.customInstructions)}${dirLabel ? ` / パターン: ${escapeHtml(dirLabel)}` : ""}（間: ${seg.pauseAfterMs ?? 300}ms）</div>`;
+          } else if (dirLabel) {
+            noteHtml = `<div class="seg-note">演出: ${escapeHtml(dirLabel)}（間: ${seg.pauseAfterMs ?? 300}ms）</div>`;
+          }
+
+          const curEmotion = seg.direction?.emotion || "neutral";
+          const curIntensity = seg.direction?.intensity || "medium";
+          const activeStates = isEditing ? state.editingSegmentStates : (seg.direction?.states || []);
 
           return `
           <div class="${classes}" data-idx="${idx}" onclick="playFrom(${idx})">
             <div class="seg-meta">
-              <span class="seg-speaker">#${seg.id} ${escapeHtml(speakerName(seg.speakerId))}</span>
+              <span class="seg-speaker">#${seg.id} ${escapeHtml(speakerName(seg.speakerId))}${seg.variantId ? ` [${escapeHtml(seg.variantId)}]` : ""}</span>
               <div class="row" style="flex:0 0 auto;" onclick="event.stopPropagation()">
                 <span>${statusLabel}</span>
                 <button class="small" type="button" onclick="toggleEditSegment(${seg.id})">${isEditing ? "閉じる" : "編集"}</button>
@@ -1167,33 +1586,50 @@
             </div>
             <div class="seg-text">${escapeHtml(seg.displayText)}</div>
             ${seg.ttsText && seg.ttsText !== seg.displayText ? `<div class="seg-tts-preview">TTS: ${escapeHtml(seg.ttsText)}</div>` : ""}
-            ${seg.instructions ? `<div class="seg-note">演技指示: ${escapeHtml(seg.instructions)}（間: ${seg.pauseAfterMs ?? 300}ms）</div>` : ""}
+            ${noteHtml}
             ${
               isEditing
                 ? `
               <div class="inline-editor" onclick="event.stopPropagation()">
                 <div class="row">
-                  <select id="seg-sp-${seg.id}">${speakerOptions}</select>
-                  <select id="seg-type-${seg.id}" style="flex:0 0 110px;">
+                  <select id="seg-sp-${seg.id}" onchange="onEditSegmentSpeakerChange(${seg.id})">${speakerOptions}</select>
+                  <select id="seg-var-${seg.id}" style="flex:0 0 150px; ${variantList.length ? "" : "display:none;"}">${variantOptions}</select>
+                  <select id="seg-type-${seg.id}" style="flex:0 0 95px;">
                     <option value="narration" ${seg.type === "narration" ? "selected" : ""}>地の文</option>
                     <option value="dialogue" ${seg.type === "dialogue" ? "selected" : ""}>会話文</option>
                   </select>
-                  <input id="seg-pause-${seg.id}" type="number" min="0" max="5000" step="50" value="${seg.pauseAfterMs ?? 300}" style="flex:0 0 90px;" title="発話後の間 (ms)" />
+                  <input id="seg-pause-${seg.id}" type="number" min="0" max="5000" step="50" value="${seg.pauseAfterMs ?? 300}" style="flex:0 0 85px;" title="発話後の間 (ms)" />
                 </div>
                 <div class="field">
-                  <label>読み上げテキスト (ttsText: カタカナ補正や演出タグ編集可)</label>
-                  <div class="tag-bar">
-                    <button class="small" type="button" onclick="insertTag(${seg.id}, '[笑い]')">+ [笑い]</button>
-                    <button class="small" type="button" onclick="insertTag(${seg.id}, '[pause]')">+ [pause]</button>
-                    <button class="small" type="button" onclick="insertTag(${seg.id}, '[sharp gasp]')">+ [sharp gasp]</button>
-                    <button class="small" type="button" onclick="wrapWhisper(${seg.id})">&lt;whisper&gt;</button>
-                  </div>
+                  <label>読み上げテキスト (ttsText: カタカナ補正など。未対応の日本語タグは自動除去されます)</label>
                   <textarea id="seg-tts-${seg.id}" rows="2">${escapeHtml(seg.ttsText)}</textarea>
                 </div>
                 <div class="field">
-                  <label>演技指示 (instructions)</label>
-                  <input id="seg-inst-${seg.id}" type="text" value="${escapeHtml(seg.instructions || "")}" />
+                  <label>喋り方の演出パターン（話者非依存・未指定＝Irodoriデフォルト）</label>
+                  <div class="row">
+                    <select id="seg-em-${seg.id}">
+                      ${emotions.map((e) => `<option value="${escapeHtml(e.id)}" ${curEmotion === e.id ? "selected" : ""}>${escapeHtml(e.label)}</option>`).join("")}
+                    </select>
+                    <select id="seg-int-${seg.id}" style="flex:0 0 120px;">
+                      ${intensities.map((it) => `<option value="${escapeHtml(it.id)}" ${curIntensity === it.id ? "selected" : ""}>${escapeHtml(it.label)}</option>`).join("")}
+                    </select>
+                    <button class="small" type="button" onclick="clearSegmentDirection(${seg.id})">デフォルトに戻す</button>
+                  </div>
+                  <div class="chip-group" id="seg-states-${seg.id}">
+                    ${statesCatalog
+                      .map((st) => {
+                        const sel = activeStates.includes(st.id) ? "selected" : "";
+                        return `<button type="button" class="chip ${sel}" onclick="toggleSegmentState(${seg.id}, '${escapeHtml(st.id)}')">${escapeHtml(st.label)}</button>`;
+                      })
+                      .join("")}
+                  </div>
                 </div>
+                <details class="sub-box" ${seg.customInstructions ? "open" : ""}>
+                  <summary>自由記述で演出を上書き（上級者向け・通常は空欄）</summary>
+                  <div class="field" style="margin-top:6px;">
+                    <input id="seg-inst-${seg.id}" type="text" value="${escapeHtml(seg.customInstructions || "")}" placeholder="空欄なら上のパターンまたはIrodoriデフォルトを使用" />
+                  </div>
+                </details>
                 <div class="row">
                   <button class="primary small" type="button" onclick="saveSegmentEdit(${seg.id}, true)">保存して再合成</button>
                   <button class="small" type="button" onclick="saveSegmentEdit(${seg.id}, false)">保存のみ</button>
@@ -1210,44 +1646,92 @@
     }
 
     window.toggleEditSegment = function (segId) {
-      state.editingSegmentId = state.editingSegmentId === segId ? null : segId;
+      if (state.editingSegmentId === segId || !segId) {
+        state.editingSegmentId = null;
+        state.editingSegmentStates = [];
+      } else {
+        state.editingSegmentId = segId;
+        const seg = state.segments.find((s) => s.id === segId);
+        state.editingSegmentStates = [...(seg?.direction?.states || [])];
+      }
       renderSegments();
     };
 
-    window.insertTag = function (segId, tag) {
-      const ta = document.getElementById(`seg-tts-${segId}`);
-      if (!ta) return;
-      const start = ta.selectionStart ?? ta.value.length;
-      const end = ta.selectionEnd ?? ta.value.length;
-      ta.value = ta.value.slice(0, start) + tag + ta.value.slice(end);
-      ta.focus();
+    window.onEditSegmentSpeakerChange = function (segId) {
+      const spId = document.getElementById(`seg-sp-${segId}`)?.value;
+      const varSel = document.getElementById(`seg-var-${segId}`);
+      if (!varSel) return;
+      const sp = state.speakers.find((s) => s.id === spId);
+      const variants = sp?.variants || [];
+      varSel.innerHTML = [
+        `<option value="">エピソード既定（基本形）</option>`,
+        ...variants.map((v) => `<option value="${escapeHtml(v.id)}">${escapeHtml(v.label)}</option>`),
+      ].join("");
+      varSel.style.display = variants.length ? "" : "none";
+      varSel.value = "";
     };
 
-    window.wrapWhisper = function (segId) {
-      const ta = document.getElementById(`seg-tts-${segId}`);
-      if (!ta) return;
-      const start = ta.selectionStart ?? 0;
-      const end = ta.selectionEnd ?? ta.value.length;
-      const selected = ta.value.slice(start, end) || ta.value;
-      if (start !== end) {
-        ta.value = ta.value.slice(0, start) + `<whisper>${selected}</whisper>` + ta.value.slice(end);
+    window.toggleSegmentState = function (segId, stateId) {
+      const maxStates = state.directionCatalog.maxStates || 2;
+      const idx = state.editingSegmentStates.indexOf(stateId);
+      if (idx >= 0) {
+        state.editingSegmentStates.splice(idx, 1);
       } else {
-        ta.value = `<whisper>${ta.value}</whisper>`;
+        if (state.editingSegmentStates.length >= maxStates) {
+          state.editingSegmentStates.shift();
+        }
+        state.editingSegmentStates.push(stateId);
       }
-      ta.focus();
+      const box = document.getElementById(`seg-states-${segId}`);
+      if (box) {
+        const statesCatalog = state.directionCatalog.states || [];
+        box.innerHTML = statesCatalog
+          .map((st) => {
+            const sel = state.editingSegmentStates.includes(st.id) ? "selected" : "";
+            return `<button type="button" class="chip ${sel}" onclick="toggleSegmentState(${segId}, '${escapeHtml(st.id)}')">${escapeHtml(st.label)}</button>`;
+          })
+          .join("");
+      }
+    };
+
+    window.clearSegmentDirection = function (segId) {
+      const emEl = document.getElementById(`seg-em-${segId}`);
+      const intEl = document.getElementById(`seg-int-${segId}`);
+      const instEl = document.getElementById(`seg-inst-${segId}`);
+      if (emEl) emEl.value = "neutral";
+      if (intEl) intEl.value = "medium";
+      if (instEl) instEl.value = "";
+      state.editingSegmentStates = [];
+      const box = document.getElementById(`seg-states-${segId}`);
+      if (box) {
+        box.querySelectorAll(".chip").forEach((c) => c.classList.remove("selected"));
+      }
     };
 
     window.saveSegmentEdit = async function (segId, resynthesize) {
       if (!state.workKey) return;
       const speakerId = document.getElementById(`seg-sp-${segId}`)?.value;
+      const variantId = document.getElementById(`seg-var-${segId}`)?.value || null;
       const type = document.getElementById(`seg-type-${segId}`)?.value;
       const pauseAfterMs = Number(document.getElementById(`seg-pause-${segId}`)?.value ?? 300);
       const ttsText = document.getElementById(`seg-tts-${segId}`)?.value.trim();
-      const instructions = document.getElementById(`seg-inst-${segId}`)?.value ?? "";
+      const emotion = document.getElementById(`seg-em-${segId}`)?.value || "neutral";
+      const intensity = document.getElementById(`seg-int-${segId}`)?.value || "medium";
+      const customInstructions = document.getElementById(`seg-inst-${segId}`)?.value.trim() || null;
+
       if (!ttsText) {
         showToast("読み上げテキストが空です");
         return;
       }
+
+      const direction =
+        emotion !== "neutral" || state.editingSegmentStates.length > 0
+          ? {
+              ...(emotion !== "neutral" ? { emotion, intensity } : {}),
+              ...(state.editingSegmentStates.length > 0 ? { states: [...state.editingSegmentStates] } : {}),
+            }
+          : null;
+
       try {
         const res = await apiJson(
           `/api/works/${encodeURIComponent(state.workKey)}/episodes/${encodeURIComponent(state.episodeId)}/segments/${segId}`,
@@ -1255,15 +1739,18 @@
             method: "PATCH",
             body: JSON.stringify({
               speakerId,
+              variantId,
               type,
               pauseAfterMs,
               ttsText,
-              instructions,
+              direction,
+              customInstructions,
               resynthesize,
             }),
           },
         );
         state.editingSegmentId = null;
+        state.editingSegmentStates = [];
         if (res.job) renderJobStatus(res.job);
         showToast(resynthesize ? `セグメント #${segId} を保存し再合成を開始しました` : `セグメント #${segId} を保存しました`);
         await loadEpisode();
@@ -1456,6 +1943,7 @@
         showToast("先に作品を取得または選択してください");
         return;
       }
+      const annotationMode = els.annotationModeSelect?.value || "speaker_only";
       const model = els.modelInput.value.trim() || undefined;
       const castModel = els.castModelInput.value.trim() || undefined;
       const scriptModel = els.scriptModelInput.value.trim() || undefined;
@@ -1468,6 +1956,7 @@
             method: "POST",
             body: JSON.stringify({
               step,
+              annotationMode,
               model,
               castModel,
               scriptModel,
@@ -1480,6 +1969,40 @@
         showToast(`実行エラー: ${err.message}`);
       }
     }
+
+    els.saveEpisodeCastBtn.addEventListener("click", async () => {
+      if (!state.workKey) return;
+      const speakersPayload = state.speakers.map((sp) => {
+        const variantId = document.getElementById(`epcast-var-${sp.id}`)?.value || null;
+        const em = document.getElementById(`epcast-em-${sp.id}`)?.value || "neutral";
+        const st = document.getElementById(`epcast-st-${sp.id}`)?.value || "";
+        const defaultDirection =
+          em !== "neutral" || st
+            ? {
+                ...(em !== "neutral" ? { emotion: em, intensity: "medium" } : {}),
+                ...(st ? { states: [st] } : {}),
+              }
+            : null;
+        return { speakerId: sp.id, variantId, defaultDirection };
+      });
+      try {
+        const res = await apiJson(
+          `/api/works/${encodeURIComponent(state.workKey)}/episodes/${encodeURIComponent(state.episodeId)}/cast`,
+          {
+            method: "PUT",
+            body: JSON.stringify({ speakers: speakersPayload }),
+          },
+        );
+        showToast(
+          res.invalidatedCount > 0
+            ? `エピソードの話者設定を保存しました（影響 ${res.invalidatedCount} 件を再合成待ちに更新）`
+            : "エピソードの話者設定を保存しました",
+        );
+        await loadEpisode();
+      } catch (err) {
+        showToast(`保存エラー: ${err.message}`);
+      }
+    });
 
     els.prepareBtn.addEventListener("click", () => triggerPreprocess("prepare"));
     els.castOnlyBtn.addEventListener("click", () => triggerPreprocess("cast"));
@@ -1638,8 +2161,17 @@
             } else if (ev.workKey === state.workKey) {
               await refreshWorkEpisodesOnly();
             }
-          } else if (ev.type === "speaker_updated" && ev.workKey === state.workKey) {
+          } else if (
+            (ev.type === "speaker_updated" || ev.type === "speakers_updated") &&
+            ev.workKey === state.workKey
+          ) {
             if (!state.editingSpeakerId) await loadEpisode();
+          } else if (
+            ev.type === "episode_cast_updated" &&
+            ev.workKey === state.workKey &&
+            ev.episodeId === state.episodeId
+          ) {
+            if (!state.editingSegmentId) await loadEpisode();
           } else if (
             (ev.type === "reading_dict_updated" || ev.type === "reading_suggestions_updated") &&
             (!ev.workKey || ev.workKey === state.workKey)
@@ -1683,7 +2215,7 @@
       if (params.get("work")) state.workKey = params.get("work");
       if (params.get("ep")) state.episodeId = params.get("ep");
 
-      await Promise.all([loadLlmInfo(), loadWorks(true)]);
+      await Promise.all([loadDirectionCatalog(), loadLlmInfo(), loadWorks(true)]);
       if (state.workKey) {
         await loadEpisode();
       } else {
