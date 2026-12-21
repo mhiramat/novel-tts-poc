@@ -1,3 +1,14 @@
+import type { SpeechDirection } from "./direction/presets.js";
+
+export type {
+  DeliveryState,
+  EmotionIntensity,
+  EmotionType,
+  SpeechDirection,
+} from "./direction/presets.js";
+
+export type AnnotationMode = "speaker_only" | "expressive";
+
 export interface RubyEntry {
   surface: string;
   reading: string;
@@ -88,14 +99,52 @@ export interface EpisodeFetchStatus {
   error?: string;
 }
 
+export type SpeakerVariantKind = "persona" | "evolution";
+
+/**
+ * 同一人物（基本形 SpeakerProfile）に紐づく多面性・発展形バリアント。
+ * - persona: 対応相手や場面による態度変化（基本形の .voice.gguf を共有し、既定の喋り方パターンを変える）
+ * - evolution: 成長・変身・二重人格などで声質自体も変わる形態（専用 .voice.gguf を保持可能）
+ */
+export interface SpeakerVariant {
+  id: string;
+  label: string;
+  kind: SpeakerVariantKind;
+  aliases?: string[];
+  attributes: string;
+  defaultDirection?: SpeechDirection;
+  voiceCaption?: string;
+  voiceFile?: string;
+  sampleAudioUrl?: string;
+  updatedAt: string;
+}
+
 export interface SpeakerProfile {
   id: string;
   name: string;
+  aliases?: string[];
   attributes: string;
   voiceCaption: string;
   defaultInstructions: string;
   voiceFile: string;
   sampleAudioUrl: string;
+  variants?: SpeakerVariant[];
+  updatedAt: string;
+}
+
+/**
+ * 1エピソード（＝1シーン）における各話者の使用バリアントおよび既定演出の上書き設定。
+ */
+export interface EpisodeSpeakerDefault {
+  speakerId: string;
+  variantId?: string;
+  defaultDirection?: SpeechDirection;
+  note?: string;
+}
+
+export interface EpisodeCastConfig {
+  episodeId: string;
+  speakers: EpisodeSpeakerDefault[];
   updatedAt: string;
 }
 
@@ -103,16 +152,26 @@ export interface ScriptSegment {
   id: number;
   type: "narration" | "dialogue";
   speakerId: string;
+  variantId?: string;
   displayText: string;
   ttsText: string;
+  /** 話者非依存の構造化演出パターン（未指定＝話者／エピソードデフォルトをIrodoriに委任） */
+  direction?: SpeechDirection;
+  /** Web UI等から人間が自由記述で上書きした演出指示（未指定が通常） */
+  customInstructions?: string;
+  /** @deprecated 旧データ互換用。読み込み時に正規化される */
   instructions?: string;
   pauseAfterMs: number;
   audioUrl?: string;
+  /** 合成時の実効（声ファイル＋テキスト＋演出）署名ハッシュ */
+  synthesizedSig?: string;
 }
 
 export type PlayerEvent =
   | { type: "work_updated"; workKey: string; title: string }
   | { type: "speaker_updated"; workKey: string; speakerId: string }
+  | { type: "speakers_updated"; workKey: string }
+  | { type: "episode_cast_updated"; workKey: string; episodeId: string }
   | { type: "script_updated"; workKey: string; episodeId: string; count: number }
   | {
       type: "reading_dict_updated";
