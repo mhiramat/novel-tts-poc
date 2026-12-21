@@ -125,6 +125,12 @@ ollama pull qwen3:8b
 
 ---
 
+## 設計・実装ドキュメント
+
+システム全体のアーキテクチャ、各処理フェーズ（MeCab＋辞書によるよみがな変換、演出解決、LLM/TTSメモリ排他制御、SSE通知）、および `data/` 配下のファイル構成・JSONフォーマットの詳細は [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) を参照してください。
+
+---
+
 ## プラグイン追加方法（カクヨム等）
 
 `src/plugins/base.ts` の `NovelSourcePlugin` を実装し、`src/index.ts` で `plugins.register(new YourPlugin())` を追加してください。雛形として `src/plugins/kakuyomu.example.ts` を同梱しています。
