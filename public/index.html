@@ -541,11 +541,13 @@
           <button id="refreshModelsBtn" class="small" type="button">モデル更新</button>
         </h2>
 
-        <div class="field">
-          <label for="fetchInput">青空文庫 / カクヨム / なろう URL またはローカルファイルパス</label>
+        <div class="field" id="fetchDropZone">
+          <label for="fetchInput">青空文庫 / カクヨム / なろう URL・ローカルパス (.txt/.md/.pdf)</label>
           <div class="row">
-            <input id="fetchInput" type="text" placeholder="https://ncode.syosetu.com/... / https://kakuyomu.jp/works/... / 青空文庫" />
+            <input id="fetchInput" type="text" placeholder="URL または /path/to/novel.pdf" />
             <button id="fetchBtn" type="button">取得</button>
+            <button id="pdfUploadBtn" type="button" title="小説家になろうの縦書きPDFを選択して取り込み（解析後に一時PDFは自動削除）">PDF選択</button>
+            <input id="pdfFileInput" type="file" accept=".pdf,application/pdf" hidden />
           </div>
         </div>
 
@@ -826,6 +828,9 @@
       reloadBtn: document.getElementById("reloadBtn"),
       fetchInput: document.getElementById("fetchInput"),
       fetchBtn: document.getElementById("fetchBtn"),
+      pdfUploadBtn: document.getElementById("pdfUploadBtn"),
+      pdfFileInput: document.getElementById("pdfFileInput"),
+      fetchDropZone: document.getElementById("fetchDropZone"),
       fetchMoreSection: document.getElementById("fetchMoreSection"),
       episodeCountBadge: document.getElementById("episodeCountBadge"),
       fetchMoreCountSelect: document.getElementById("fetchMoreCountSelect"),
@@ -2592,6 +2597,66 @@
     });
 
     els.refreshModelsBtn.addEventListener("click", loadLlmInfo);
+
+    async function uploadNarouPdfFile(file) {
+      if (!file) return;
+      if (!/\.pdf$/i.test(file.name || "")) {
+        showToast("拡張子が .pdf のファイルを選択してください");
+        return;
+      }
+      els.pdfUploadBtn.disabled = true;
+      els.fetchBtn.disabled = true;
+      try {
+        const formData = new FormData();
+        formData.append("file", file);
+        showToast(`PDF「${file.name}」を解析中...`);
+        const resp = await fetch("/api/works/upload-pdf", {
+          method: "POST",
+          body: formData,
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          throw new Error(data.error || `HTTP ${resp.status}`);
+        }
+        state.workKey = data.workKey;
+        state.episodeId = data.episodeId || "ep_001";
+        await loadWorks(true);
+        await loadEpisode();
+        showToast(`「${data.title}」（全${data.totalEpisodes}話）をPDFから取り込みました`);
+      } catch (err) {
+        showToast(`PDF取込エラー: ${err.message}`);
+      } finally {
+        els.pdfUploadBtn.disabled = false;
+        els.fetchBtn.disabled = false;
+        els.pdfFileInput.value = "";
+      }
+    }
+
+    els.pdfUploadBtn.addEventListener("click", () => {
+      els.pdfFileInput.click();
+    });
+
+    els.pdfFileInput.addEventListener("change", () => {
+      const file = els.pdfFileInput.files && els.pdfFileInput.files[0];
+      if (file) uploadNarouPdfFile(file);
+    });
+
+    els.fetchDropZone.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      els.fetchDropZone.style.outline = "2px dashed var(--accent)";
+      els.fetchDropZone.style.outlineOffset = "4px";
+    });
+    els.fetchDropZone.addEventListener("dragleave", () => {
+      els.fetchDropZone.style.outline = "";
+      els.fetchDropZone.style.outlineOffset = "";
+    });
+    els.fetchDropZone.addEventListener("drop", (e) => {
+      e.preventDefault();
+      els.fetchDropZone.style.outline = "";
+      els.fetchDropZone.style.outlineOffset = "";
+      const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (file) uploadNarouPdfFile(file);
+    });
 
     els.fetchBtn.addEventListener("click", async () => {
       const input = els.fetchInput.value.trim();

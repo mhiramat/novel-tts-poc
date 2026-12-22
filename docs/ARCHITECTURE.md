@@ -21,7 +21,7 @@ flowchart LR
         WebServer["Hono Web Server\n(src/web/server.ts)"]
         Pipeline["NovelPreprocessPipeline\n(src/preprocess/pipeline.ts)"]
         Jobs["JobManager\n(LLM/TTS 単一排他)"]
-        Plugins["PluginRegistry\n(aozora / kakuyomu / narou / local_file)"]
+        Plugins["PluginRegistry\n(aozora / kakuyomu / narou / narou_pdf / local_file)"]
         Store["WorkStore\n(src/store.ts / アトミックJSON保存 + SSE EventBus)"]
     end
 
@@ -72,6 +72,7 @@ flowchart LR
 | `src/plugins/aozora.ts` | 青空文庫 XHTML プラグイン（Shift_JIS/UTF-8 自動判定、`<ruby>` 抽出、約2,000文字単位の仮想エピソード分割）。 |
 | `src/plugins/kakuyomu.ts` | カクヨムプラグイン（`__NEXT_DATA__` Apollo State からの目次抽出、礼儀正しい待機間隔、続き追加・途中キャンセル対応）。 |
 | `src/plugins/narou.ts` | 小説家になろうプラグイン（連載・短編・個別話URL、100話超のページネーション `?p=N`、まえがき/あとがき除外、続き追加対応）。 |
+| `src/plugins/narou_pdf.ts` | 小説家になろう縦書きPDFプラグイン（`pdftohtml -xml` で右→左段組・ページ跨ぎ折り返し・太字見出し分割・ルビを復元し、表紙/注意事項/奥付を除外）。 |
 | `src/plugins/local_file.ts` | ローカル `.txt` / `.md` 読み込みプラグイン（`｜漢字《よみ》` ルビ形式対応）。 |
 | `src/preprocess/splitter.ts` | 段落から地の文 (`narration`) / 会話文 (`dialogue`) を決定論的に分離し、1〜2文（45〜140字・上限180字）のドラフトセグメントを生成。 |
 | `src/preprocess/reading_converter.ts` | 単位・数値正規化 ＋ 多層辞書引き ＋ `MeCab + UniDic` による選択的カタカナ化（非JIS第1水準漢字・難読熟字訓）と未登録人名・多読語の候補抽出。 |
@@ -162,7 +163,7 @@ data/
   ]
 }
 ```
-- `workKey` の命名規則: `aozora_<id>`, `kakuyomu_<workId>`（単話時は `kakuyomu_<workId>_<epId>`）, `narou_<ncode>`（単話時は `narou_<ncode>_<epNum>`）, `local_<sha1_10>`。
+- `workKey` の命名規則: `aozora_<id>`, `kakuyomu_<workId>`（単話時は `kakuyomu_<workId>_<epId>`）, `narou_<ncode>`（単話時は `narou_<ncode>_<epNum>`）, `narou_pdf_<ncode>`（Nコードなし時は `narou_pdf_<sha1_10>`）, `local_<sha1_10>`。
 - `episodeId` は既存音声・台本との紐付けを壊さないよう不変の連番（`ep_001`, `ep_002`, ...）で採番され、続きの追加ダウンロード時は末尾へ追記されます。
 
 #### 2. `data/<workKey>/characters.json`（`SpeakerProfile[]`）
@@ -331,7 +332,7 @@ flowchart TD
 
 ### 主要 Web API (`src/web/server.ts`)
 
-- **作品・エピソード**: `GET /api/works`, `POST /api/works/fetch`, `POST /api/works/:workKey/fetch-more`, `POST /api/works/:workKey/fetch-more/cancel`, `GET /api/works/:workKey/episodes/:epId`
+- **作品・エピソード**: `GET /api/works`, `POST /api/works/fetch`, `POST /api/works/upload-pdf`（一時領域で解析し完了/エラー後即削除）, `POST /api/works/:workKey/fetch-more`, `POST /api/works/:workKey/fetch-more/cancel`, `GET /api/works/:workKey/episodes/:epId`
 - **前処理・合成・編集**: `POST .../preprocess`, `POST .../synthesize`, `PATCH .../segments/:segId`, `GET .../export`
 - **キャスト・声質ビルダー**: `POST/PATCH/DELETE /api/works/:workKey/speakers...`, `POST .../variants`, `POST .../merge`, `POST .../regenerate`, `POST/GET /api/works/:workKey/voice-candidates...`
 - **読み辞書・候補**: `GET/POST/DELETE /api/works/:workKey/reading-dict`, `GET/POST /api/works/:workKey/reading-suggestions...`

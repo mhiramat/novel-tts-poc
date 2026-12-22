@@ -77,12 +77,12 @@ export function createNovelMcpServer(deps: {
   // 3. 作品取得＆正規化（デフォルト: 青空文庫）
   server.tool(
     "fetch_work",
-    "青空文庫のXHTML URLまたはローカルテキストパスから本文を取得・正規化し、ルビ辞書と仮想エピソード一覧を保存して返す",
+    "青空文庫のXHTML URL、カクヨム・小説家になろうのURL、またはローカルファイルパス（.txt / .md / 小説家になろう縦書きPDF .pdf）を取得・正規化し、ルビ辞書とエピソード一覧を保存して返す",
     {
       input: z
         .string()
         .min(1)
-        .describe("青空文庫のXHTML URL、または対応プラグインが扱うURL/ファイルパス"),
+        .describe("小説URL（青空文庫/カクヨム/小説家になろう）、またはローカルファイルパス（.txt/.md/.pdf）"),
       sourceId: z
         .string()
         .optional()

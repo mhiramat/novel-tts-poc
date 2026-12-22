@@ -5,6 +5,7 @@ import { LocalLlmClient } from "../llm/client.js";
 import { AozoraPlugin } from "../plugins/aozora.js";
 import { KakuyomuPlugin } from "../plugins/kakuyomu.js";
 import { NarouPlugin } from "../plugins/narou.js";
+import { NarouPdfPlugin } from "../plugins/narou_pdf.js";
 import { PluginRegistry } from "../plugins/base.js";
 import { LocalFilePlugin } from "../plugins/local_file.js";
 import { NovelPreprocessPipeline } from "../preprocess/pipeline.js";
@@ -17,10 +18,11 @@ const PACKAGE_ROOT = path.resolve(__dirname, "../..");
 
 function printHelp(): void {
   console.log(`使い方:
-  npm run preprocess -- [オプション] [青空文庫URL または ローカルファイルパス]
+  npm run preprocess -- [オプション] [小説URL または ローカルファイルパス(.txt/.md/.pdf)]
 
 例:
   npm run preprocess -- "https://www.aozora.gr.jp/cards/000035/files/1567_14913.html"
+  npm run preprocess -- "/path/to/N1459NE.pdf"
   npm run preprocess -- --work aozora_1567_14913 --ep ep_001 --step script --script-model qwen3:4b
   npm run preprocess -- --work aozora_1567_14913 --ep ep_001 --step synthesize --all
 
@@ -106,6 +108,7 @@ async function main(): Promise<void> {
   const plugins = new PluginRegistry(new AozoraPlugin());
   plugins.register(new KakuyomuPlugin());
   plugins.register(new NarouPlugin());
+  plugins.register(new NarouPdfPlugin());
   plugins.register(new LocalFilePlugin());
   const tts = new IrodoriClient();
   const llm = new LocalLlmClient();

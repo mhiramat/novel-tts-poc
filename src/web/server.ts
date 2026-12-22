@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
@@ -326,7 +327,7 @@ export function createWebApp(deps: {
     return c.json({ works });
   });
 
-  // 作品取得API（青空文庫URLまたはローカルファイルパス）
+  // 作品取得API（青空文庫/カクヨム/なろうURL またはローカルファイルパス）
   app.post("/api/works/fetch", async (c) => {
     if (!pipeline) {
       return c.json({ error: "Preprocess pipeline is not configured" }, 503);
@@ -347,6 +348,70 @@ export function createWebApp(deps: {
       });
     } catch (err) {
       return c.json({ error: errorMessageFor(err) }, errorStatusFor(err));
+    }
+  });
+
+  // 縦書きPDFアップロード取り込みAPI（OS一時領域で解析し、完了・エラー問わず即座に自動削除）
+  const MAX_PDF_UPLOAD_BYTES = 50 * 1024 * 1024;
+  app.post("/api/works/upload-pdf", async (c) => {
+    if (!pipeline) {
+      return c.json({ error: "Preprocess pipeline is not configured" }, 503);
+    }
+    let tmpDir: string | null = null;
+    try {
+      const formData = await c.req.formData();
+      const uploaded = formData.get("file");
+      if (!(uploaded instanceof File)) {
+        return c.json({ error: "PDFファイル（fileフィールド）を指定してください。" }, 400);
+      }
+
+      const originalName = path.basename(uploaded.name || "upload.pdf");
+      if (!/\.pdf$/i.test(originalName)) {
+        return c.json({ error: "拡張子が .pdf のファイルを選択してください。" }, 400);
+      }
+      if (uploaded.size === 0) {
+        return c.json({ error: "PDFファイルが空です。" }, 400);
+      }
+      if (uploaded.size > MAX_PDF_UPLOAD_BYTES) {
+        return c.json({ error: "PDFファイルサイズが上限（50MB）を超えています。" }, 400);
+      }
+
+      const buf = Buffer.from(await uploaded.arrayBuffer());
+      if (buf.subarray(0, 5).toString("ascii") !== "%PDF-") {
+        return c.json({ error: "有効なPDFファイルではありません。" }, 400);
+      }
+
+      tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "novel-tts-pdf-"));
+      const safeName = originalName.replace(/[^a-zA-Z0-9._-]/g, "_") || "upload.pdf";
+      const tmpPdfPath = path.join(tmpDir, safeName.endsWith(".pdf") ? safeName : `${safeName}.pdf`);
+      await fs.writeFile(tmpPdfPath, buf);
+
+      const work = await pipeline.fetchWork(tmpPdfPath, "narou_pdf");
+      // 削除済み一時パスが work.json に残らないよう置き換える
+      if (work.sourceUrl === tmpPdfPath) {
+        work.sourceUrl = `uploaded:${originalName}`;
+        await store.saveWork(work);
+      }
+
+      return c.json({
+        workKey: work.workKey,
+        sourceId: work.sourceId,
+        title: work.title,
+        author: work.author,
+        episodeId: work.episodes[0]?.episodeId ?? "ep_001",
+        totalEpisodes: work.episodes.length,
+        totalRemoteEpisodes: work.totalRemoteEpisodes ?? null,
+        canFetchMore: pipeline.canFetchMoreEpisodes(work),
+        episodes: work.episodes.map((e) => ({ episodeId: e.episodeId, title: e.title })),
+      });
+    } catch (err) {
+      return c.json({ error: errorMessageFor(err) }, errorStatusFor(err));
+    } finally {
+      if (tmpDir) {
+        await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {
+          // ignore cleanup failure
+        });
+      }
     }
   });
 

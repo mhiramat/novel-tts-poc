@@ -22,10 +22,15 @@ export class LocalFilePlugin implements NovelSourcePlugin {
     "PC上のローカルテキストファイルを読み込みます。青空文庫/Web小説形式の「｜漢字《よみ》」ルビにも対応します。";
 
   canHandle(input: string): boolean {
-    return (
-      input.startsWith("file://") ||
-      (!/^https?:\/\//i.test(input) && /\.(txt|md)$/i.test(input))
-    );
+    if (input.startsWith("file://")) {
+      try {
+        const pathname = new URL(input).pathname;
+        return !/\.pdf$/i.test(pathname);
+      } catch {
+        return false;
+      }
+    }
+    return !/^https?:\/\//i.test(input) && /\.(txt|md)$/i.test(input);
   }
 
   async fetchWork(input: string): Promise<NormalizedWork> {
