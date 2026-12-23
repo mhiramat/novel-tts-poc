@@ -128,6 +128,7 @@ const LinkSpeakerAliasBodySchema = z.object({
 
 const GenerateVoiceCandidatesBodySchema = z.object({
   speakerId: z.string().min(1).optional(),
+  variantId: z.string().min(1).optional(),
   voiceCaption: z.string().min(1),
   defaultInstructions: z.string().optional(),
   sampleText: z.string().optional(),
@@ -142,6 +143,7 @@ const AdoptVoiceCandidateBodySchema = z.object({
     .string()
     .regex(/^[a-z0-9_-]+$/, "speakerIdは半角小文字英数字・ハイフン・アンダースコアのみ")
     .optional(),
+  variantId: z.string().min(1).optional(),
   name: z.string().min(1).optional(),
   aliases: z.array(z.string()).optional(),
   attributes: z.string().min(1).optional(),
@@ -1036,6 +1038,7 @@ export function createWebApp(deps: {
             workKey,
             batchId,
             speakerId: body.speakerId,
+            variantId: body.variantId,
             voiceCaption: body.voiceCaption,
             defaultInstructions: body.defaultInstructions,
             sampleText: body.sampleText,
@@ -1082,6 +1085,7 @@ export function createWebApp(deps: {
         candidateId: body.candidateId,
         createNew: body.createNew,
         speakerId: body.speakerId,
+        variantId: body.variantId,
         name: body.name,
         aliases: body.aliases,
         attributes: body.attributes,
@@ -1089,20 +1093,30 @@ export function createWebApp(deps: {
         defaultInstructions: body.defaultInstructions,
       });
 
+      const targetVariant = body.variantId
+        ? speaker.variants?.find((v) => v.id === body.variantId)
+        : undefined;
+      const targetVoiceFile = targetVariant?.voiceFile ?? speaker.voiceFile;
+      const targetLabel = targetVariant
+        ? `${speaker.name}（${targetVariant.label}）`
+        : speaker.name;
+
       let startedJob = null;
-      if (!body.createNew && body.resynthesizeSegments && jobs) {
+      if (!body.createNew && body.resynthesizeSegments && targetVoiceFile && jobs) {
         const { job } = jobs.startJob(
           {
-            kind: `speaker_resynth:${speaker.id}`,
+            kind: targetVariant
+              ? `variant_resynth:${speaker.id}:${targetVariant.id}`
+              : `speaker_resynth:${speaker.id}`,
             workKey,
             episodeId: body.episodeId,
             initialPhase: "synthesize",
-            initialMessage: `${speaker.name} の声質変更に伴い発言フレーズを再合成中...`,
+            initialMessage: `${targetLabel} の声質変更に伴い発言フレーズを再合成中...`,
           },
           ({ signal, report }) =>
             pipeline.resynthesizeAffectedByVoiceFile({
               workKey,
-              voiceFile: speaker.voiceFile,
+              voiceFile: targetVoiceFile,
               preferredEpisodeId: body.episodeId,
               signal,
               onProgress: report,

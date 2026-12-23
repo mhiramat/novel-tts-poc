@@ -812,6 +812,7 @@
       editingSegmentStates: [],
       editingSpeakerId: null,
       editingSpeakerTab: null,
+      editingVariantId: null,
       currentIndex: -1,
       isPlaying: false,
       playSessionId: 0,
@@ -1286,13 +1287,15 @@
       if (targetEl) targetEl.value = caption;
     };
 
-    function renderVoiceCandidatesHtml(prefix, isNew) {
+    function renderVoiceCandidatesHtml(prefix, isNew, speakerId, variantId) {
       const entry = state.voiceCandidateBatches[prefix];
       if (!entry) return "";
       const cands = entry.candidates || [];
       if (!cands.length) {
         return `<div class="speaker-meta">声候補を生成しています...（完了した候補からここに表示されます）</div>`;
       }
+      const spArg = speakerId ? `'${escapeHtml(speakerId)}'` : "null";
+      const varArg = variantId ? `'${escapeHtml(variantId)}'` : "null";
       return `
         <div class="candidate-list">
           <div style="font-size:11px; font-weight:600; color:var(--accent);">聴き比べ候補（${cands.length}件）</div>
@@ -1303,7 +1306,7 @@
               <span><strong>候補 #${i + 1}</strong> <span class="speaker-id">seed:${c.seed}</span></span>
               <div class="row" style="flex:0 0 auto;">
                 <button class="small" type="button" onclick="previewSpeaker('${escapeHtml(c.audioUrl)}')">試聴</button>
-                <button class="primary small" type="button" onclick="adoptVoiceCandidate('${escapeHtml(prefix)}', '${escapeHtml(entry.batchId)}', '${escapeHtml(c.id)}', ${isNew ? "true" : "false"})">この声を採用</button>
+                <button class="primary small" type="button" onclick="adoptVoiceCandidate('${escapeHtml(prefix)}', '${escapeHtml(entry.batchId)}', '${escapeHtml(c.id)}', ${isNew ? "true" : "false"}, ${spArg}, ${varArg})">この声を採用</button>
               </div>
             </div>
           `,
@@ -1313,27 +1316,45 @@
       `;
     }
 
-    function renderVoiceCandidatesSlot(prefix, isNew) {
+    function renderVoiceCandidatesSlot(prefix, isNew, speakerId, variantId) {
       const slot = document.getElementById(`cand-slot-${prefix}`);
-      if (slot) slot.innerHTML = renderVoiceCandidatesHtml(prefix, isNew);
+      if (slot) {
+        const entry = state.voiceCandidateBatches[prefix];
+        slot.innerHTML = renderVoiceCandidatesHtml(
+          prefix,
+          isNew,
+          speakerId ?? entry?.speakerId ?? null,
+          variantId ?? entry?.variantId ?? null,
+        );
+      }
     }
 
     async function refreshVoiceCandidateBatch(prefix, batchId, isNew) {
       if (!state.workKey || !batchId) return;
       try {
+        const prev = state.voiceCandidateBatches[prefix];
         const res = await apiJson(
           `/api/works/${encodeURIComponent(state.workKey)}/voice-candidates/${encodeURIComponent(batchId)}`,
         );
         if (res.batch) {
-          state.voiceCandidateBatches[prefix] = res.batch;
-          renderVoiceCandidatesSlot(prefix, isNew);
+          state.voiceCandidateBatches[prefix] = {
+            ...res.batch,
+            speakerId: res.batch.speakerId ?? prev?.speakerId,
+            variantId: res.batch.variantId ?? prev?.variantId,
+          };
+          renderVoiceCandidatesSlot(
+            prefix,
+            isNew,
+            state.voiceCandidateBatches[prefix].speakerId,
+            state.voiceCandidateBatches[prefix].variantId,
+          );
         }
       } catch {
         // ignore while initializing
       }
     }
 
-    window.generateVoiceCandidates = async function (prefix, isNew) {
+    window.generateVoiceCandidates = async function (prefix, isNew, speakerId, variantId) {
       if (!state.workKey) return;
       const capEl = isNew ? els.newSpCapInput : document.getElementById(`sp-cap-${prefix}`);
       const instEl = isNew ? els.newSpInstInput : document.getElementById(`sp-inst-${prefix}`);
@@ -1349,13 +1370,17 @@
       const sampleText = sampleEl?.value.trim() || undefined;
       const count = Math.min(8, Math.max(1, Number(countEl?.value || 4)));
 
+      const resolvedSpeakerId = isNew ? undefined : speakerId || prefix;
+      const resolvedVariantId = isNew ? undefined : variantId || undefined;
+
       try {
         const res = await apiJson(
           `/api/works/${encodeURIComponent(state.workKey)}/voice-candidates`,
           {
             method: "POST",
             body: JSON.stringify({
-              speakerId: isNew ? undefined : prefix,
+              speakerId: resolvedSpeakerId,
+              variantId: resolvedVariantId,
               voiceCaption,
               defaultInstructions,
               sampleText,
@@ -1366,9 +1391,11 @@
         state.voiceCandidateBatches[prefix] = {
           batchId: res.batchId,
           isNew,
+          speakerId: resolvedSpeakerId,
+          variantId: resolvedVariantId,
           candidates: [],
         };
-        renderVoiceCandidatesSlot(prefix, isNew);
+        renderVoiceCandidatesSlot(prefix, isNew, resolvedSpeakerId, resolvedVariantId);
         renderJobStatus(res.job);
         showToast(`${count} パターンの声候補を生成開始しました`);
       } catch (err) {
@@ -1376,7 +1403,7 @@
       }
     };
 
-    window.adoptVoiceCandidate = async function (prefix, batchId, candidateId, isNew) {
+    window.adoptVoiceCandidate = async function (prefix, batchId, candidateId, isNew, speakerId, variantId) {
       if (!state.workKey) return;
       const payload = {
         candidateId,
@@ -1402,7 +1429,12 @@
         payload.voiceCaption = els.newSpCapInput.value.trim() || undefined;
         payload.defaultInstructions = els.newSpInstInput.value.trim() || undefined;
       } else {
-        payload.speakerId = prefix;
+        payload.speakerId = speakerId || prefix;
+        if (variantId) {
+          payload.variantId = variantId;
+          payload.name = document.getElementById(`var-edit-label-${prefix}`)?.value.trim() || undefined;
+          payload.attributes = document.getElementById(`var-edit-attr-${prefix}`)?.value.trim() || undefined;
+        }
         payload.voiceCaption = document.getElementById(`sp-cap-${prefix}`)?.value.trim() || undefined;
         payload.defaultInstructions = document.getElementById(`sp-inst-${prefix}`)?.value.trim() || undefined;
       }
@@ -1429,11 +1461,12 @@
         } else {
           state.editingSpeakerId = null;
           state.editingSpeakerTab = null;
+          state.editingVariantId = null;
         }
         if (res.job) renderJobStatus(res.job);
         showToast(
           res.job
-            ? `「${res.speaker.name}」の声を採用し、発言フレーズの再合成を開始しました`
+            ? `「${res.speaker.name}${variantId ? ` (${variantId})` : ""}」の声を採用し、発言フレーズの再合成を開始しました`
             : `「${res.speaker.name}」に選択した声モデルを採用しました`,
         );
         await loadEpisode();
@@ -1573,17 +1606,70 @@
               ? sp.variants
                   .map((v) => {
                     const dirLabel = formatDirectionLabelClient(v.defaultDirection);
+                    const varPrefix = `${sp.id}__${v.id}`;
+                    const isVarEdit =
+                      state.editingSpeakerId === sp.id &&
+                      state.editingSpeakerTab === "variant" &&
+                      state.editingVariantId === v.id;
+                    const varCapVal = v.voiceCaption || sp.voiceCaption || "";
                     return `
-                      <div class="variant-item">
-                        <div>
-                          <strong>${escapeHtml(v.label)}</strong>
-                          <span class="badge">${v.kind === "evolution" ? "発展形(別声)" : "多面性(声共有)"}</span>
-                          ${dirLabel ? `<div style="color:var(--muted);">既定演出: ${escapeHtml(dirLabel)}</div>` : ""}
+                      <div class="variant-item" style="flex-direction:column; align-items:stretch;">
+                        <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+                          <div style="min-width:0;">
+                            <strong>${escapeHtml(v.label)}</strong>
+                            <span class="badge">${v.kind === "evolution" ? "発展形(別声)" : "多面性(声共有)"}</span>
+                            ${dirLabel ? `<div style="color:var(--muted);">既定演出: ${escapeHtml(dirLabel)}</div>` : ""}
+                            ${v.voiceCaption ? `<div style="color:var(--muted); margin-top:2px;"><strong>声指定:</strong> ${escapeHtml(v.voiceCaption)}</div>` : ""}
+                          </div>
+                          <div class="row" style="flex:0 0 auto;">
+                            ${v.sampleAudioUrl ? `<button class="small" type="button" onclick="previewSpeaker('${escapeHtml(v.sampleAudioUrl)}')">試聴</button>` : ""}
+                            <button class="small" type="button" onclick="toggleEditVariant('${escapeHtml(sp.id)}', '${escapeHtml(v.id)}')">${isVarEdit ? "閉じる" : "声質"}</button>
+                            <button class="small danger" type="button" onclick="deleteSpeakerVariant('${escapeHtml(sp.id)}', '${escapeHtml(v.id)}')">削除</button>
+                          </div>
                         </div>
-                        <div class="row" style="flex:0 0 auto;">
-                          ${v.sampleAudioUrl ? `<button class="small" type="button" onclick="previewSpeaker('${escapeHtml(v.sampleAudioUrl)}')">試聴</button>` : ""}
-                          <button class="small danger" type="button" onclick="deleteSpeakerVariant('${escapeHtml(sp.id)}', '${escapeHtml(v.id)}')">削除</button>
-                        </div>
+                        ${
+                          isVarEdit
+                            ? `
+                          <div class="inline-editor" style="margin-top:6px;">
+                            <div class="row">
+                              <input id="var-edit-label-${escapeHtml(varPrefix)}" type="text" value="${escapeHtml(v.label)}" placeholder="表示名" />
+                              <select id="var-edit-kind-${escapeHtml(varPrefix)}" style="flex:0 0 155px;">
+                                <option value="evolution" ${v.kind === "evolution" ? "selected" : ""}>発展形（別声）</option>
+                                <option value="persona" ${v.kind === "persona" ? "selected" : ""}>多面性（声共有）</option>
+                              </select>
+                            </div>
+                            <div class="field">
+                              <label>人物描写・態度</label>
+                              <input id="var-edit-attr-${escapeHtml(varPrefix)}" type="text" value="${escapeHtml(v.attributes || "")}" placeholder="この形態の人物描写・態度" />
+                            </div>
+                            <div class="field">
+                              <label>声質描写 (voiceCaption: 発展形の別声生成時に使用)</label>
+                              <div id="vb-slot-${escapeHtml(varPrefix)}">${renderVoiceBuilderHtml(varPrefix)}</div>
+                              <textarea id="sp-cap-${escapeHtml(varPrefix)}" rows="2">${escapeHtml(varCapVal)}</textarea>
+                            </div>
+                            <div class="field">
+                              <label>サンプル生成時の基本口調 (年齢・性別・役柄名は含めない)</label>
+                              <input id="sp-inst-${escapeHtml(varPrefix)}" type="text" value="${escapeHtml(sp.defaultInstructions || "")}" />
+                            </div>
+                            <div class="field">
+                              <label>試聴用サンプル文（任意）</label>
+                              <input id="sp-sample-${escapeHtml(varPrefix)}" type="text" placeholder="空欄なら既定文で生成" />
+                            </div>
+                            <div class="row">
+                              <button class="primary small" type="button" onclick="saveAndRegenerateVariant('${escapeHtml(sp.id)}', '${escapeHtml(v.id)}')">保存 / 1発で再生成</button>
+                              <select id="cand-count-${escapeHtml(varPrefix)}" style="flex:0 0 82px;">
+                                <option value="3">3候補</option>
+                                <option value="4" selected>4候補</option>
+                                <option value="5">5候補</option>
+                              </select>
+                              <button class="small" type="button" onclick="generateVoiceCandidates('${escapeHtml(varPrefix)}', false, '${escapeHtml(sp.id)}', '${escapeHtml(v.id)}')">複数候補を聴き比べ</button>
+                              <button class="small" type="button" onclick="toggleEditVariant(null, null)">キャンセル</button>
+                            </div>
+                            <div id="cand-slot-${escapeHtml(varPrefix)}">${renderVoiceCandidatesHtml(varPrefix, false, sp.id, v.id)}</div>
+                          </div>
+                        `
+                            : ""
+                        }
                       </div>
                     `;
                   })
@@ -1774,11 +1860,90 @@
       if (!speakerId || (state.editingSpeakerId === speakerId && state.editingSpeakerTab === tab)) {
         state.editingSpeakerId = null;
         state.editingSpeakerTab = null;
+        state.editingVariantId = null;
       } else {
         state.editingSpeakerId = speakerId;
         state.editingSpeakerTab = tab;
+        state.editingVariantId = null;
       }
       renderSpeakers();
+    };
+
+    window.toggleEditVariant = function (speakerId, variantId) {
+      if (
+        !speakerId ||
+        !variantId ||
+        (state.editingSpeakerId === speakerId &&
+          state.editingSpeakerTab === "variant" &&
+          state.editingVariantId === variantId)
+      ) {
+        state.editingSpeakerId = null;
+        state.editingSpeakerTab = null;
+        state.editingVariantId = null;
+      } else {
+        state.editingSpeakerId = speakerId;
+        state.editingSpeakerTab = "variant";
+        state.editingVariantId = variantId;
+      }
+      renderSpeakers();
+    };
+
+    window.saveAndRegenerateVariant = async function (speakerId, variantId) {
+      if (!state.workKey) return;
+      const sp = state.speakers.find((s) => s.id === speakerId);
+      const prevVar = sp?.variants?.find((v) => v.id === variantId);
+      if (!sp || !prevVar) return;
+
+      const varPrefix = `${speakerId}__${variantId}`;
+      const label = document.getElementById(`var-edit-label-${varPrefix}`)?.value.trim() || prevVar.label;
+      const kind = document.getElementById(`var-edit-kind-${varPrefix}`)?.value || prevVar.kind;
+      const attributes = document.getElementById(`var-edit-attr-${varPrefix}`)?.value.trim() || prevVar.attributes;
+      const voiceCaption = document.getElementById(`sp-cap-${varPrefix}`)?.value.trim() || undefined;
+      const defaultInstructions = document.getElementById(`sp-inst-${varPrefix}`)?.value.trim() || undefined;
+      const sampleText = document.getElementById(`sp-sample-${varPrefix}`)?.value.trim() || undefined;
+
+      if (!label || !attributes) {
+        showToast("表示名と人物描写を入力してください");
+        return;
+      }
+      if (kind === "evolution" && !voiceCaption) {
+        showToast("発展形(別声)の再生成には声質描写 (voiceCaption) が必要です");
+        return;
+      }
+
+      try {
+        const res = await apiJson(
+          `/api/works/${encodeURIComponent(state.workKey)}/speakers/${encodeURIComponent(speakerId)}/variants`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              variantId,
+              label,
+              kind,
+              aliases: prevVar.aliases,
+              attributes,
+              defaultDirection: prevVar.defaultDirection ?? null,
+              voiceCaption: kind === "evolution" ? voiceCaption : undefined,
+              defaultInstructions: kind === "evolution" ? defaultInstructions : undefined,
+              sampleText: kind === "evolution" ? sampleText : undefined,
+              episodeId: state.episodeId,
+              resynthesizeSegments: true,
+            }),
+          },
+        );
+        state.editingSpeakerId = null;
+        state.editingSpeakerTab = null;
+        state.editingVariantId = null;
+        if (res.job) renderJobStatus(res.job);
+        showToast(
+          res.job
+            ? `「${label}」の声質再生成を開始しました（完了後、該当フレーズを自動再合成します）`
+            : `「${label}」を更新しました`,
+        );
+        await loadEpisode();
+      } catch (err) {
+        showToast(`バリアント更新エラー: ${err.message}`);
+      }
     };
 
     window.saveSpeakerMeta = async function (speakerId) {

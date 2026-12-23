@@ -109,6 +109,7 @@ export interface VoiceCandidateBatch {
   batchId: string;
   workKey: string;
   speakerId?: string;
+  variantId?: string;
   voiceCaption: string;
   defaultInstructions: string;
   sampleText: string;
@@ -816,6 +817,7 @@ export class NovelPreprocessPipeline {
     workKey: string;
     batchId?: string;
     speakerId?: string;
+    variantId?: string;
     voiceCaption: string;
     defaultInstructions?: string;
     sampleText?: string;
@@ -861,6 +863,7 @@ export class NovelPreprocessPipeline {
       batchId,
       workKey: params.workKey,
       speakerId: params.speakerId,
+      variantId: params.variantId,
       voiceCaption,
       defaultInstructions,
       sampleText,
@@ -912,7 +915,7 @@ export class NovelPreprocessPipeline {
   }
 
   /**
-   * 聴き比べ候補の1つを採用し、.voice.gguf を生成して既存話者の更新または新規話者登録を行う。
+   * 聴き比べ候補の1つを採用し、.voice.gguf を生成して既存話者・バリアントの更新または新規話者登録を行う。
    */
   async adoptVoiceCandidate(params: {
     workKey: string;
@@ -920,6 +923,7 @@ export class NovelPreprocessPipeline {
     candidateId: string;
     createNew?: boolean;
     speakerId?: string;
+    variantId?: string;
     name?: string;
     aliases?: string[];
     attributes?: string;
@@ -940,6 +944,7 @@ export class NovelPreprocessPipeline {
     await fs.mkdir(voiceDir, { recursive: true });
 
     let speakerId = (params.speakerId ?? batch.speakerId ?? "").trim().toLowerCase();
+    const targetVariantId = (params.variantId ?? batch.variantId ?? "").trim() || undefined;
     const existing = speakerId ? speakers.find((s) => s.id === speakerId) : undefined;
 
     if (params.createNew) {
@@ -957,6 +962,39 @@ export class NovelPreprocessPipeline {
       }
     } else if (!existing) {
       throw new Error(`更新対象の話者 "${speakerId}" が見つかりません。`);
+    }
+
+    // 既存話者の発展形バリアントに採用する場合
+    if (!params.createNew && existing && targetVariantId) {
+      const prevVar = existing.variants?.find((v) => v.id === targetVariantId);
+      if (!prevVar) {
+        throw new Error(`話者 "${speakerId}" にバリアント "${targetVariantId}" が見つかりません。`);
+      }
+      const fileBase = `${speakerId}__${targetVariantId}`;
+      const sampleWavPath = path.join(voiceDir, `${fileBase}_sample.wav`);
+      const voiceGgufPath = path.join(voiceDir, `${fileBase}.voice.gguf`);
+      await fs.copyFile(chosen.filePath, sampleWavPath);
+      await this.deps.tts.convertSampleWavToVoiceGguf({
+        sampleWavPath,
+        voiceGgufPath,
+      });
+
+      const updatedVariant: SpeakerVariant = {
+        ...prevVar,
+        kind: "evolution",
+        label: params.name?.trim() || prevVar.label,
+        attributes: params.attributes?.trim() || prevVar.attributes,
+        voiceCaption:
+          params.voiceCaption?.trim() || batch.voiceCaption || prevVar.voiceCaption,
+        voiceFile: voiceGgufPath,
+        sampleAudioUrl: `/media/${params.workKey}/voices/${fileBase}_sample.wav`,
+        updatedAt: new Date().toISOString(),
+      };
+      return this.deps.store.upsertSpeakerVariant(
+        params.workKey,
+        speakerId,
+        updatedVariant,
+      );
     }
 
     const sampleWavPath = path.join(voiceDir, `${speakerId}_sample.wav`);
