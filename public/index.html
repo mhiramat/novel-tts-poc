@@ -495,6 +495,92 @@
       max-height: 220px;
       overflow-y: auto;
     }
+    .storage-total-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 8px;
+      font-size: 12px;
+      margin-bottom: 6px;
+    }
+    .storage-total-row strong {
+      font-size: 15px;
+      color: var(--text);
+    }
+    .storage-bar-track {
+      height: 10px;
+      border-radius: 999px;
+      background: #eceae4;
+      overflow: hidden;
+      display: flex;
+      width: 100%;
+    }
+    .storage-bar-seg {
+      height: 100%;
+      transition: width 0.25s ease;
+    }
+    .storage-seg-wav { background: #2f6f6d; }
+    .storage-seg-export { background: #d4a017; }
+    .storage-seg-voice { background: #5a7fa8; }
+    .storage-seg-other { background: #b6b1a4; }
+    .storage-seg-disk { background: #6e7781; }
+    .storage-seg-disk.warn { background: #c27803; }
+    .storage-seg-disk.danger { background: var(--danger); }
+    .storage-legend {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 4px 8px;
+      margin-top: 8px;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .storage-legend-item {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+    }
+    .storage-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 2px;
+      flex: 0 0 8px;
+    }
+    .storage-disk-box {
+      margin-top: 10px;
+      padding-top: 8px;
+      border-top: 1px dashed var(--border);
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .storage-work-list {
+      margin-top: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 220px;
+      overflow-y: auto;
+    }
+    .storage-work-item {
+      font-size: 11px;
+    }
+    .storage-work-head {
+      display: flex;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 2px;
+    }
+    .storage-work-title {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--text);
+      font-weight: 500;
+    }
+    .storage-work-title.active {
+      color: var(--accent);
+      font-weight: 700;
+    }
     .empty {
       color: var(--muted);
       font-size: 13px;
@@ -716,6 +802,17 @@
           <div id="dictList" class="dict-list" style="margin-top:8px;"></div>
         </details>
       </div>
+
+      <!-- 4. ローカル保存容量バー -->
+      <div class="panel">
+        <h2>
+          <span>ストレージ使用量 (data/)</span>
+          <button id="refreshStorageBtn" class="small" type="button">更新</button>
+        </h2>
+        <div id="storageSummaryBox">
+          <div class="empty" style="padding:8px 4px;">集計中...</div>
+        </div>
+      </div>
     </aside>
 
     <section>
@@ -827,6 +924,8 @@
       workSelect: document.getElementById("workSelect"),
       epSelect: document.getElementById("epSelect"),
       reloadBtn: document.getElementById("reloadBtn"),
+      refreshStorageBtn: document.getElementById("refreshStorageBtn"),
+      storageSummaryBox: document.getElementById("storageSummaryBox"),
       fetchInput: document.getElementById("fetchInput"),
       fetchBtn: document.getElementById("fetchBtn"),
       pdfUploadBtn: document.getElementById("pdfUploadBtn"),
@@ -2761,6 +2860,128 @@
       await loadEpisode();
     });
 
+    function formatBytes(bytes) {
+      const b = Number(bytes || 0);
+      if (b < 1024) return `${b} B`;
+      if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+      if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+      return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    }
+
+    function renderStorageUsage(data) {
+      if (!els.storageSummaryBox || !data) return;
+      const total = Math.max(1, data.totalBytes || 0);
+      const cats = data.categories || {};
+      const segWav = cats.segmentWavs || { bytes: 0, count: 0 };
+      const exp = cats.exports || { bytes: 0, count: 0 };
+      const voice = cats.voiceModels || { bytes: 0, count: 0 };
+      const other = cats.other || { bytes: 0, count: 0 };
+
+      const pct = (b) => `${((b / total) * 100).toFixed(2)}%`;
+
+      let diskHtml = "";
+      if (data.disk && data.disk.totalBytes > 0) {
+        const usedPct = data.disk.usedPercent || 0;
+        const dataPct = Math.min(usedPct, data.disk.dataPercentOfDisk || 0);
+        const otherDiskPct = Math.max(0, usedPct - dataPct);
+        const barCls = usedPct >= 90 ? "danger" : usedPct >= 75 ? "warn" : "";
+        diskHtml = `
+          <div class="storage-disk-box">
+            <div class="row" style="justify-content:space-between; margin-bottom:4px;">
+              <span>ディスク全体: ${formatBytes(data.disk.usedBytes)} / ${formatBytes(data.disk.totalBytes)}</span>
+              <span>空き ${formatBytes(data.disk.freeBytes)} (${(100 - usedPct).toFixed(0)}%)</span>
+            </div>
+            <div class="storage-bar-track" style="height:7px;" title="緑: data/ (${(data.disk.dataPercentOfDisk || 0).toFixed(2)}%) / 灰: その他">
+              <div class="storage-bar-seg storage-seg-wav" style="width:${dataPct.toFixed(2)}%"></div>
+              <div class="storage-bar-seg storage-seg-disk ${barCls}" style="width:${otherDiskPct.toFixed(2)}%"></div>
+            </div>
+          </div>
+        `;
+      }
+
+      const works = Array.isArray(data.works) ? data.works : [];
+      const maxWorkBytes = Math.max(1, ...works.map((w) => w.totalBytes || 0));
+      const worksHtml = works.length
+        ? `
+          <details class="sub-box">
+            <summary>作品別の内訳 (${works.length}作品)</summary>
+            <div class="storage-work-list">
+              ${works
+                .map((w) => {
+                  const isCur = w.workKey === state.workKey;
+                  const wavPct = (w.segmentWavs.bytes / maxWorkBytes) * 100;
+                  const expPct = (w.exports.bytes / maxWorkBytes) * 100;
+                  const voicePct = (w.voiceModels.bytes / maxWorkBytes) * 100;
+                  const othPct = (w.other.bytes / maxWorkBytes) * 100;
+                  return `
+                    <div class="storage-work-item" title="WAV: ${formatBytes(w.segmentWavs.bytes)} (${w.segmentWavs.count}件) / 声モデル: ${formatBytes(w.voiceModels.bytes)} / 出力: ${formatBytes(w.exports.bytes)}">
+                      <div class="storage-work-head">
+                        <span class="storage-work-title ${isCur ? "active" : ""}">${escapeHtml(w.title)}</span>
+                        <span style="flex:0 0 auto; color:var(--muted);">${formatBytes(w.totalBytes)}</span>
+                      </div>
+                      <div class="storage-bar-track" style="height:6px;">
+                        <div class="storage-bar-seg storage-seg-wav" style="width:${wavPct.toFixed(2)}%"></div>
+                        <div class="storage-bar-seg storage-seg-export" style="width:${expPct.toFixed(2)}%"></div>
+                        <div class="storage-bar-seg storage-seg-voice" style="width:${voicePct.toFixed(2)}%"></div>
+                        <div class="storage-bar-seg storage-seg-other" style="width:${othPct.toFixed(2)}%"></div>
+                      </div>
+                    </div>
+                  `;
+                })
+                .join("")}
+            </div>
+          </details>
+        `
+        : "";
+
+      els.storageSummaryBox.innerHTML = `
+        <div class="storage-total-row">
+          <strong>${formatBytes(data.totalBytes)}</strong>
+          <span style="color:var(--muted);">${(data.totalFiles || 0).toLocaleString()} ファイル</span>
+        </div>
+        <div class="storage-bar-track" title="生成WAV・書き出し音声・声モデル・その他の内訳">
+          <div class="storage-bar-seg storage-seg-wav" style="width:${pct(segWav.bytes)}" title="セグメントWAV: ${formatBytes(segWav.bytes)} (${segWav.count}件)"></div>
+          <div class="storage-bar-seg storage-seg-export" style="width:${pct(exp.bytes)}" title="書き出し音声: ${formatBytes(exp.bytes)} (${exp.count}件)"></div>
+          <div class="storage-bar-seg storage-seg-voice" style="width:${pct(voice.bytes)}" title="声モデル・候補: ${formatBytes(voice.bytes)} (${voice.count}件)"></div>
+          <div class="storage-bar-seg storage-seg-other" style="width:${pct(other.bytes)}" title="その他JSON等: ${formatBytes(other.bytes)} (${other.count}件)"></div>
+        </div>
+        <div class="storage-legend">
+          <div class="storage-legend-item" title="エピソード内の生成済みセグメントWAV">
+            <span class="storage-dot storage-seg-wav"></span>
+            <span>WAV: ${formatBytes(segWav.bytes)} (${segWav.count.toLocaleString()})</span>
+          </div>
+          <div class="storage-legend-item" title="exports/ 配下の結合WAV・MP3等">
+            <span class="storage-dot storage-seg-export"></span>
+            <span>出力: ${formatBytes(exp.bytes)} (${exp.count.toLocaleString()})</span>
+          </div>
+          <div class="storage-legend-item" title="voices/ 配下の .voice.gguf・試聴WAV・候補">
+            <span class="storage-dot storage-seg-voice"></span>
+            <span>声モデル: ${formatBytes(voice.bytes)} (${voice.count.toLocaleString()})</span>
+          </div>
+          <div class="storage-legend-item" title="work.json・script.json・辞書・ログなど">
+            <span class="storage-dot storage-seg-other"></span>
+            <span>その他: ${formatBytes(other.bytes)} (${other.count.toLocaleString()})</span>
+          </div>
+        </div>
+        ${diskHtml}
+        ${worksHtml}
+      `;
+    }
+
+    async function loadStorageUsage(forceRefresh = false) {
+      if (!els.storageSummaryBox) return;
+      try {
+        const url = forceRefresh ? "/api/storage/usage?refresh=1" : "/api/storage/usage";
+        const data = await apiJson(url);
+        state.storageUsage = data;
+        renderStorageUsage(data);
+      } catch (err) {
+        els.storageSummaryBox.innerHTML = `<div class="empty" style="color:var(--danger);">容量取得エラー: ${escapeHtml(err.message)}</div>`;
+      }
+    }
+
+    els.refreshStorageBtn.addEventListener("click", () => loadStorageUsage(true));
+
     els.refreshModelsBtn.addEventListener("click", loadLlmInfo);
 
     async function uploadNarouPdfFile(file) {
@@ -3155,6 +3376,9 @@
             if (!ev.job.running && state.workKey && !state.editingSegmentId && !state.editingSpeakerId) {
               await loadEpisode();
             }
+            if (!ev.job.running) {
+              loadStorageUsage(true);
+            }
           } else if (ev.type === "job_queue_updated") {
             renderJobQueue(ev.queue || []);
           } else if (ev.type === "episode_fetch_updated") {
@@ -3257,7 +3481,7 @@
       if (params.get("work")) state.workKey = params.get("work");
       if (params.get("ep")) state.episodeId = params.get("ep");
 
-      await Promise.all([loadDirectionCatalog(), loadLlmInfo(), loadWorks(true)]);
+      await Promise.all([loadDirectionCatalog(), loadLlmInfo(), loadWorks(true), loadStorageUsage(false)]);
       if (state.workKey) {
         await loadEpisode();
       } else {

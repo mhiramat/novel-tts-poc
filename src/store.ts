@@ -71,9 +71,47 @@ function normalizeSpeakerProfile(sp: SpeakerProfile): SpeakerProfile {
   };
 }
 
+export interface StorageCategoryStat {
+  bytes: number;
+  count: number;
+}
+
+export interface WorkStorageUsage {
+  workKey: string;
+  title: string;
+  totalBytes: number;
+  totalFiles: number;
+  segmentWavs: StorageCategoryStat;
+  exports: StorageCategoryStat;
+  voiceModels: StorageCategoryStat;
+  other: StorageCategoryStat;
+}
+
+export interface StorageUsageSummary {
+  dataRoot: string;
+  totalBytes: number;
+  totalFiles: number;
+  categories: {
+    segmentWavs: StorageCategoryStat;
+    exports: StorageCategoryStat;
+    voiceModels: StorageCategoryStat;
+    other: StorageCategoryStat;
+  };
+  disk: {
+    totalBytes: number;
+    freeBytes: number;
+    usedBytes: number;
+    usedPercent: number;
+    dataPercentOfDisk: number;
+  } | null;
+  works: WorkStorageUsage[];
+  computedAt: string;
+}
+
 export class WorkStore {
   public readonly dataRoot: string;
   private listeners = new Set<EventListener>();
+  private storageCache: { data: StorageUsageSummary; expiresAt: number } | null = null;
 
   constructor(dataRoot: string) {
     this.dataRoot = path.resolve(dataRoot);
@@ -1147,5 +1185,157 @@ export class WorkStore {
     );
 
     return { approved, remainingSuggestions };
+  }
+
+  private async walkDirectoryStats(
+    rootDir: string,
+    onFile: (relPathPosix: string, bytes: number) => void,
+  ): Promise<void> {
+    const stack: Array<{ abs: string; rel: string }> = [{ abs: rootDir, rel: "" }];
+    while (stack.length > 0) {
+      const current = stack.pop()!;
+      let entries;
+      try {
+        entries = await fs.readdir(current.abs, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        const abs = path.join(current.abs, entry.name);
+        const rel = current.rel ? `${current.rel}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) {
+          stack.push({ abs, rel });
+        } else if (entry.isFile()) {
+          try {
+            const st = await fs.stat(abs);
+            onFile(rel, st.size);
+          } catch {
+            // 読み取り中に削除・差し替えされた一時ファイル等は無視
+          }
+        }
+      }
+    }
+  }
+
+  async getStorageUsage(options?: { forceRefresh?: boolean }): Promise<StorageUsageSummary> {
+    const now = Date.now();
+    if (!options?.forceRefresh && this.storageCache && this.storageCache.expiresAt > now) {
+      return this.storageCache.data;
+    }
+
+    await fs.mkdir(this.dataRoot, { recursive: true });
+    const categories = {
+      segmentWavs: { bytes: 0, count: 0 },
+      exports: { bytes: 0, count: 0 },
+      voiceModels: { bytes: 0, count: 0 },
+      other: { bytes: 0, count: 0 },
+    };
+    let totalBytes = 0;
+    let totalFiles = 0;
+    const works: WorkStorageUsage[] = [];
+
+    const topEntries = await fs.readdir(this.dataRoot, { withFileTypes: true });
+    for (const entry of topEntries) {
+      const abs = path.join(this.dataRoot, entry.name);
+      if (entry.isFile()) {
+        try {
+          const st = await fs.stat(abs);
+          categories.other.bytes += st.size;
+          categories.other.count += 1;
+          totalBytes += st.size;
+          totalFiles += 1;
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+      if (!entry.isDirectory()) continue;
+
+      const isInternal = entry.name.startsWith("_") || !SAFE_ID_RE.test(entry.name);
+      const workStat: WorkStorageUsage = {
+        workKey: entry.name,
+        title: entry.name,
+        totalBytes: 0,
+        totalFiles: 0,
+        segmentWavs: { bytes: 0, count: 0 },
+        exports: { bytes: 0, count: 0 },
+        voiceModels: { bytes: 0, count: 0 },
+        other: { bytes: 0, count: 0 },
+      };
+
+      let isValidWork = false;
+      if (!isInternal) {
+        try {
+          const work = await this.loadWork(entry.name);
+          workStat.title = work.title || entry.name;
+          isValidWork = true;
+        } catch {
+          // work.json が無いフォルダはその他集計に含める
+        }
+      }
+
+      await this.walkDirectoryStats(abs, (rel, bytes) => {
+        totalBytes += bytes;
+        totalFiles += 1;
+        workStat.totalBytes += bytes;
+        workStat.totalFiles += 1;
+
+        let bucket: keyof typeof categories = "other";
+        if (isValidWork) {
+          if (/^episodes\/[^/]+\/exports\//.test(rel)) {
+            bucket = "exports";
+          } else if (/^episodes\/[^/]+\/.+\.wav$/i.test(rel)) {
+            bucket = "segmentWavs";
+          } else if (/^voices\//.test(rel)) {
+            bucket = "voiceModels";
+          }
+        }
+        categories[bucket].bytes += bytes;
+        categories[bucket].count += 1;
+        workStat[bucket].bytes += bytes;
+        workStat[bucket].count += 1;
+      });
+
+      if (isValidWork) {
+        works.push(workStat);
+      }
+    }
+
+    works.sort((a, b) => b.totalBytes - a.totalBytes);
+
+    let disk: StorageUsageSummary["disk"] = null;
+    try {
+      const sfs = await fs.statfs(this.dataRoot);
+      const blockSize = Number(sfs.bsize || 0);
+      const totalDisk = Number(sfs.blocks || 0) * blockSize;
+      const freeDisk = Number(sfs.bavail || sfs.bfree || 0) * blockSize;
+      const usedDisk = Math.max(0, totalDisk - freeDisk);
+      if (totalDisk > 0) {
+        disk = {
+          totalBytes: totalDisk,
+          freeBytes: freeDisk,
+          usedBytes: usedDisk,
+          usedPercent: Math.min(100, (usedDisk / totalDisk) * 100),
+          dataPercentOfDisk: Math.min(100, (totalBytes / totalDisk) * 100),
+        };
+      }
+    } catch {
+      disk = null;
+    }
+
+    const summary: StorageUsageSummary = {
+      dataRoot: this.dataRoot,
+      totalBytes,
+      totalFiles,
+      categories,
+      disk,
+      works,
+      computedAt: new Date().toISOString(),
+    };
+    this.storageCache = {
+      data: summary,
+      expiresAt: Date.now() + 10_000,
+    };
+    return summary;
   }
 }

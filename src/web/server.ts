@@ -323,6 +323,17 @@ export function createWebApp(deps: {
     return c.json(jobs.clearQueue());
   });
 
+  // ローカル保存容量（data/ 内訳・生成WAV容量・ディスク空き容量）取得API
+  app.get("/api/storage/usage", async (c) => {
+    try {
+      const forceRefresh = c.req.query("refresh") === "1";
+      const usage = await store.getStorageUsage({ forceRefresh });
+      return c.json(usage);
+    } catch (err) {
+      return c.json({ error: errorMessageFor(err) }, errorStatusFor(err));
+    }
+  });
+
   // 保存済み作品一覧API
   app.get("/api/works", async (c) => {
     const works = await store.listWorks();
