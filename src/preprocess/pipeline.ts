@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { finalizeSegmentAudioAsOpus } from "../audio/export.js";
 import { resolveEffectiveSpeechForSynthesis } from "../direction/resolver.js";
 import type { LocalLlmClient } from "../llm/client.js";
 import type { FetchMoreEpisodesResult, PluginRegistry } from "../plugins/base.js";
@@ -1104,11 +1105,10 @@ export class NovelPreprocessPipeline {
         total: targets.length,
       });
 
-      const wavName = `seg_${String(seg.id).padStart(4, "0")}.wav`;
-      const wavPath = path.join(
-        this.deps.store.getEpisodeDir(params.workKey, params.episodeId),
-        wavName,
-      );
+      const baseName = `seg_${String(seg.id).padStart(4, "0")}`;
+      const epDir = this.deps.store.getEpisodeDir(params.workKey, params.episodeId);
+      const wavPath = path.join(epDir, `${baseName}.wav`);
+      const opusPath = path.join(epDir, `${baseName}.opus`);
 
       await this.deps.tts.synthesizeSegment({
         voiceGgufPath: resolved.voiceFile,
@@ -1117,7 +1117,8 @@ export class NovelPreprocessPipeline {
         outputWavPath: wavPath,
       });
 
-      seg.audioUrl = `/media/${params.workKey}/episodes/${params.episodeId}/${wavName}`;
+      const savedExt = await finalizeSegmentAudioAsOpus({ wavPath, opusPath });
+      seg.audioUrl = `/media/${params.workKey}/episodes/${params.episodeId}/${baseName}.${savedExt}`;
       seg.synthesizedSig = resolved.synthesizedSig;
       await this.deps.store.saveScript(params.workKey, params.episodeId, segments, false);
       this.deps.store.emitEvent({

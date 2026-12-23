@@ -97,6 +97,7 @@ export interface StorageUsageSummary {
     voiceModels: StorageCategoryStat;
     other: StorageCategoryStat;
   };
+  uncompressedWav: StorageCategoryStat;
   disk: {
     totalBytes: number;
     freeBytes: number;
@@ -1217,6 +1218,10 @@ export class WorkStore {
     }
   }
 
+  invalidateStorageCache(): void {
+    this.storageCache = null;
+  }
+
   async getStorageUsage(options?: { forceRefresh?: boolean }): Promise<StorageUsageSummary> {
     const now = Date.now();
     if (!options?.forceRefresh && this.storageCache && this.storageCache.expiresAt > now) {
@@ -1230,6 +1235,7 @@ export class WorkStore {
       voiceModels: { bytes: 0, count: 0 },
       other: { bytes: 0, count: 0 },
     };
+    const uncompressedWav: StorageCategoryStat = { bytes: 0, count: 0 };
     let totalBytes = 0;
     let totalFiles = 0;
     const works: WorkStorageUsage[] = [];
@@ -1284,8 +1290,16 @@ export class WorkStore {
         if (isValidWork) {
           if (/^episodes\/[^/]+\/exports\//.test(rel)) {
             bucket = "exports";
-          } else if (/^episodes\/[^/]+\/.+\.wav$/i.test(rel)) {
+            if (/\.wav$/i.test(rel)) {
+              uncompressedWav.bytes += bytes;
+              uncompressedWav.count += 1;
+            }
+          } else if (/^episodes\/[^/]+\/.+\.(wav|opus|ogg|mp3|flac)$/i.test(rel)) {
             bucket = "segmentWavs";
+            if (/\.wav$/i.test(rel)) {
+              uncompressedWav.bytes += bytes;
+              uncompressedWav.count += 1;
+            }
           } else if (/^voices\//.test(rel)) {
             bucket = "voiceModels";
           }
@@ -1328,6 +1342,7 @@ export class WorkStore {
       totalBytes,
       totalFiles,
       categories,
+      uncompressedWav,
       disk,
       works,
       computedAt: new Date().toISOString(),

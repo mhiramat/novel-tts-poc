@@ -7,6 +7,7 @@ import { streamSSE } from "hono/streaming";
 import { z } from "zod";
 import {
   AUDIO_EXPORT_FORMATS,
+  compressExistingDataToOpus,
   exportEpisodeAudio,
   mimeTypeForAudioExt,
   type AudioExportFormat,
@@ -329,6 +330,32 @@ export function createWebApp(deps: {
       const forceRefresh = c.req.query("refresh") === "1";
       const usage = await store.getStorageUsage({ forceRefresh });
       return c.json(usage);
+    } catch (err) {
+      return c.json({ error: errorMessageFor(err) }, errorStatusFor(err));
+    }
+  });
+
+  // 既存 WAV ファイルの Opus 一括圧縮＆重複 Export WAV 削除ジョブ起動API
+  app.post("/api/storage/compress", async (c) => {
+    if (!jobs) {
+      return c.json({ error: "JobManager is not configured" }, 503);
+    }
+    try {
+      const { job } = jobs.startJob(
+        {
+          kind: "storage:compress_opus",
+          workKey: "_storage",
+          initialPhase: "synthesize",
+          initialMessage: "既存WAVファイルのOpus圧縮対象を走査中...",
+        },
+        ({ signal, report }) =>
+          compressExistingDataToOpus({
+            store,
+            signal,
+            onProgress: report,
+          }),
+      );
+      return c.json({ status: "started", job }, 202);
     } catch (err) {
       return c.json({ error: errorMessageFor(err) }, errorStatusFor(err));
     }

@@ -1,7 +1,7 @@
 import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { exportEpisodeAudio } from "../audio/export.js";
+import { exportEpisodeAudio, finalizeSegmentAudioAsOpus } from "../audio/export.js";
 import {
   DELIVERY_STATES,
   EMOTION_INTENSITIES,
@@ -836,8 +836,10 @@ export function createNovelMcpServer(deps: {
 
       let generated = 0;
       for (const { seg, resolved } of resolvedList) {
-        const wavName = `seg_${String(seg.id).padStart(4, "0")}.wav`;
-        const wavPath = path.join(deps.store.getEpisodeDir(workKey, episodeId), wavName);
+        const baseName = `seg_${String(seg.id).padStart(4, "0")}`;
+        const epDir = deps.store.getEpisodeDir(workKey, episodeId);
+        const wavPath = path.join(epDir, `${baseName}.wav`);
+        const opusPath = path.join(epDir, `${baseName}.opus`);
 
         await deps.tts.synthesizeSegment({
           voiceGgufPath: resolved.voiceFile,
@@ -846,7 +848,8 @@ export function createNovelMcpServer(deps: {
           outputWavPath: wavPath,
         });
 
-        seg.audioUrl = `/media/${workKey}/episodes/${episodeId}/${wavName}`;
+        const savedExt = await finalizeSegmentAudioAsOpus({ wavPath, opusPath });
+        seg.audioUrl = `/media/${workKey}/episodes/${episodeId}/${baseName}.${savedExt}`;
         seg.synthesizedSig = resolved.synthesizedSig;
         await deps.store.saveScript(workKey, episodeId, segments, false);
         deps.store.emitEvent({

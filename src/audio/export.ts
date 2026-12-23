@@ -1,10 +1,14 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import type { JobPhase } from "../types.js";
 import type { WorkStore } from "../store.js";
 
 const execFileAsync = promisify(execFile);
+
+export const DEFAULT_SEGMENT_OPUS_BITRATE = 48000;
 
 export type AudioExportFormat = "wav" | "mp3" | "opus" | "ogg" | "flac";
 
@@ -119,6 +123,107 @@ function buildWavBuffer(params: {
   return Buffer.concat([header, ...pcmChunks]);
 }
 
+/**
+ * WAVファイルを Opus (Oggコンテナ) へ原子的に変換する。
+ */
+export async function transcodeWavToOpus(
+  inputWavPath: string,
+  outputOpusPath: string,
+  bitrate = DEFAULT_SEGMENT_OPUS_BITRATE,
+): Promise<void> {
+  const tmpPath = `${outputOpusPath}.${process.pid}.${Date.now()}.tmp`;
+  const args = [
+    "-q",
+    "filesrc",
+    `location=${inputWavPath}`,
+    "!",
+    "wavparse",
+    "!",
+    "audioconvert",
+    "!",
+    "audioresample",
+    "!",
+    "opusenc",
+    `bitrate=${bitrate}`,
+    "!",
+    "oggmux",
+    "!",
+    "filesink",
+    `location=${tmpPath}`,
+  ];
+  try {
+    await execFileAsync("gst-launch-1.0", args, {
+      timeout: 5 * 60 * 1000,
+      maxBuffer: 10 * 1024 * 1024,
+    });
+    await fs.rename(tmpPath, outputOpusPath);
+  } catch (err) {
+    await fs.rm(tmpPath, { force: true }).catch(() => {});
+    const e = err as { stderr?: string; message?: string };
+    throw new Error(
+      `GStreamer conversion to opus failed: ${e.stderr?.trim() || e.message || String(err)}`,
+    );
+  }
+}
+
+/**
+ * 音声合成直後の WAV を Opus 圧縮保存して元 WAV を削除する。
+ * GStreamer が使えない環境では警告を出して WAV のままフォールバックする。
+ */
+export async function finalizeSegmentAudioAsOpus(params: {
+  wavPath: string;
+  opusPath: string;
+  bitrate?: number;
+}): Promise<"opus" | "wav"> {
+  try {
+    await transcodeWavToOpus(params.wavPath, params.opusPath, params.bitrate);
+    await fs.rm(params.wavPath, { force: true });
+    return "opus";
+  } catch (err) {
+    console.error(
+      `[audio] Opus圧縮にフォールバックしました (WAVを保持): ${err instanceof Error ? err.message : String(err)}`,
+    );
+    await fs.rm(params.opusPath, { force: true }).catch(() => {});
+    return "wav";
+  }
+}
+
+async function decodeAudioFileToWavBuffer(filePath: string): Promise<Buffer> {
+  if (/\.wav$/i.test(filePath)) {
+    return fs.readFile(filePath);
+  }
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "novel-tts-dec-"));
+  const tmpWav = path.join(tmpDir, "decoded.wav");
+  const args = [
+    "-q",
+    "filesrc",
+    `location=${filePath}`,
+    "!",
+    "decodebin",
+    "!",
+    "audioconvert",
+    "!",
+    "audioresample",
+    "!",
+    "audio/x-raw,rate=48000,channels=1,format=S16LE",
+    "!",
+    "wavenc",
+    "!",
+    "filesink",
+    `location=${tmpWav}`,
+  ];
+  try {
+    await execFileAsync("gst-launch-1.0", args, {
+      timeout: 2 * 60 * 1000,
+      maxBuffer: 10 * 1024 * 1024,
+    });
+    return await fs.readFile(tmpWav);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 async function transcodeWithGstreamer(params: {
   inputWavPath: string;
   outputPath: string;
@@ -223,13 +328,19 @@ export async function exportEpisodeAudio(params: {
 
   for (let i = 0; i < filtered.length; i++) {
     const seg = filtered[i];
-    const wavPath = path.join(epDir, `seg_${String(seg.id).padStart(4, "0")}.wav`);
-    let buf: Buffer;
+    const baseName = `seg_${String(seg.id).padStart(4, "0")}`;
+    const opusPath = path.join(epDir, `${baseName}.opus`);
+    const wavPath = path.join(epDir, `${baseName}.wav`);
+    let buf: Buffer | null = null;
     try {
-      buf = await fs.readFile(wavPath);
+      buf = await decodeAudioFileToWavBuffer(opusPath);
     } catch {
-      missingSegmentIds.push(seg.id);
-      continue;
+      try {
+        buf = await fs.readFile(wavPath);
+      } catch {
+        missingSegmentIds.push(seg.id);
+        continue;
+      }
     }
 
     const parsed = parseWavBuffer(buf);
@@ -282,21 +393,30 @@ export async function exportEpisodeAudio(params: {
     fromId !== undefined || toId !== undefined
       ? `_${fromId ?? 1}-${toId ?? filtered[filtered.length - 1].id}`
       : "";
-  const combinedWavPath = path.join(exportDir, `${episodeId}${suffix}.wav`);
   const wavBuf = buildWavBuffer({ ...baseFmt, pcmChunks });
-  await fs.writeFile(combinedWavPath, wavBuf);
 
-  let finalPath = combinedWavPath;
-  if (format !== "wav") {
+  let finalPath: string;
+  if (format === "wav") {
+    finalPath = path.join(exportDir, `${episodeId}${suffix}.wav`);
+    await fs.writeFile(finalPath, wavBuf);
+  } else {
+    // 圧縮フォーマット出力時は中間結合 WAV を OS 一時領域に作成し、変換後に即削除する
     finalPath = path.join(exportDir, `${episodeId}${suffix}.${format}`);
-    const ep = work.episodes.find((e) => e.episodeId === episodeId);
-    await transcodeWithGstreamer({
-      inputWavPath: combinedWavPath,
-      outputPath: finalPath,
-      format,
-      title: ep ? `${work.title} - ${ep.title}` : work.title,
-      artist: work.author,
-    });
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "novel-tts-exp-"));
+    const tmpWavPath = path.join(tmpDir, `${episodeId}${suffix}.wav`);
+    try {
+      await fs.writeFile(tmpWavPath, wavBuf);
+      const ep = work.episodes.find((e) => e.episodeId === episodeId);
+      await transcodeWithGstreamer({
+        inputWavPath: tmpWavPath,
+        outputPath: finalPath,
+        format,
+        title: ep ? `${work.title} - ${ep.title}` : work.title,
+        artist: work.author,
+      });
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
 
   const stat = await fs.stat(finalPath);
@@ -319,5 +439,255 @@ export async function exportEpisodeAudio(params: {
     segmentCount: includedCount,
     missingSegmentIds,
     totalDurationSec,
+  };
+}
+
+export interface CompressDataResult {
+  compressedSegments: number;
+  removedRedundantExports: number;
+  compressedExports: number;
+  bytesBefore: number;
+  bytesAfter: number;
+  savedBytes: number;
+  cancelled: boolean;
+}
+
+/**
+ * data/ 配下の既存セグメントWAVおよびexports/*.wavをOpus(48kbps)へ一括圧縮し、
+ * script.json の audioUrl を更新して元 WAV を削除する。
+ */
+export async function compressExistingDataToOpus(params: {
+  store: WorkStore;
+  signal?: AbortSignal;
+  onProgress?: (u: {
+    phase: JobPhase;
+    message: string;
+    completed?: number;
+    total?: number;
+  }) => void;
+}): Promise<CompressDataResult> {
+  const { store, signal, onProgress } = params;
+  const works = await store.listWorks();
+
+  type SegTask = {
+    workKey: string;
+    episodeId: string;
+    segId: number;
+    wavPath: string;
+    opusPath: string;
+    wavBytes: number;
+  };
+  type ExportTask = {
+    wavPath: string;
+    opusPath: string;
+    hasCompressedSibling: boolean;
+    wavBytes: number;
+  };
+
+  const segTasks: SegTask[] = [];
+  const exportTasks: ExportTask[] = [];
+
+  for (const w of works) {
+    const episodesDir = path.join(store.getWorkDir(w.workKey), "episodes");
+    let epEntries;
+    try {
+      epEntries = await fs.readdir(episodesDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const epEntry of epEntries) {
+      if (!epEntry.isDirectory()) continue;
+      const episodeId = epEntry.name;
+      const epDir = path.join(episodesDir, episodeId);
+      let files;
+      try {
+        files = await fs.readdir(epDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+
+      for (const f of files) {
+        if (!f.isFile()) continue;
+        const m = f.name.match(/^seg_(\d+)\.wav$/i);
+        if (!m) continue;
+        const wavPath = path.join(epDir, f.name);
+        const opusPath = path.join(epDir, `seg_${m[1]}.opus`);
+        const st = await fs.stat(wavPath).catch(() => null);
+        if (!st) continue;
+        segTasks.push({
+          workKey: w.workKey,
+          episodeId,
+          segId: Number(m[1]),
+          wavPath,
+          opusPath,
+          wavBytes: st.size,
+        });
+      }
+
+      const expDir = path.join(epDir, "exports");
+      let expFiles;
+      try {
+        expFiles = await fs.readdir(expDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      const expNames = new Set(expFiles.filter((f) => f.isFile()).map((f) => f.name));
+      for (const f of expFiles) {
+        if (!f.isFile() || !/\.wav$/i.test(f.name)) continue;
+        const base = f.name.replace(/\.wav$/i, "");
+        const hasSibling = [".mp3", ".opus", ".ogg", ".flac"].some((ext) =>
+          expNames.has(`${base}${ext}`),
+        );
+        const wavPath = path.join(expDir, f.name);
+        const st = await fs.stat(wavPath).catch(() => null);
+        if (!st) continue;
+        exportTasks.push({
+          wavPath,
+          opusPath: path.join(expDir, `${base}.opus`),
+          hasCompressedSibling: hasSibling,
+          wavBytes: st.size,
+        });
+      }
+    }
+  }
+
+  const totalTasks = segTasks.length + exportTasks.length;
+  if (totalTasks === 0) {
+    onProgress?.({
+      phase: "synthesize",
+      message: "圧縮対象の WAV ファイルはありません",
+      completed: 0,
+      total: 0,
+    });
+    return {
+      compressedSegments: 0,
+      removedRedundantExports: 0,
+      compressedExports: 0,
+      bytesBefore: 0,
+      bytesAfter: 0,
+      savedBytes: 0,
+      cancelled: false,
+    };
+  }
+
+  let completed = 0;
+  let compressedSegments = 0;
+  let removedRedundantExports = 0;
+  let compressedExports = 0;
+  let bytesBefore = 0;
+  let bytesAfter = 0;
+  let cancelled = false;
+
+  // 1. 重複 exports/*.wav の削除 & 未圧縮 exports/*.wav の Opus 化
+  for (const task of exportTasks) {
+    if (signal?.aborted) {
+      cancelled = true;
+      break;
+    }
+    onProgress?.({
+      phase: "synthesize",
+      message: task.hasCompressedSibling
+        ? `重複Export WAV削除中 (${completed + 1}/${totalTasks}): ${path.basename(task.wavPath)}`
+        : `Export WAV圧縮中 (${completed + 1}/${totalTasks}): ${path.basename(task.wavPath)}`,
+      completed,
+      total: totalTasks,
+    });
+
+    bytesBefore += task.wavBytes;
+    if (task.hasCompressedSibling) {
+      await fs.rm(task.wavPath, { force: true });
+      removedRedundantExports++;
+    } else {
+      await transcodeWavToOpus(task.wavPath, task.opusPath, DEFAULT_SEGMENT_OPUS_BITRATE);
+      const outStat = await fs.stat(task.opusPath);
+      bytesAfter += outStat.size;
+      await fs.rm(task.wavPath, { force: true });
+      compressedExports++;
+    }
+    completed++;
+  }
+
+  // 2. セグメント WAV をエピソード単位でまとめて Opus 化 & script.json 更新
+  const tasksByEp = new Map<string, SegTask[]>();
+  for (const t of segTasks) {
+    const key = `${t.workKey}::${t.episodeId}`;
+    const list = tasksByEp.get(key) ?? [];
+    list.push(t);
+    tasksByEp.set(key, list);
+  }
+
+  for (const [, epTasks] of tasksByEp) {
+    if (cancelled || signal?.aborted) {
+      cancelled = true;
+      break;
+    }
+    const { workKey, episodeId } = epTasks[0];
+    let segments;
+    try {
+      segments = await store.loadScript(workKey, episodeId);
+    } catch {
+      segments = null;
+    }
+    const updatedIds = new Set<number>();
+
+    for (const task of epTasks) {
+      if (signal?.aborted) {
+        cancelled = true;
+        break;
+      }
+      onProgress?.({
+        phase: "synthesize",
+        message: `WAV圧縮中 (${completed + 1}/${totalTasks}): ${workKey}/${episodeId} #${task.segId}`,
+        completed,
+        total: totalTasks,
+      });
+
+      bytesBefore += task.wavBytes;
+      await transcodeWavToOpus(task.wavPath, task.opusPath, DEFAULT_SEGMENT_OPUS_BITRATE);
+      const outStat = await fs.stat(task.opusPath);
+      bytesAfter += outStat.size;
+      await fs.rm(task.wavPath, { force: true });
+      updatedIds.add(task.segId);
+      compressedSegments++;
+      completed++;
+    }
+
+    if (segments && updatedIds.size > 0) {
+      let changed = false;
+      for (const seg of segments) {
+        if (updatedIds.has(seg.id)) {
+          const expected = `/media/${workKey}/episodes/${episodeId}/seg_${String(seg.id).padStart(4, "0")}.opus`;
+          if (seg.audioUrl !== expected) {
+            seg.audioUrl = expected;
+            changed = true;
+          }
+        }
+      }
+      if (changed) {
+        await store.saveScript(workKey, episodeId, segments, false);
+      }
+    }
+  }
+
+  store.invalidateStorageCache();
+  const savedBytes = Math.max(0, bytesBefore - bytesAfter);
+  onProgress?.({
+    phase: "synthesize",
+    message: cancelled
+      ? `圧縮を中断しました (${compressedSegments} 件圧縮済み)`
+      : `圧縮完了: セグメント ${compressedSegments} 件 / Export重複削除 ${removedRedundantExports} 件`,
+    completed,
+    total: totalTasks,
+  });
+
+  return {
+    compressedSegments,
+    removedRedundantExports,
+    compressedExports,
+    bytesBefore,
+    bytesAfter,
+    savedBytes,
+    cancelled,
   };
 }

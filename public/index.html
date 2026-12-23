@@ -807,7 +807,10 @@
       <div class="panel">
         <h2>
           <span>ストレージ使用量 (data/)</span>
-          <button id="refreshStorageBtn" class="small" type="button">更新</button>
+          <div class="row" style="flex:0 0 auto; gap:4px;">
+            <button id="compressStorageBtn" class="small" type="button" title="既存の未圧縮 WAV を Opus (48kbps) へ一括圧縮し、重複 Export WAV を削除します" disabled>WAV圧縮</button>
+            <button id="refreshStorageBtn" class="small" type="button">更新</button>
+          </div>
         </h2>
         <div id="storageSummaryBox">
           <div class="empty" style="padding:8px 4px;">集計中...</div>
@@ -924,6 +927,7 @@
       workSelect: document.getElementById("workSelect"),
       epSelect: document.getElementById("epSelect"),
       reloadBtn: document.getElementById("reloadBtn"),
+      compressStorageBtn: document.getElementById("compressStorageBtn"),
       refreshStorageBtn: document.getElementById("refreshStorageBtn"),
       storageSummaryBox: document.getElementById("storageSummaryBox"),
       fetchInput: document.getElementById("fetchInput"),
@@ -2876,6 +2880,13 @@
       const exp = cats.exports || { bytes: 0, count: 0 };
       const voice = cats.voiceModels || { bytes: 0, count: 0 };
       const other = cats.other || { bytes: 0, count: 0 };
+      const uncomp = data.uncompressedWav || { bytes: 0, count: 0 };
+
+      if (els.compressStorageBtn) {
+        els.compressStorageBtn.disabled = uncomp.count === 0;
+        els.compressStorageBtn.textContent =
+          uncomp.count > 0 ? `Opus圧縮 (${uncomp.count})` : "圧縮済み";
+      }
 
       const pct = (b) => `${((b / total) * 100).toFixed(2)}%`;
 
@@ -2946,9 +2957,9 @@
           <div class="storage-bar-seg storage-seg-other" style="width:${pct(other.bytes)}" title="その他JSON等: ${formatBytes(other.bytes)} (${other.count}件)"></div>
         </div>
         <div class="storage-legend">
-          <div class="storage-legend-item" title="エピソード内の生成済みセグメントWAV">
+          <div class="storage-legend-item" title="エピソード内の生成済みセグメント音声 (Opus / WAV)">
             <span class="storage-dot storage-seg-wav"></span>
-            <span>WAV: ${formatBytes(segWav.bytes)} (${segWav.count.toLocaleString()})</span>
+            <span>音声: ${formatBytes(segWav.bytes)} (${segWav.count.toLocaleString()})</span>
           </div>
           <div class="storage-legend-item" title="exports/ 配下の結合WAV・MP3等">
             <span class="storage-dot storage-seg-export"></span>
@@ -2963,6 +2974,11 @@
             <span>その他: ${formatBytes(other.bytes)} (${other.count.toLocaleString()})</span>
           </div>
         </div>
+        ${
+          uncomp.count > 0
+            ? `<div style="margin-top:6px; font-size:11px; color:var(--muted);">未圧縮WAV: <strong>${formatBytes(uncomp.bytes)}</strong> (${uncomp.count.toLocaleString()}件) — Opus圧縮で約90%削減できます</div>`
+            : ""
+        }
         ${diskHtml}
         ${worksHtml}
       `;
@@ -2981,6 +2997,23 @@
     }
 
     els.refreshStorageBtn.addEventListener("click", () => loadStorageUsage(true));
+    els.compressStorageBtn.addEventListener("click", async () => {
+      const uncomp = state.storageUsage?.uncompressedWav || { bytes: 0, count: 0 };
+      if (!uncomp.count) {
+        showToast("圧縮対象の未圧縮WAVはありません");
+        return;
+      }
+      if (!confirm(`未圧縮の WAV ファイル ${uncomp.count.toLocaleString()} 件（${formatBytes(uncomp.bytes)}）を Opus (48kbps) へ一括圧縮し、重複する Export WAV を削除します。\nよろしいですか？`)) {
+        return;
+      }
+      try {
+        const res = await apiJson("/api/storage/compress", { method: "POST" });
+        if (res.job) renderJobStatus(res.job);
+        showToast("既存WAVのOpus一括圧縮を開始しました");
+      } catch (err) {
+        showToast(`圧縮開始エラー: ${err.message}`);
+      }
+    });
 
     els.refreshModelsBtn.addEventListener("click", loadLlmInfo);
 
