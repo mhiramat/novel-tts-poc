@@ -1,3 +1,5 @@
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
 import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -312,10 +314,10 @@ export function createNovelMcpServer(deps: {
     },
   );
 
-  // 6. 話者モデルの生成＆登録（voice-caption -> sample.wav -> .voice.gguf）
+  // 6. 話者モデルの生成＆登録（voice-caption -> sample.wav -> .voice.gguf / またはキャストライブラリから適用）
   server.tool(
     "register_speaker",
-    "話者の属性描写(voiceCaption)から irodori-cpu でサンプル音声と .voice.gguf を生成して登録する",
+    "話者の属性描写(voiceCaption)から irodori-cpu でサンプル音声と .voice.gguf を生成して登録する。libraryCastId を指定するとキャストライブラリから即時起用（link/copy）できる",
     {
       workKey: z.string().min(1),
       speakerId: z
@@ -330,26 +332,93 @@ export function createNovelMcpServer(deps: {
       voiceCaption: z
         .string()
         .min(1)
-        .describe("irodori-cpu --voice-caption に渡す声質の説明（日本語・誰の声かのみ記述）"),
+        .optional()
+        .describe("irodori-cpu --voice-caption に渡す声質の説明（日本語・誰の声かのみ記述。libraryCastId 指定時は省略可）"),
       defaultInstructions: z
         .string()
         .min(1)
+        .optional()
         .describe("サンプル音声生成時の基本口調（年齢・性別・役柄名は含めないこと）"),
       sampleText: z
         .string()
         .default("こんにちは。これから物語を読み上げます。")
         .describe("話者モデル抽出・ブラウザ試聴用のサンプル発話テキスト"),
+      seed: z
+        .number()
+        .int()
+        .min(0)
+        .optional()
+        .describe("声生成シード（省略時は自動生成して保存）"),
+      libraryCastId: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("再利用するキャストライブラリのID（指定時は新規TTS生成せずライブラリから適用）"),
+      libraryLinkMode: z
+        .enum(["link", "copy"])
+        .default("link")
+        .describe("キャストライブラリ適用時の参照方式（link=ライブラリ直参照 / copy=作品へ独立コピー）"),
     },
     async (args) => {
+      if (args.libraryCastId) {
+        if (!deps.pipeline) {
+          throw new Error("前処理パイプラインが初期化されていません。");
+        }
+        const existing = await deps.store.loadSpeakers(args.workKey);
+        const alreadyExists = existing.some((s) => s.id === args.speakerId);
+        let speaker: SpeakerProfile;
+        if (alreadyExists) {
+          await deps.store.updateSpeakerMetadata(args.workKey, args.speakerId, {
+            name: args.name,
+            aliases: args.aliases,
+            attributes: args.attributes,
+          });
+          const applied = await deps.pipeline.applyCastLibraryToSpeaker({
+            workKey: args.workKey,
+            speakerId: args.speakerId,
+            castId: args.libraryCastId,
+            mode: args.libraryLinkMode,
+          });
+          speaker = applied.speaker;
+        } else {
+          speaker = await deps.pipeline.createSpeakerFromCastLibrary({
+            workKey: args.workKey,
+            speakerId: args.speakerId,
+            name: args.name,
+            aliases: args.aliases,
+            attributes: args.attributes,
+            castId: args.libraryCastId,
+            mode: args.libraryLinkMode,
+          });
+        }
+        return jsonResult({
+          status: "ok",
+          speaker,
+          playerUrl: `${deps.playerBaseUrl}/?work=${args.workKey}`,
+        });
+      }
+
+      const voiceCaption = args.voiceCaption?.trim();
+      if (!voiceCaption) {
+        throw new Error("voiceCaption または libraryCastId のいずれかを指定してください。");
+      }
+      const defaultInstructions =
+        args.defaultInstructions?.trim() || "自然な抑揚と明瞭な発音で落ち着いて話す。";
+      const usedSeed =
+        typeof args.seed === "number" && Number.isInteger(args.seed) && args.seed >= 0
+          ? args.seed
+          : crypto.randomInt(1, 2147483647);
+
       await deps.llm?.unloadModel();
       const voiceDir = deps.store.getVoiceDir(args.workKey);
       const sampleWavPath = path.join(voiceDir, `${args.speakerId}_sample.wav`);
       const voiceGgufPath = path.join(voiceDir, `${args.speakerId}.voice.gguf`);
 
       await deps.tts.createVoiceFromCaption({
-        voiceCaption: args.voiceCaption,
-        defaultInstructions: args.defaultInstructions,
+        voiceCaption,
+        defaultInstructions,
         sampleText: args.sampleText,
+        seed: usedSeed,
         sampleWavPath,
         voiceGgufPath,
       });
@@ -359,8 +428,10 @@ export function createNovelMcpServer(deps: {
         name: args.name,
         aliases: args.aliases,
         attributes: args.attributes,
-        voiceCaption: args.voiceCaption,
-        defaultInstructions: args.defaultInstructions,
+        voiceCaption,
+        defaultInstructions,
+        voiceSeed: usedSeed,
+        sampleText: args.sampleText,
         voiceFile: voiceGgufPath,
         sampleAudioUrl: `/media/${args.workKey}/voices/${args.speakerId}_sample.wav`,
         updatedAt: new Date().toISOString(),
@@ -1061,6 +1132,19 @@ export function createNovelMcpServer(deps: {
         .boolean()
         .default(false)
         .describe("LLMが見つけた読み補正を自動で作品辞書(work)へ登録するか"),
+      useCastLibrary: z
+        .boolean()
+        .default(false)
+        .describe("キャスト設計時にキャストライブラリから合いそうなキャストを優先起用するか（同一作品内での重複起用は禁止）"),
+      narratorLibraryCastId: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("ナレーターへ固定起用するキャストライブラリID"),
+      libraryCastMode: z
+        .enum(["link", "copy"])
+        .default("link")
+        .describe("キャストライブラリ自動起用時の参照方式（既定: link）"),
     },
     async (args) => {
       if (!deps.pipeline || !deps.jobs) {
@@ -1088,6 +1172,9 @@ export function createNovelMcpServer(deps: {
             synthesizeAll: args.synthesizeAll,
             overwriteAudio: args.overwriteAudio,
             autoApproveWorkDict: args.autoApproveWorkDict,
+            useCastLibrary: args.useCastLibrary,
+            narratorLibraryCastId: args.narratorLibraryCastId,
+            libraryCastMode: args.libraryCastMode,
             signal,
             onProgress: report,
           }),
@@ -1180,6 +1267,205 @@ export function createNovelMcpServer(deps: {
         playerBaseUrl: deps.playerBaseUrl,
       });
       return jsonResult(exported);
+    },
+  );
+
+  // 15.6. キャストライブラリ一覧取得
+  server.tool(
+    "list_cast_library",
+    "別作品でも再利用できるよう明示登録された「キャストライブラリ」の一覧と各作品での利用状況を返す",
+    {},
+    async () => {
+      const [entries, usage] = await Promise.all([
+        deps.store.loadCastLibrary(),
+        deps.store.listCastLibraryUsage(),
+      ]);
+      return jsonResult({ count: entries.length, entries, usage });
+    },
+  );
+
+  // 15.7. キャストライブラリへの保存（既存話者から登録 または 単体新規生成）
+  server.tool(
+    "save_cast_library",
+    "再利用したいキャストをキャストライブラリへ保存する。workKey＋speakerIdを指定すると既存話者（または発展形バリアント）から保存し、voiceCaptionを指定すると単体で新規生成して登録する",
+    {
+      workKey: z.string().min(1).optional().describe("既存話者から保存する場合の作品キー"),
+      speakerId: z.string().min(1).optional().describe("既存話者から保存する場合の話者ID"),
+      variantId: z.string().min(1).optional().describe("発展形バリアントから保存する場合のバリアントID"),
+      castId: z
+        .string()
+        .regex(/^[a-zA-Z0-9_-]+$/)
+        .optional()
+        .describe("キャストライブラリID（省略時は自動採番）"),
+      name: z.string().min(1).optional().describe("ライブラリ上での表示名（例: 落ち着いた男性ナレーター）"),
+      tags: z.array(z.string().min(1)).optional().describe("検索・自動起用用タグ（例: [\"女性\", \"10代\", \"透明感\"]）"),
+      description: z.string().optional().describe("得意な役柄・メモ"),
+      overwrite: z.boolean().default(false).describe("既存castIdを上書きするか（話者からの保存時）"),
+      voiceCaption: z.string().min(1).optional().describe("単体新規生成する場合の声質描写"),
+      defaultInstructions: z.string().optional().describe("単体新規生成する場合の基本口調"),
+      sampleText: z.string().optional().describe("単体新規生成する場合の試聴用サンプル文"),
+      seed: z.number().int().min(0).optional().describe("単体新規生成する場合のシード値"),
+    },
+    async (args) => {
+      if (args.workKey && args.speakerId) {
+        const entry = await deps.store.saveSpeakerToCastLibrary({
+          workKey: args.workKey,
+          speakerId: args.speakerId,
+          variantId: args.variantId,
+          castId: args.castId,
+          name: args.name,
+          tags: args.tags,
+          description: args.description,
+          overwrite: args.overwrite,
+        });
+        return jsonResult({ status: "saved", entry });
+      }
+      if (!args.voiceCaption || !args.name) {
+        throw new Error(
+          "既存話者から保存する場合は workKey と speakerId を、単体新規作成する場合は name と voiceCaption を指定してください。",
+        );
+      }
+      if (!deps.pipeline) {
+        throw new Error("前処理パイプラインが初期化されていません。");
+      }
+      const entry = await deps.pipeline.createCastLibraryEntryWithVoice({
+        castId: args.castId,
+        name: args.name,
+        tags: args.tags,
+        description: args.description,
+        voiceCaption: args.voiceCaption,
+        defaultInstructions: args.defaultInstructions,
+        sampleText: args.sampleText,
+        seed: args.seed,
+      });
+      return jsonResult({ status: "created", entry });
+    },
+  );
+
+  // 15.8. キャストライブラリを作品の話者へ適用（link / copy）
+  server.tool(
+    "apply_cast_library",
+    "キャストライブラリの声モデルを作品内の既存話者（または発展形バリアント）へ適用する（link=ライブラリ直参照 / copy=作品へ独立コピー）",
+    {
+      workKey: z.string().min(1),
+      speakerId: z.string().min(1),
+      castId: z.string().min(1).describe("適用するキャストライブラリID"),
+      mode: z.enum(["link", "copy"]).default("link"),
+      variantId: z.string().min(1).optional(),
+      episodeId: z.string().min(1).optional(),
+      resynthesizeSegments: z
+        .boolean()
+        .default(true)
+        .describe("適用後、対象話者の生成済みフレーズを全話自動再合成するか"),
+    },
+    async (args) => {
+      if (!deps.pipeline) {
+        throw new Error("前処理パイプラインが初期化されていません。");
+      }
+      const applied = await deps.pipeline.applyCastLibraryToSpeaker({
+        workKey: args.workKey,
+        speakerId: args.speakerId,
+        variantId: args.variantId,
+        castId: args.castId,
+        mode: args.mode,
+      });
+      let resynth = null;
+      if (args.resynthesizeSegments && applied.appliedVoiceFile) {
+        resynth = await deps.pipeline.resynthesizeAffectedByVoiceFile({
+          workKey: args.workKey,
+          voiceFile: applied.appliedVoiceFile,
+          onlySpeakerId: args.speakerId,
+          onlyVariantId: args.variantId,
+          preferredEpisodeId: args.episodeId,
+        });
+      }
+      return jsonResult({
+        status: "applied",
+        speaker: applied.speaker,
+        resynth,
+      });
+    },
+  );
+
+  // 15.9. キャストライブラリの安全削除（リンク中作品は自動独立コピー化）
+  server.tool(
+    "delete_cast_library",
+    "キャストライブラリから指定キャストを削除する。リンク参照中の作品があれば作品側 voices/ へ自動コピーして独立化してから安全に削除する",
+    {
+      castId: z.string().min(1),
+    },
+    async ({ castId }) => {
+      const res = await deps.store.deleteCastLibraryEntry(castId);
+      return jsonResult(res);
+    },
+  );
+
+  // 15.10. キャストライブラリの単一JSONバンドル (.cast.json) エクスポート
+  server.tool(
+    "export_cast_library",
+    "キャストライブラリを単一JSONバンドル(.cast.json: メタデータ＋パラメタ＋.voice.gguf＋試聴音声)としてファイルへ書き出す",
+    {
+      castIds: z
+        .array(z.string().min(1))
+        .optional()
+        .describe("書き出すキャストID一覧（省略時はライブラリ全件）"),
+      outputPath: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("書き出し先ファイルパス（省略時は data/_cast_library/_exports/ 配下へ自動出力）"),
+    },
+    async ({ castIds, outputPath }) => {
+      const bundle = await deps.store.exportCastLibraryBundle(castIds);
+      const fileName =
+        castIds && castIds.length === 1
+          ? `${castIds[0]}.cast.json`
+          : `cast-library-${new Date().toISOString().slice(0, 10)}.cast.json`;
+      const targetPath = outputPath
+        ? path.resolve(outputPath)
+        : path.join(deps.store.getCastLibraryDir(), "_exports", fileName);
+      await fs.mkdir(path.dirname(targetPath), { recursive: true });
+      const jsonStr = JSON.stringify(bundle, null, 2);
+      await fs.writeFile(targetPath, jsonStr, "utf-8");
+      const downloadUrl =
+        castIds && castIds.length > 0
+          ? `${deps.playerBaseUrl}/api/cast-library/export?ids=${encodeURIComponent(castIds.join(","))}`
+          : `${deps.playerBaseUrl}/api/cast-library/export`;
+      return jsonResult({
+        status: "exported",
+        filePath: targetPath,
+        bytes: Buffer.byteLength(jsonStr, "utf-8"),
+        count: bundle.entries.length,
+        entryIds: bundle.entries.map((e) => e.id),
+        downloadUrl,
+      });
+    },
+  );
+
+  // 15.11. キャストライブラリの単一JSONバンドル (.cast.json) インポート
+  server.tool(
+    "import_cast_library",
+    "エクスポート済みの単一JSONバンドル(.cast.json)ファイルを読み込み、キャストライブラリへインポートする",
+    {
+      inputPath: z.string().min(1).describe("読み込む .cast.json ファイルパス"),
+      conflictMode: z
+        .enum(["rename", "overwrite", "skip"])
+        .default("rename")
+        .describe("既存IDと衝突した時の動作（rename=別ID自動採番 / overwrite=上書き / skip=スキップ）"),
+    },
+    async ({ inputPath, conflictMode }) => {
+      const raw = await fs.readFile(path.resolve(inputPath), "utf-8");
+      const parsed = JSON.parse(raw);
+      const res = await deps.store.importCastLibraryBundle(parsed, { conflictMode });
+      return jsonResult({
+        status: "imported",
+        importedCount: res.imported.length,
+        overwrittenCount: res.overwritten.length,
+        skippedCount: res.skipped.length,
+        imported: res.imported,
+        overwritten: res.overwritten,
+        skipped: res.skipped,
+      });
     },
   );
 

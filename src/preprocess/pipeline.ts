@@ -10,6 +10,8 @@ import type { WorkStore } from "../store.js";
 import type { IrodoriClient } from "../tts/irodori.js";
 import type {
   AnnotationMode,
+  CastLibraryEntry,
+  CastLibraryLinkMode,
   EpisodeFetchStatus,
   JobPhase,
   NormalizedWork,
@@ -62,6 +64,12 @@ export interface PrepareWorkflowParams extends PreprocessModelOptions {
   overwriteAudio?: boolean;
   chunkSize?: number;
   autoApproveWorkDict?: boolean;
+  /** 下ごしらえ時にキャストライブラリから合いそうなキャストを優先起用する */
+  useCastLibrary?: boolean;
+  /** ナレーターに固定起用するキャストライブラリID */
+  narratorLibraryCastId?: string;
+  /** キャストライブラリから自動起用する際の参照方式（既定: link） */
+  libraryCastMode?: CastLibraryLinkMode;
   signal?: AbortSignal;
   onProgress?: ProgressReporter;
 }
@@ -432,21 +440,97 @@ export class NovelPreprocessPipeline {
     };
   }
 
+  private async copyCastLibraryFilesToWorkVoice(params: {
+    workKey: string;
+    fileBase: string;
+    entry: CastLibraryEntry;
+  }): Promise<{ voiceFile: string; sampleAudioUrl: string }> {
+    const voiceDir = this.deps.store.getVoiceDir(params.workKey);
+    await fs.mkdir(voiceDir, { recursive: true });
+    const destVoicePath = path.join(voiceDir, `${params.fileBase}.voice.gguf`);
+    await fs.copyFile(params.entry.voiceFile, destVoicePath);
+
+    let sampleAudioUrl = params.entry.sampleAudioUrl;
+    const srcSamplePath = this.deps.store.resolveMediaUrlToPath(
+      params.entry.sampleAudioUrl,
+    );
+    if (srcSamplePath) {
+      const ext = path.extname(srcSamplePath) || ".opus";
+      const destSamplePath = path.join(voiceDir, `${params.fileBase}_sample${ext}`);
+      try {
+        await fs.copyFile(srcSamplePath, destSamplePath);
+        sampleAudioUrl = `/media/${params.workKey}/voices/${params.fileBase}_sample${ext}`;
+      } catch {
+        // サンプル欠損時はライブラリURLをフォールバック維持
+      }
+    }
+    return { voiceFile: destVoicePath, sampleAudioUrl };
+  }
+
   /**
    * 設計された新規話者配列に対して irodori-cpu でサンプル音声と .voice.gguf を生成し登録する。
+   * matchedLibraryCastId がある話者はキャストライブラリから直接起用（link/copy）する。
    */
   async materializeSpeakers(params: {
     workKey: string;
     designed: DesignedSpeaker[];
+    libraryCastMode?: CastLibraryLinkMode;
     signal?: AbortSignal;
     onProgress?: ProgressReporter;
   }): Promise<SpeakerProfile[]> {
     const voiceDir = this.deps.store.getVoiceDir(params.workKey);
     const created: SpeakerProfile[] = [];
+    const linkMode: CastLibraryLinkMode = params.libraryCastMode ?? "link";
 
     for (let i = 0; i < params.designed.length; i++) {
       throwIfAborted(params.signal);
       const sp = params.designed[i];
+
+      if (sp.matchedLibraryCastId) {
+        const libEntry = await this.deps.store.getCastLibraryEntry(
+          sp.matchedLibraryCastId,
+        );
+        if (libEntry) {
+          params.onProgress?.({
+            phase: "cast",
+            message: `キャストライブラリ適用 (${i + 1}/${params.designed.length}): ${sp.name} ← ${libEntry.name} (${linkMode === "link" ? "リンク" : "コピー"})`,
+            completed: i,
+            total: params.designed.length,
+          });
+
+          let voiceFile = libEntry.voiceFile;
+          let sampleAudioUrl = libEntry.sampleAudioUrl;
+          if (linkMode === "copy") {
+            const copied = await this.copyCastLibraryFilesToWorkVoice({
+              workKey: params.workKey,
+              fileBase: sp.speakerId,
+              entry: libEntry,
+            });
+            voiceFile = copied.voiceFile;
+            sampleAudioUrl = copied.sampleAudioUrl;
+          }
+
+          const profile: SpeakerProfile = {
+            id: sp.speakerId,
+            name: sp.name,
+            aliases: sp.aliases,
+            attributes: sp.attributes,
+            voiceCaption: libEntry.voiceCaption,
+            defaultInstructions: libEntry.defaultInstructions,
+            voiceSeed: libEntry.seed,
+            sampleText: libEntry.sampleText ?? sp.sampleText,
+            voiceFile,
+            sampleAudioUrl,
+            libraryCastId: libEntry.id,
+            libraryLinkMode: linkMode,
+            updatedAt: new Date().toISOString(),
+          };
+          await this.deps.store.upsertSpeaker(params.workKey, profile);
+          created.push(profile);
+          continue;
+        }
+      }
+
       params.onProgress?.({
         phase: "cast",
         message: `声モデル生成中 (${i + 1}/${params.designed.length}): ${sp.name}`,
@@ -456,11 +540,13 @@ export class NovelPreprocessPipeline {
 
       const sampleWavPath = path.join(voiceDir, `${sp.speakerId}_sample.wav`);
       const voiceGgufPath = path.join(voiceDir, `${sp.speakerId}.voice.gguf`);
+      const seed = crypto.randomInt(1, 2147483647);
 
       await this.deps.tts.createVoiceFromCaption({
         voiceCaption: sp.voiceCaption,
         defaultInstructions: sp.defaultInstructions,
         sampleText: sp.sampleText,
+        seed,
         sampleWavPath,
         voiceGgufPath,
       });
@@ -472,6 +558,8 @@ export class NovelPreprocessPipeline {
         attributes: sp.attributes,
         voiceCaption: sp.voiceCaption,
         defaultInstructions: sp.defaultInstructions,
+        voiceSeed: seed,
+        sampleText: sp.sampleText,
         voiceFile: voiceGgufPath,
         sampleAudioUrl: `/media/${params.workKey}/voices/${sp.speakerId}_sample.wav`,
         updatedAt: new Date().toISOString(),
@@ -485,7 +573,7 @@ export class NovelPreprocessPipeline {
 
   /**
    * 既存話者に多面性(persona)または発展形(evolution)バリアントを登録する。
-   * evolution で voiceCaption が指定された場合は専用の .voice.gguf を生成する。
+   * evolution で voiceCaption が指定された場合は専用の .voice.gguf を生成する（ライブラリリンクは自動独立化）。
    */
   async upsertSpeakerVariantWithVoice(params: {
     workKey: string;
@@ -499,6 +587,7 @@ export class NovelPreprocessPipeline {
     voiceCaption?: string;
     defaultInstructions?: string;
     sampleText?: string;
+    seed?: number;
     signal?: AbortSignal;
     onProgress?: ProgressReporter;
   }): Promise<SpeakerProfile> {
@@ -509,8 +598,14 @@ export class NovelPreprocessPipeline {
       throw new Error(`話者 "${params.speakerId}" が見つかりません。`);
     }
 
+    const prev = base.variants?.find((v) => v.id === params.variantId);
     let voiceFile: string | undefined;
     let sampleAudioUrl: string | undefined;
+    let voiceSeed: number | undefined;
+    let defaultInstructions: string | undefined;
+    let sampleText: string | undefined;
+    let libraryCastId: string | undefined;
+    let libraryLinkMode: CastLibraryLinkMode | undefined;
     const voiceCaption = params.voiceCaption?.trim() || undefined;
 
     if (params.kind === "evolution" && voiceCaption) {
@@ -528,19 +623,32 @@ export class NovelPreprocessPipeline {
       const fileBase = `${params.speakerId}__${params.variantId}`;
       const sampleWavPath = path.join(voiceDir, `${fileBase}_sample.wav`);
       const voiceGgufPath = path.join(voiceDir, `${fileBase}.voice.gguf`);
+      const usedSeed =
+        typeof params.seed === "number" && Number.isInteger(params.seed) && params.seed >= 0
+          ? params.seed
+          : crypto.randomInt(1, 2147483647);
+      const usedInstructions =
+        params.defaultInstructions?.trim() || "自然な抑揚と明瞭な発音で話す。";
+      const usedSampleText =
+        params.sampleText?.trim() || `こんにちは、${base.name}です。`;
 
       await this.deps.tts.createVoiceFromCaption({
         voiceCaption,
-        defaultInstructions:
-          params.defaultInstructions?.trim() || "自然な抑揚と明瞭な発音で話す。",
-        sampleText:
-          params.sampleText?.trim() || `こんにちは、${base.name}です。`,
+        defaultInstructions: usedInstructions,
+        sampleText: usedSampleText,
+        seed: usedSeed,
         sampleWavPath,
         voiceGgufPath,
       });
 
       voiceFile = voiceGgufPath;
       sampleAudioUrl = `/media/${params.workKey}/voices/${fileBase}_sample.wav`;
+      voiceSeed = usedSeed;
+      defaultInstructions = usedInstructions;
+      sampleText = usedSampleText;
+      // 作品側で再生成した場合は自動的に独立化（リンク解除）
+      libraryCastId = undefined;
+      libraryLinkMode = undefined;
 
       params.onProgress?.({
         phase: "speaker_regenerate",
@@ -549,9 +657,13 @@ export class NovelPreprocessPipeline {
         total: 1,
       });
     } else if (params.kind === "evolution") {
-      const prev = base.variants?.find((v) => v.id === params.variantId);
       voiceFile = prev?.voiceFile;
       sampleAudioUrl = prev?.sampleAudioUrl;
+      voiceSeed = prev?.voiceSeed;
+      defaultInstructions = prev?.defaultInstructions;
+      sampleText = prev?.sampleText;
+      libraryCastId = prev?.libraryCastId;
+      libraryLinkMode = prev?.libraryLinkMode;
     }
 
     const variant: SpeakerVariant = {
@@ -562,8 +674,13 @@ export class NovelPreprocessPipeline {
       attributes: params.attributes,
       defaultDirection: params.defaultDirection,
       voiceCaption: params.kind === "evolution" ? voiceCaption : undefined,
+      defaultInstructions: params.kind === "evolution" ? defaultInstructions : undefined,
+      voiceSeed: params.kind === "evolution" ? voiceSeed : undefined,
+      sampleText: params.kind === "evolution" ? sampleText : undefined,
       voiceFile: params.kind === "evolution" ? voiceFile : undefined,
       sampleAudioUrl: params.kind === "evolution" ? sampleAudioUrl : undefined,
+      libraryCastId: params.kind === "evolution" ? libraryCastId : undefined,
+      libraryLinkMode: params.kind === "evolution" ? libraryLinkMode : undefined,
       updatedAt: new Date().toISOString(),
     };
 
@@ -576,6 +693,7 @@ export class NovelPreprocessPipeline {
 
   /**
    * 登録済み話者の声質設定を更新してサンプル音声・.voice.gguf を再生成する。
+   * キャストライブラリにリンク中だった場合は自動的に独立（リンク解除）する。
    */
   async regenerateSpeaker(params: {
     workKey: string;
@@ -585,6 +703,7 @@ export class NovelPreprocessPipeline {
     voiceCaption?: string;
     defaultInstructions?: string;
     sampleText?: string;
+    seed?: number;
     signal?: AbortSignal;
     onProgress?: ProgressReporter;
   }): Promise<SpeakerProfile> {
@@ -607,6 +726,10 @@ export class NovelPreprocessPipeline {
     const sampleText =
       params.sampleText?.trim() ||
       `こんにちは、${nextName}です。これから物語を読み上げます。`;
+    const usedSeed =
+      typeof params.seed === "number" && Number.isInteger(params.seed) && params.seed >= 0
+        ? params.seed
+        : crypto.randomInt(1, 2147483647);
 
     params.onProgress?.({
       phase: "speaker_regenerate",
@@ -623,6 +746,7 @@ export class NovelPreprocessPipeline {
       voiceCaption: nextVoiceCaption,
       defaultInstructions: nextDefaultInstructions,
       sampleText,
+      seed: usedSeed,
       sampleWavPath,
       voiceGgufPath,
     });
@@ -633,8 +757,13 @@ export class NovelPreprocessPipeline {
       attributes: nextAttributes,
       voiceCaption: nextVoiceCaption,
       defaultInstructions: nextDefaultInstructions,
+      voiceSeed: usedSeed,
+      sampleText,
       voiceFile: voiceGgufPath,
       sampleAudioUrl: `/media/${params.workKey}/voices/${current.id}_sample.wav`,
+      // 作品側で再生成した場合は自動的に独立化（他作品・ライブラリへ影響させない）
+      libraryCastId: undefined,
+      libraryLinkMode: undefined,
       updatedAt: new Date().toISOString(),
     };
     await this.deps.store.upsertSpeaker(params.workKey, updated);
@@ -650,6 +779,556 @@ export class NovelPreprocessPipeline {
   }
 
   /**
+   * 作品内の既存話者（または発展形バリアント）へキャストライブラリを適用（link または copy）する。
+   */
+  async applyCastLibraryToSpeaker(params: {
+    workKey: string;
+    speakerId: string;
+    variantId?: string;
+    castId: string;
+    mode: CastLibraryLinkMode;
+  }): Promise<{
+    speaker: SpeakerProfile;
+    appliedVoiceFile: string;
+    previousVoiceFile?: string;
+  }> {
+    const entry = await this.deps.store.getCastLibraryEntry(params.castId);
+    if (!entry) {
+      throw new Error(`キャストライブラリ "${params.castId}" が見つかりません。`);
+    }
+    try {
+      await fs.access(entry.voiceFile);
+    } catch {
+      throw new Error(`キャストライブラリの声モデルが見つかりません: ${entry.voiceFile}`);
+    }
+
+    const speakers = await this.deps.store.loadSpeakers(params.workKey);
+    const current = speakers.find((s) => s.id === params.speakerId);
+    if (!current) {
+      throw new Error(`話者 "${params.speakerId}" が見つかりません。`);
+    }
+
+    if (params.variantId) {
+      const prevVar = (current.variants ?? []).find((v) => v.id === params.variantId);
+      if (!prevVar) {
+        throw new Error(`バリアント "${params.variantId}" が見つかりません。`);
+      }
+      const previousVoiceFile = prevVar.voiceFile;
+      let voiceFile = entry.voiceFile;
+      let sampleAudioUrl = entry.sampleAudioUrl;
+      if (params.mode === "copy") {
+        const copied = await this.copyCastLibraryFilesToWorkVoice({
+          workKey: params.workKey,
+          fileBase: `${current.id}__${prevVar.id}`,
+          entry,
+        });
+        voiceFile = copied.voiceFile;
+        sampleAudioUrl = copied.sampleAudioUrl;
+      }
+
+      const updatedVariant: SpeakerVariant = {
+        ...prevVar,
+        kind: "evolution",
+        voiceCaption: entry.voiceCaption,
+        defaultInstructions: entry.defaultInstructions,
+        voiceSeed: entry.seed,
+        sampleText: entry.sampleText,
+        voiceFile,
+        sampleAudioUrl,
+        libraryCastId: entry.id,
+        libraryLinkMode: params.mode,
+        updatedAt: new Date().toISOString(),
+      };
+      const updatedSpeaker = await this.deps.store.upsertSpeakerVariant(
+        params.workKey,
+        current.id,
+        updatedVariant,
+      );
+      return {
+        speaker: updatedSpeaker,
+        appliedVoiceFile: voiceFile,
+        previousVoiceFile,
+      };
+    }
+
+    const previousVoiceFile = current.voiceFile;
+    let voiceFile = entry.voiceFile;
+    let sampleAudioUrl = entry.sampleAudioUrl;
+    if (params.mode === "copy") {
+      const copied = await this.copyCastLibraryFilesToWorkVoice({
+        workKey: params.workKey,
+        fileBase: current.id,
+        entry,
+      });
+      voiceFile = copied.voiceFile;
+      sampleAudioUrl = copied.sampleAudioUrl;
+    }
+
+    const updated: SpeakerProfile = {
+      ...current,
+      voiceCaption: entry.voiceCaption,
+      defaultInstructions: entry.defaultInstructions,
+      voiceSeed: entry.seed,
+      sampleText: entry.sampleText,
+      voiceFile,
+      sampleAudioUrl,
+      libraryCastId: entry.id,
+      libraryLinkMode: params.mode,
+      updatedAt: new Date().toISOString(),
+    };
+    await this.deps.store.upsertSpeaker(params.workKey, updated);
+    return {
+      speaker: updated,
+      appliedVoiceFile: voiceFile,
+      previousVoiceFile,
+    };
+  }
+
+  /**
+   * キャストライブラリから作品へ新規話者を即時登録する（TTS再生成不要）。
+   */
+  async createSpeakerFromCastLibrary(params: {
+    workKey: string;
+    speakerId?: string;
+    name: string;
+    aliases?: string[];
+    attributes: string;
+    castId: string;
+    mode: CastLibraryLinkMode;
+  }): Promise<SpeakerProfile> {
+    const entry = await this.deps.store.getCastLibraryEntry(params.castId);
+    if (!entry) {
+      throw new Error(`キャストライブラリ "${params.castId}" が見つかりません。`);
+    }
+    try {
+      await fs.access(entry.voiceFile);
+    } catch {
+      throw new Error(`キャストライブラリの声モデルが見つかりません: ${entry.voiceFile}`);
+    }
+
+    const existing = await this.deps.store.loadSpeakers(params.workKey);
+    const usedIds = new Set(existing.map((s) => s.id));
+    let speakerId = params.speakerId?.trim().toLowerCase() || "";
+    if (speakerId) {
+      if (!/^[a-z0-9_-]+$/.test(speakerId)) {
+        throw new Error("speakerId は半角英小文字・数字・_・- のみ指定できます。");
+      }
+      if (usedIds.has(speakerId)) {
+        throw new Error(`speakerId "${speakerId}" は既に登録されています。`);
+      }
+    } else {
+      let idx = existing.length + 1;
+      do {
+        speakerId = `char_${idx++}`;
+      } while (usedIds.has(speakerId));
+    }
+
+    let voiceFile = entry.voiceFile;
+    let sampleAudioUrl = entry.sampleAudioUrl;
+    if (params.mode === "copy") {
+      const copied = await this.copyCastLibraryFilesToWorkVoice({
+        workKey: params.workKey,
+        fileBase: speakerId,
+        entry,
+      });
+      voiceFile = copied.voiceFile;
+      sampleAudioUrl = copied.sampleAudioUrl;
+    }
+
+    const profile: SpeakerProfile = {
+      id: speakerId,
+      name: params.name.trim(),
+      aliases: params.aliases?.map((a) => a.trim()).filter(Boolean),
+      attributes: params.attributes.trim(),
+      voiceCaption: entry.voiceCaption,
+      defaultInstructions: entry.defaultInstructions,
+      voiceSeed: entry.seed,
+      sampleText: entry.sampleText,
+      voiceFile,
+      sampleAudioUrl,
+      libraryCastId: entry.id,
+      libraryLinkMode: params.mode,
+      updatedAt: new Date().toISOString(),
+    };
+    await this.deps.store.upsertSpeaker(params.workKey, profile);
+    return profile;
+  }
+
+  /**
+   * リンク参照中の話者（または発展形バリアント）を作品ローカルのコピーへ独立化する。
+   */
+  async detachSpeakerFromCastLibrary(params: {
+    workKey: string;
+    speakerId: string;
+    variantId?: string;
+  }): Promise<SpeakerProfile> {
+    const speakers = await this.deps.store.loadSpeakers(params.workKey);
+    const current = speakers.find((s) => s.id === params.speakerId);
+    if (!current) {
+      throw new Error(`話者 "${params.speakerId}" が見つかりません。`);
+    }
+
+    const copyVoiceLocally = async (
+      srcVoice: string,
+      srcSampleUrl: string | undefined,
+      fileBase: string,
+    ) => {
+      const voiceDir = this.deps.store.getVoiceDir(params.workKey);
+      await fs.mkdir(voiceDir, { recursive: true });
+      const destVoice = path.join(voiceDir, `${fileBase}.voice.gguf`);
+      if (path.resolve(srcVoice) !== path.resolve(destVoice)) {
+        await fs.copyFile(srcVoice, destVoice);
+      }
+      let nextSampleUrl = srcSampleUrl ?? `/media/${params.workKey}/voices/${fileBase}_sample.opus`;
+      const srcSamplePath = this.deps.store.resolveMediaUrlToPath(srcSampleUrl);
+      if (srcSamplePath) {
+        const ext = path.extname(srcSamplePath) || ".opus";
+        const destSample = path.join(voiceDir, `${fileBase}_sample${ext}`);
+        try {
+          if (path.resolve(srcSamplePath) !== path.resolve(destSample)) {
+            await fs.copyFile(srcSamplePath, destSample);
+          }
+          nextSampleUrl = `/media/${params.workKey}/voices/${fileBase}_sample${ext}`;
+        } catch {
+          // ignore
+        }
+      }
+      return { voiceFile: destVoice, sampleAudioUrl: nextSampleUrl };
+    };
+
+    if (params.variantId) {
+      const prevVar = (current.variants ?? []).find((v) => v.id === params.variantId);
+      if (!prevVar) {
+        throw new Error(`バリアント "${params.variantId}" が見つかりません。`);
+      }
+      if (prevVar.kind === "evolution" && prevVar.voiceFile) {
+        const copied = await copyVoiceLocally(
+          prevVar.voiceFile,
+          prevVar.sampleAudioUrl,
+          `${current.id}__${prevVar.id}`,
+        );
+        return this.deps.store.upsertSpeakerVariant(params.workKey, current.id, {
+          ...prevVar,
+          voiceFile: copied.voiceFile,
+          sampleAudioUrl: copied.sampleAudioUrl,
+          libraryLinkMode: prevVar.libraryCastId ? "copy" : undefined,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+      return current;
+    }
+
+    const copied = await copyVoiceLocally(
+      current.voiceFile,
+      current.sampleAudioUrl,
+      current.id,
+    );
+    const updated: SpeakerProfile = {
+      ...current,
+      voiceFile: copied.voiceFile,
+      sampleAudioUrl: copied.sampleAudioUrl,
+      libraryLinkMode: current.libraryCastId ? "copy" : undefined,
+      updatedAt: new Date().toISOString(),
+    };
+    await this.deps.store.upsertSpeaker(params.workKey, updated);
+    return updated;
+  }
+
+  /**
+   * キャストライブラリへ単体で新規キャストを生成して登録する。
+   */
+  async createCastLibraryEntryWithVoice(params: {
+    castId?: string;
+    name: string;
+    tags?: string[];
+    description?: string;
+    voiceCaption: string;
+    defaultInstructions?: string;
+    sampleText?: string;
+    seed?: number;
+    signal?: AbortSignal;
+    onProgress?: ProgressReporter;
+  }): Promise<CastLibraryEntry> {
+    throwIfAborted(params.signal);
+    await this.deps.llm.unloadModel();
+    throwIfAborted(params.signal);
+
+    const existing = await this.deps.store.loadCastLibrary();
+    const usedIds = new Set(existing.map((e) => e.id));
+    let castId = params.castId?.trim() || "";
+    if (castId) {
+      if (!/^[a-zA-Z0-9_-]+$/.test(castId)) {
+        throw new Error("castId は半角英数字・_・- のみ指定できます。");
+      }
+      if (usedIds.has(castId)) {
+        throw new Error(`キャストライブラリID "${castId}" は既に存在します。`);
+      }
+    } else {
+      let idx = existing.length + 1;
+      do {
+        castId = `cast_${idx++}`;
+      } while (usedIds.has(castId));
+    }
+
+    const libDir = this.deps.store.getCastLibraryDir();
+    await fs.mkdir(libDir, { recursive: true });
+    const voiceGgufPath = this.deps.store.getCastLibraryVoicePath(castId);
+    const tmpWavPath = path.join(libDir, `${castId}_sample.wav`);
+    const opusPath = path.join(libDir, `${castId}_sample.opus`);
+    const usedSeed =
+      typeof params.seed === "number" && Number.isInteger(params.seed) && params.seed >= 0
+        ? params.seed
+        : crypto.randomInt(1, 2147483647);
+    const defaultInstructions =
+      params.defaultInstructions?.trim() || "自然な抑揚と明瞭な発音で落ち着いて話す。";
+    const sampleText =
+      params.sampleText?.trim() ||
+      `こんにちは、${params.name.trim()}です。これから物語を読み上げます。`;
+
+    params.onProgress?.({
+      phase: "speaker_regenerate",
+      message: `キャストライブラリ新規生成中: ${params.name.trim()}`,
+      completed: 0,
+      total: 1,
+    });
+
+    await this.deps.tts.createVoiceFromCaption({
+      voiceCaption: params.voiceCaption.trim(),
+      defaultInstructions,
+      sampleText,
+      seed: usedSeed,
+      sampleWavPath: tmpWavPath,
+      voiceGgufPath,
+    });
+
+    const sampleExt = await finalizeSegmentAudioAsOpus({
+      wavPath: tmpWavPath,
+      opusPath,
+    });
+
+    const now = new Date().toISOString();
+    const entry: CastLibraryEntry = {
+      id: castId,
+      name: params.name.trim(),
+      tags: params.tags,
+      description: params.description?.trim() || undefined,
+      voiceCaption: params.voiceCaption.trim(),
+      defaultInstructions,
+      seed: usedSeed,
+      sampleText,
+      voiceFile: voiceGgufPath,
+      sampleAudioUrl: `/media/_cast_library/${castId}_sample.${sampleExt}`,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await this.deps.store.upsertCastLibraryEntry(entry);
+
+    params.onProgress?.({
+      phase: "speaker_regenerate",
+      message: `キャストライブラリ登録完了: ${entry.name}`,
+      completed: 1,
+      total: 1,
+    });
+
+    return entry;
+  }
+
+  /**
+   * 既存キャストライブラリエントリの声モデルを再生成する（リンク中作品の既存音声は自動一括再合成しない）。
+   */
+  async regenerateCastLibraryEntry(params: {
+    castId: string;
+    name?: string;
+    tags?: string[];
+    description?: string;
+    voiceCaption?: string;
+    defaultInstructions?: string;
+    sampleText?: string;
+    seed?: number;
+    signal?: AbortSignal;
+    onProgress?: ProgressReporter;
+  }): Promise<CastLibraryEntry> {
+    throwIfAborted(params.signal);
+    const current = await this.deps.store.getCastLibraryEntry(params.castId);
+    if (!current) {
+      throw new Error(`キャストライブラリ "${params.castId}" が見つかりません。`);
+    }
+
+    await this.deps.llm.unloadModel();
+    throwIfAborted(params.signal);
+
+    const nextName = params.name?.trim() || current.name;
+    const nextVoiceCaption = params.voiceCaption?.trim() || current.voiceCaption;
+    const nextInstructions =
+      params.defaultInstructions?.trim() || current.defaultInstructions;
+    const nextSampleText =
+      params.sampleText?.trim() ||
+      current.sampleText ||
+      `こんにちは、${nextName}です。これから物語を読み上げます。`;
+    const usedSeed =
+      typeof params.seed === "number" && Number.isInteger(params.seed) && params.seed >= 0
+        ? params.seed
+        : crypto.randomInt(1, 2147483647);
+
+    params.onProgress?.({
+      phase: "speaker_regenerate",
+      message: `キャストライブラリ声モデル再生成中: ${nextName}`,
+      completed: 0,
+      total: 1,
+    });
+
+    const libDir = this.deps.store.getCastLibraryDir();
+    await fs.mkdir(libDir, { recursive: true });
+    const voiceGgufPath = this.deps.store.getCastLibraryVoicePath(current.id);
+    const tmpWavPath = path.join(libDir, `${current.id}_sample.wav`);
+    const opusPath = path.join(libDir, `${current.id}_sample.opus`);
+
+    await this.deps.tts.createVoiceFromCaption({
+      voiceCaption: nextVoiceCaption,
+      defaultInstructions: nextInstructions,
+      sampleText: nextSampleText,
+      seed: usedSeed,
+      sampleWavPath: tmpWavPath,
+      voiceGgufPath,
+    });
+
+    const sampleExt = await finalizeSegmentAudioAsOpus({
+      wavPath: tmpWavPath,
+      opusPath,
+    });
+
+    const updated: CastLibraryEntry = {
+      ...current,
+      name: nextName,
+      tags: params.tags !== undefined ? params.tags : current.tags,
+      description:
+        params.description !== undefined ? params.description : current.description,
+      voiceCaption: nextVoiceCaption,
+      defaultInstructions: nextInstructions,
+      seed: usedSeed,
+      sampleText: nextSampleText,
+      voiceFile: voiceGgufPath,
+      sampleAudioUrl: `/media/_cast_library/${current.id}_sample.${sampleExt}`,
+      updatedAt: new Date().toISOString(),
+    };
+    await this.deps.store.upsertCastLibraryEntry(updated);
+
+    params.onProgress?.({
+      phase: "speaker_regenerate",
+      message: `キャストライブラリ再生成完了: ${nextName}`,
+      completed: 1,
+      total: 1,
+    });
+
+    return updated;
+  }
+
+  /**
+   * 聴き比べ候補からキャストライブラリエントリを新規作成または更新する。
+   */
+  async adoptCastLibraryCandidate(params: {
+    batchId: string;
+    candidateId: string;
+    createNew?: boolean;
+    castId?: string;
+    name?: string;
+    tags?: string[];
+    description?: string;
+    voiceCaption?: string;
+    defaultInstructions?: string;
+  }): Promise<CastLibraryEntry> {
+    const batch = await this.loadVoiceCandidateBatch("_cast_library", params.batchId);
+    if (!batch) {
+      throw new Error(`声候補バッチ "${params.batchId}" が見つかりません。`);
+    }
+    const chosen = batch.candidates.find((c) => c.id === params.candidateId);
+    if (!chosen) {
+      throw new Error(`声候補 "${params.candidateId}" が見つかりません。`);
+    }
+
+    const existingList = await this.deps.store.loadCastLibrary();
+    const usedIds = new Set(existingList.map((e) => e.id));
+    let castId = (params.castId ?? batch.speakerId ?? "").trim();
+    const existing = castId ? existingList.find((e) => e.id === castId) : undefined;
+
+    if (params.createNew) {
+      if (!castId) {
+        let idx = existingList.length + 1;
+        do {
+          castId = `cast_${idx++}`;
+        } while (usedIds.has(castId));
+      } else {
+        if (!/^[a-zA-Z0-9_-]+$/.test(castId)) {
+          throw new Error("castId は半角英数字・_・- のみ指定できます。");
+        }
+        if (usedIds.has(castId)) {
+          throw new Error(`キャストライブラリID "${castId}" は既に存在します。`);
+        }
+      }
+      if (!params.name?.trim()) {
+        throw new Error("新規キャスト登録には表示名が必要です。");
+      }
+    } else if (!existing) {
+      throw new Error(`更新対象のキャストライブラリ "${castId}" が見つかりません。`);
+    }
+
+    const libDir = this.deps.store.getCastLibraryDir();
+    await fs.mkdir(libDir, { recursive: true });
+    const tmpWavPath = path.join(libDir, `${castId}_sample.wav`);
+    const opusPath = path.join(libDir, `${castId}_sample.opus`);
+    const voiceGgufPath = this.deps.store.getCastLibraryVoicePath(castId);
+
+    await fs.copyFile(chosen.filePath, tmpWavPath);
+    await this.deps.tts.convertSampleWavToVoiceGguf({
+      sampleWavPath: tmpWavPath,
+      voiceGgufPath,
+    });
+    const sampleExt = await finalizeSegmentAudioAsOpus({
+      wavPath: tmpWavPath,
+      opusPath,
+    });
+
+    const now = new Date().toISOString();
+    const entry: CastLibraryEntry = existing
+      ? {
+          ...existing,
+          name: params.name?.trim() || existing.name,
+          tags: params.tags !== undefined ? params.tags : existing.tags,
+          description:
+            params.description !== undefined ? params.description : existing.description,
+          voiceCaption:
+            params.voiceCaption?.trim() || batch.voiceCaption || existing.voiceCaption,
+          defaultInstructions:
+            params.defaultInstructions?.trim() ||
+            batch.defaultInstructions ||
+            existing.defaultInstructions,
+          seed: chosen.seed,
+          sampleText: batch.sampleText,
+          voiceFile: voiceGgufPath,
+          sampleAudioUrl: `/media/_cast_library/${castId}_sample.${sampleExt}`,
+          updatedAt: now,
+        }
+      : {
+          id: castId,
+          name: params.name!.trim(),
+          tags: params.tags,
+          description: params.description?.trim() || undefined,
+          voiceCaption: params.voiceCaption?.trim() || batch.voiceCaption,
+          defaultInstructions:
+            params.defaultInstructions?.trim() || batch.defaultInstructions,
+          seed: chosen.seed,
+          sampleText: batch.sampleText,
+          voiceFile: voiceGgufPath,
+          sampleAudioUrl: `/media/_cast_library/${castId}_sample.${sampleExt}`,
+          createdAt: now,
+          updatedAt: now,
+        };
+
+    await this.deps.store.upsertCastLibraryEntry(entry);
+    return entry;
+  }
+
+  /**
    * 指定した .voice.gguf を使っている全エピソードの生成済みセグメントを検出し、
    * 古い音声を無効化したうえで新しい声モデルで一括再合成する。
    * preferredEpisodeId が指定された場合はそのエピソードを最優先で再合成する。
@@ -657,6 +1336,8 @@ export class NovelPreprocessPipeline {
   async resynthesizeAffectedByVoiceFile(params: {
     workKey: string;
     voiceFile: string;
+    onlySpeakerId?: string;
+    onlyVariantId?: string;
     preferredEpisodeId?: string;
     signal?: AbortSignal;
     onProgress?: ProgressReporter;
@@ -705,7 +1386,15 @@ export class NovelPreprocessPipeline {
             speakers,
             episodeCast,
           });
-          if (path.resolve(resolved.voiceFile) === targetVoiceAbs) {
+          const voiceMatches = path.resolve(resolved.voiceFile) === targetVoiceAbs;
+          const speakerMatches = params.onlySpeakerId
+            ? resolved.baseSpeaker.id === params.onlySpeakerId ||
+              resolved.canonicalSpeaker.id === params.onlySpeakerId
+            : true;
+          const variantMatches = params.onlyVariantId
+            ? resolved.activeVariant?.id === params.onlyVariantId
+            : true;
+          if (voiceMatches && speakerMatches && variantMatches) {
             seg.audioUrl = undefined;
             seg.synthesizedSig = undefined;
             affectedIds.push(seg.id);
@@ -763,6 +1452,9 @@ export class NovelPreprocessPipeline {
   }
 
   private getCandidatesRootDir(workKey: string): string {
+    if (workKey === "_cast_library") {
+      return path.join(this.deps.store.getCastLibraryDir(), "_candidates");
+    }
     return path.join(this.deps.store.getVoiceDir(workKey), "_candidates");
   }
 
@@ -896,10 +1588,14 @@ export class NovelPreprocessPipeline {
         outputWavPath: wavPath,
       });
 
+      const audioUrl =
+        params.workKey === "_cast_library"
+          ? `/media/_cast_library/_candidates/${batchId}/${wavName}`
+          : `/media/${params.workKey}/voices/_candidates/${batchId}/${wavName}`;
       batch.candidates.push({
         id: candId,
         seed,
-        audioUrl: `/media/${params.workKey}/voices/_candidates/${batchId}/${wavName}`,
+        audioUrl,
         filePath: wavPath,
       });
       await fs.writeFile(metaPath, JSON.stringify(batch, null, 2), "utf-8");
@@ -987,8 +1683,17 @@ export class NovelPreprocessPipeline {
         attributes: params.attributes?.trim() || prevVar.attributes,
         voiceCaption:
           params.voiceCaption?.trim() || batch.voiceCaption || prevVar.voiceCaption,
+        defaultInstructions:
+          params.defaultInstructions?.trim() ||
+          batch.defaultInstructions ||
+          prevVar.defaultInstructions,
+        voiceSeed: chosen.seed,
+        sampleText: batch.sampleText,
         voiceFile: voiceGgufPath,
         sampleAudioUrl: `/media/${params.workKey}/voices/${fileBase}_sample.wav`,
+        // 作品側で別候補採用した場合は自動的に独立化
+        libraryCastId: undefined,
+        libraryLinkMode: undefined,
         updatedAt: new Date().toISOString(),
       };
       return this.deps.store.upsertSpeakerVariant(
@@ -1017,8 +1722,13 @@ export class NovelPreprocessPipeline {
             params.defaultInstructions?.trim() ||
             batch.defaultInstructions ||
             existing.defaultInstructions,
+          voiceSeed: chosen.seed,
+          sampleText: batch.sampleText,
           voiceFile: voiceGgufPath,
           sampleAudioUrl: `/media/${params.workKey}/voices/${speakerId}_sample.wav`,
+          // 作品側で別候補採用した場合は自動的に独立化
+          libraryCastId: undefined,
+          libraryLinkMode: undefined,
           updatedAt: new Date().toISOString(),
         }
       : {
@@ -1029,6 +1739,8 @@ export class NovelPreprocessPipeline {
           voiceCaption: params.voiceCaption?.trim() || batch.voiceCaption,
           defaultInstructions:
             params.defaultInstructions?.trim() || batch.defaultInstructions,
+          voiceSeed: chosen.seed,
+          sampleText: batch.sampleText,
           voiceFile: voiceGgufPath,
           sampleAudioUrl: `/media/${params.workKey}/voices/${speakerId}_sample.wav`,
           updatedAt: new Date().toISOString(),
@@ -1202,12 +1914,19 @@ export class NovelPreprocessPipeline {
             completed: 0,
             total: 1,
           });
+          const castLibrary =
+            params.useCastLibrary || params.narratorLibraryCastId
+              ? await this.deps.store.loadCastLibrary()
+              : [];
           const castRes = await designCastWithLocalLlm({
             llm: this.deps.llm,
             title: work.title,
             author: work.author,
             plainText: episode.plainText,
             existingSpeakers,
+            castLibrary,
+            useCastLibrary: params.useCastLibrary,
+            narratorLibraryCastId: params.narratorLibraryCastId,
             model: castModel,
             signal: params.signal,
             onProgress: (info) =>
@@ -1380,6 +2099,7 @@ export class NovelPreprocessPipeline {
       await this.materializeSpeakers({
         workKey: work.workKey,
         designed: designedNewSpeakers,
+        libraryCastMode: params.libraryCastMode,
         signal: params.signal,
         onProgress: params.onProgress,
       });

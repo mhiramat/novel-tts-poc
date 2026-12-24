@@ -8,7 +8,7 @@ import {
   type SpeechDirection,
 } from "../direction/presets.js";
 import type { LocalLlmClient } from "../llm/client.js";
-import type { SpeakerProfile, SpeakerVariantKind } from "../types.js";
+import type { CastLibraryEntry, SpeakerProfile, SpeakerVariantKind } from "../types.js";
 
 export interface DesignedSpeaker {
   speakerId: string;
@@ -18,6 +18,8 @@ export interface DesignedSpeaker {
   voiceCaption: string;
   defaultInstructions: string;
   sampleText: string;
+  /** キャストライブラリから自動起用された場合のID */
+  matchedLibraryCastId?: string;
 }
 
 export interface MatchedCharacterUpdate {
@@ -178,6 +180,28 @@ const VOICE_DESIGN_JSON_SCHEMA: Record<string, unknown> = {
     sampleText: { type: "string" },
   },
 };
+
+const LibraryMatchResponseSchema = z.object({
+  libraryCastId: z.string().nullable(),
+  reason: z.string().optional(),
+});
+
+function buildLibraryMatchJsonSchema(availableIds: string[]): Record<string, unknown> {
+  return {
+    type: "object",
+    additionalProperties: false,
+    required: ["libraryCastId"],
+    properties: {
+      libraryCastId: {
+        anyOf: [
+          { type: "string", enum: availableIds },
+          { type: "null" },
+        ],
+      },
+      reason: { type: "string" },
+    },
+  };
+}
 
 function sanitizeId(raw: string, usedIds: Set<string>, fallbackPrefix: string, fallbackIdx: number): string {
   const normalized = raw
@@ -608,10 +632,102 @@ async function designSingleVoice(params: {
   };
 }
 
+async function matchCharacterToCastLibrary(params: {
+  llm: LocalLlmClient;
+  title: string;
+  author: string;
+  targetId: string;
+  targetName: string;
+  targetAttributes: string;
+  availableLibrary: CastLibraryEntry[];
+  stepIndex: number;
+  totalTargets: number;
+  model?: string;
+  signal?: AbortSignal;
+  onProgress?: (info: { completed: number; total: number; message: string }) => void;
+}): Promise<{ model: string; matchedId: string | null }> {
+  const targetModel = params.llm.resolveModel("cast", params.model);
+  if (params.availableLibrary.length === 0) {
+    return { model: targetModel, matchedId: null };
+  }
+
+  const availableIds = params.availableLibrary.map((c) => c.id);
+  const libraryText = params.availableLibrary
+    .map((c) => {
+      const tagsPart = c.tags && c.tags.length > 0 ? ` / タグ: ${c.tags.join(", ")}` : "";
+      const descPart = c.description ? ` / メモ: ${c.description}` : "";
+      return `- id: "${c.id}" / 名前: ${c.name}${tagsPart}${descPart} / 声質: ${c.voiceCaption}`;
+    })
+    .join("\n");
+
+  const systemPrompt = [
+    "あなたは日本語朗読のキャスティングディレクターです。",
+    "指定された登場人物（またはナレーター）に対して、既存の「キャストライブラリ」から声質・性別・年齢層・雰囲気がよく合う1名を選んでください。",
+    "重要な判断基準:",
+    "1. 性別・年齢層・声の雰囲気が明確に合うキャストがいる場合のみ、その libraryCastId を返すこと。",
+    "2. 無理に当てはめず、適任がいない場合は必ず libraryCastId: null を返すこと（新規に専用声を設計します）。",
+    "3. 出力は必ず JSON のみとすること。",
+  ].join("\n");
+
+  const messages: Array<{ role: "system" | "user" | "assistant"; content: string }> = [
+    { role: "system", content: systemPrompt },
+    {
+      role: "user",
+      content: [
+        `作品: ${params.title}（${params.author}）`,
+        "",
+        "キャスティング対象:",
+        `- ID: ${params.targetId}`,
+        `- 名前: ${params.targetName}`,
+        `- 属性: ${params.targetAttributes}`,
+        "",
+        "利用可能なキャストライブラリ候補（未使用）:",
+        libraryText,
+      ].join("\n"),
+    },
+  ];
+
+  const progressTotal = 1 + params.totalTargets;
+  const progressDone = 1 + params.stepIndex;
+
+  try {
+    const res = await params.llm.chatJson({
+      task: "cast",
+      model: params.model,
+      messages,
+      schemaName: "cast_library_match",
+      jsonSchema: buildLibraryMatchJsonSchema(availableIds),
+      temperature: 0.1,
+      numCtx: 2048,
+      signal: params.signal,
+      onStreamProgress: (p) => {
+        params.onProgress?.({
+          completed: progressDone,
+          total: progressTotal,
+          message: `[Step 2/2] キャストライブラリ照合中 (${params.stepIndex + 1}/${params.totalTargets}: ${params.targetName}) (${p.elapsedSec}秒)`,
+        });
+      },
+    });
+    const parsed = LibraryMatchResponseSchema.parse(res.data);
+    const matchedId =
+      parsed.libraryCastId && availableIds.includes(parsed.libraryCastId)
+        ? parsed.libraryCastId
+        : null;
+    return { model: res.model, matchedId };
+  } catch (err) {
+    if (params.signal?.aborted) throw err;
+    console.error(
+      `[cast_designer:library_match:${params.targetId}] fallback to new voice: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return { model: targetModel, matchedId: null };
+  }
+}
+
 /**
  * 2段階方式でキャスト照合・設計を行う:
  *   Step 1: 既存キャストと本文を照合し、エイリアス更新・バリアント・新規話者を抽出
  *   Step 2: 新規話者および evolution（別声質）バリアントのみ軽量コンテキストで声質設計
+ *           （useCastLibrary / narratorLibraryCastId 指定時はキャストライブラリからの自動起用も実施）
  */
 export async function designCastWithLocalLlm(params: {
   llm: LocalLlmClient;
@@ -619,6 +735,9 @@ export async function designCastWithLocalLlm(params: {
   author: string;
   plainText: string;
   existingSpeakers: SpeakerProfile[];
+  castLibrary?: CastLibraryEntry[];
+  useCastLibrary?: boolean;
+  narratorLibraryCastId?: string;
   model?: string;
   signal?: AbortSignal;
   onProgress?: (info: { completed: number; total: number; message: string }) => void;
@@ -662,6 +781,25 @@ export async function designCastWithLocalLlm(params: {
     ...step1.characters.map((c) => `- ${c.speakerId}: ${c.name}（${c.attributes}）`),
   ].join("\n");
 
+  const libraryById = new Map((params.castLibrary ?? []).map((c) => [c.id, c]));
+  // 同一作品内での重複起用を禁止するため、既存話者が使用中のライブラリIDを記録
+  const usedLibraryCastIds = new Set<string>();
+  for (const sp of params.existingSpeakers) {
+    if (sp.libraryCastId) usedLibraryCastIds.add(sp.libraryCastId);
+    for (const v of sp.variants ?? []) {
+      if (v.libraryCastId) usedLibraryCastIds.add(v.libraryCastId);
+    }
+  }
+  const fixedNarratorCast = params.narratorLibraryCastId
+    ? libraryById.get(params.narratorLibraryCastId)
+    : undefined;
+  // ナレーター固定指定されているライブラリIDは他キャラへ自動起用しないよう予約
+  const reservedForNarratorId =
+    fixedNarratorCast &&
+    step1.characters.some((c) => c.speakerId === "narrator")
+      ? fixedNarratorCast.id
+      : undefined;
+
   const newSpeakers: DesignedSpeaker[] = [];
   const newVariants: DesignedVariant[] = step1.variantDrafts
     .filter((v) => v.kind === "persona")
@@ -674,6 +812,79 @@ export async function designCastWithLocalLlm(params: {
     if (params.signal?.aborted) {
       throw params.signal.reason ?? new Error("キャスト設計がキャンセルされました");
     }
+
+    // 1. ナレーター固定指定の優先適用
+    if (target.speakerId === "narrator" && fixedNarratorCast) {
+      usedLibraryCastIds.add(fixedNarratorCast.id);
+      params.onProgress?.({
+        completed: 1 + ++stepIdx,
+        total: totalSteps,
+        message: `[Step 2/2] ナレーターへキャストライブラリ「${fixedNarratorCast.name}」を固定割当`,
+      });
+      newSpeakers.push({
+        speakerId: target.speakerId,
+        name: target.name,
+        aliases: target.aliases,
+        attributes: target.attributes,
+        voiceCaption: fixedNarratorCast.voiceCaption,
+        defaultInstructions: fixedNarratorCast.defaultInstructions,
+        sampleText:
+          fixedNarratorCast.sampleText || `これから、${params.title}を読み上げます。`,
+        matchedLibraryCastId: fixedNarratorCast.id,
+      });
+      continue;
+    }
+
+    // 2. キャストライブラリからの自動起用（オプション有効かつ未使用候補がある場合）
+    if (params.useCastLibrary && libraryById.size > 0) {
+      const availableLibrary = [...libraryById.values()].filter(
+        (c) =>
+          !usedLibraryCastIds.has(c.id) &&
+          (target.speakerId === "narrator" || c.id !== reservedForNarratorId),
+      );
+      if (availableLibrary.length > 0) {
+        const matchRes = await matchCharacterToCastLibrary({
+          llm: params.llm,
+          title: params.title,
+          author: params.author,
+          targetId: target.speakerId,
+          targetName: target.name,
+          targetAttributes: target.attributes,
+          availableLibrary,
+          stepIndex: stepIdx,
+          totalTargets: voiceTargetsCount,
+          model: params.model,
+          signal: params.signal,
+          onProgress: params.onProgress,
+        });
+        usedModel = matchRes.model;
+        if (matchRes.matchedId) {
+          const matchedEntry = libraryById.get(matchRes.matchedId);
+          if (matchedEntry) {
+            usedLibraryCastIds.add(matchedEntry.id);
+            stepIdx++;
+            params.onProgress?.({
+              completed: 1 + stepIdx,
+              total: totalSteps,
+              message: `[Step 2/2] 「${target.name}」へキャストライブラリ「${matchedEntry.name}」を起用`,
+            });
+            newSpeakers.push({
+              speakerId: target.speakerId,
+              name: target.name,
+              aliases: target.aliases,
+              attributes: target.attributes,
+              voiceCaption: matchedEntry.voiceCaption,
+              defaultInstructions: matchedEntry.defaultInstructions,
+              sampleText:
+                matchedEntry.sampleText || `こんにちは、${target.name}です。`,
+              matchedLibraryCastId: matchedEntry.id,
+            });
+            continue;
+          }
+        }
+      }
+    }
+
     const designed = await designSingleVoice({
       llm: params.llm,
       title: params.title,

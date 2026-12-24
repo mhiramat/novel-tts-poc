@@ -1,6 +1,11 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import type {
+  CastLibraryBundleItem,
+  CastLibraryBundleV1,
+  CastLibraryEntry,
+  CastLibraryLinkMode,
+  CastLibrarySourceInfo,
   EpisodeCastConfig,
   NormalizedWork,
   PlayerEvent,
@@ -12,6 +17,7 @@ import type {
   SpeakerProfile,
   SpeakerVariant,
 } from "./types.js";
+import { finalizeSegmentAudioAsOpus } from "./audio/export.js";
 import { normalizeSpeechDirection } from "./direction/presets.js";
 import { mergeReadingDicts, type ScopedReadingDicts } from "./reading_dict.js";
 import { cleanUnsupportedTagsFromTtsText } from "./tts/irodori_tags.js";
@@ -40,9 +46,62 @@ function normalizeAliases(aliases: string[] | undefined, excludeName?: string): 
   return out.length > 0 ? out : undefined;
 }
 
+function normalizeTags(tags: string[] | undefined): string[] | undefined {
+  if (!Array.isArray(tags) || tags.length === 0) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of tags) {
+    const clean = String(raw ?? "").trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function normalizeCastLibraryEntry(entry: CastLibraryEntry): CastLibraryEntry {
+  const tags = normalizeTags(entry.tags);
+  const description = entry.description?.trim() || undefined;
+  const sampleText = entry.sampleText?.trim() || undefined;
+  const seed =
+    typeof entry.seed === "number" && Number.isInteger(entry.seed) && entry.seed >= 0
+      ? entry.seed
+      : undefined;
+  return {
+    ...entry,
+    id: entry.id.trim(),
+    name: entry.name.trim(),
+    ...(tags ? { tags } : { tags: undefined }),
+    ...(description ? { description } : { description: undefined }),
+    voiceCaption: entry.voiceCaption.trim(),
+    defaultInstructions: entry.defaultInstructions.trim(),
+    ...(seed !== undefined ? { seed } : { seed: undefined }),
+    ...(sampleText ? { sampleText } : { sampleText: undefined }),
+  };
+}
+
+export interface CastLibraryUsageItem {
+  workKey: string;
+  workTitle: string;
+  speakerId: string;
+  speakerName: string;
+  variantId?: string;
+  variantLabel?: string;
+  mode: CastLibraryLinkMode;
+}
+
 function normalizeSpeakerVariant(v: SpeakerVariant): SpeakerVariant {
   const aliases = normalizeAliases(v.aliases, v.label);
   const defaultDirection = normalizeSpeechDirection(v.defaultDirection);
+  const voiceSeed =
+    typeof v.voiceSeed === "number" && Number.isInteger(v.voiceSeed) && v.voiceSeed >= 0
+      ? v.voiceSeed
+      : undefined;
+  const libraryCastId = v.libraryCastId?.trim() || undefined;
+  const libraryLinkMode: CastLibraryLinkMode | undefined =
+    libraryCastId && (v.libraryLinkMode === "link" || v.libraryLinkMode === "copy")
+      ? v.libraryLinkMode
+      : undefined;
   return {
     ...v,
     id: v.id.trim(),
@@ -51,6 +110,11 @@ function normalizeSpeakerVariant(v: SpeakerVariant): SpeakerVariant {
     ...(aliases ? { aliases } : { aliases: undefined }),
     ...(defaultDirection ? { defaultDirection } : { defaultDirection: undefined }),
     voiceCaption: v.voiceCaption?.trim() || undefined,
+    defaultInstructions: v.defaultInstructions?.trim() || undefined,
+    ...(voiceSeed !== undefined ? { voiceSeed } : { voiceSeed: undefined }),
+    sampleText: v.sampleText?.trim() || undefined,
+    ...(libraryCastId ? { libraryCastId } : { libraryCastId: undefined }),
+    ...(libraryLinkMode ? { libraryLinkMode } : { libraryLinkMode: undefined }),
   };
 }
 
@@ -59,6 +123,15 @@ function normalizeSpeakerProfile(sp: SpeakerProfile): SpeakerProfile {
   const aliases = normalizeAliases(sp.aliases, name);
   const rawAliasOf = sp.aliasOf?.trim();
   const aliasOf = rawAliasOf && rawAliasOf !== sp.id ? rawAliasOf : undefined;
+  const voiceSeed =
+    typeof sp.voiceSeed === "number" && Number.isInteger(sp.voiceSeed) && sp.voiceSeed >= 0
+      ? sp.voiceSeed
+      : undefined;
+  const libraryCastId = sp.libraryCastId?.trim() || undefined;
+  const libraryLinkMode: CastLibraryLinkMode | undefined =
+    libraryCastId && (sp.libraryLinkMode === "link" || sp.libraryLinkMode === "copy")
+      ? sp.libraryLinkMode
+      : undefined;
   const variants = Array.isArray(sp.variants) && sp.variants.length > 0
     ? sp.variants.map(normalizeSpeakerVariant)
     : undefined;
@@ -67,6 +140,10 @@ function normalizeSpeakerProfile(sp: SpeakerProfile): SpeakerProfile {
     name,
     aliases,
     ...(aliasOf ? { aliasOf } : { aliasOf: undefined }),
+    ...(voiceSeed !== undefined ? { voiceSeed } : { voiceSeed: undefined }),
+    sampleText: sp.sampleText?.trim() || undefined,
+    ...(libraryCastId ? { libraryCastId } : { libraryCastId: undefined }),
+    ...(libraryLinkMode ? { libraryLinkMode } : { libraryLinkMode: undefined }),
     variants,
   };
 }
@@ -151,6 +228,29 @@ export class WorkStore {
 
   private getDictDir(): string {
     return path.join(this.dataRoot, "_dictionaries");
+  }
+
+  getCastLibraryDir(): string {
+    return path.join(this.dataRoot, "_cast_library");
+  }
+
+  private getCastLibraryRegistryPath(): string {
+    return path.join(this.getCastLibraryDir(), "registry.json");
+  }
+
+  getCastLibraryVoicePath(castId: string): string {
+    assertSafeId("castId", castId);
+    return path.join(this.getCastLibraryDir(), `${castId}.voice.gguf`);
+  }
+
+  resolveMediaUrlToPath(mediaUrl: string | undefined): string | null {
+    if (!mediaUrl || !mediaUrl.startsWith("/media/")) return null;
+    const rel = mediaUrl.replace(/^\/media\//, "").split("?")[0];
+    if (!rel) return null;
+    const abs = path.resolve(this.dataRoot, rel);
+    const rootWithSep = `${path.resolve(this.dataRoot)}${path.sep}`;
+    if (!abs.startsWith(rootWithSep)) return null;
+    return abs;
   }
 
   private getGlobalDictPath(): string {
@@ -670,20 +770,23 @@ export class WorkStore {
 
     await this.saveSpeakers(params.workKey, remaining);
 
-    // 声ファイル・サンプルWAVを削除（失敗しても処理は継続）
-    const voiceDir = this.getVoiceDir(params.workKey);
+    // 作品ローカルの声ファイル・サンプル音声のみを削除（キャストライブラリ直参照のファイルは絶対に消さない）
+    const voiceDir = path.resolve(this.getVoiceDir(params.workKey));
+    const voiceDirWithSep = `${voiceDir}${path.sep}`;
     const filesToDelete = new Set<string>([
       target.voiceFile,
       path.join(voiceDir, `${target.id}_sample.wav`),
+      path.join(voiceDir, `${target.id}_sample.opus`),
       path.join(voiceDir, `${target.id}.voice.gguf`),
     ]);
     for (const v of target.variants ?? []) {
       if (v.voiceFile) filesToDelete.add(v.voiceFile);
       filesToDelete.add(path.join(voiceDir, `${target.id}__${v.id}_sample.wav`));
+      filesToDelete.add(path.join(voiceDir, `${target.id}__${v.id}_sample.opus`));
       filesToDelete.add(path.join(voiceDir, `${target.id}__${v.id}.voice.gguf`));
     }
     for (const f of filesToDelete) {
-      if (f) {
+      if (f && path.resolve(f).startsWith(voiceDirWithSep)) {
         await fs.unlink(f).catch(() => {});
       }
     }
@@ -1303,6 +1406,8 @@ export class WorkStore {
           } else if (/^voices\//.test(rel)) {
             bucket = "voiceModels";
           }
+        } else if (entry.name === "_cast_library" && /\.(gguf|opus|wav)$/i.test(rel)) {
+          bucket = "voiceModels";
         }
         categories[bucket].bytes += bytes;
         categories[bucket].count += 1;
@@ -1352,5 +1457,618 @@ export class WorkStore {
       expiresAt: Date.now() + 10_000,
     };
     return summary;
+  }
+
+  // ========== キャストライブラリ（作品横断で再利用したいキャストの明示登録） ==========
+
+  async loadCastLibrary(): Promise<CastLibraryEntry[]> {
+    try {
+      const raw = await fs.readFile(this.getCastLibraryRegistryPath(), "utf-8");
+      const parsed = JSON.parse(raw) as CastLibraryEntry[];
+      return Array.isArray(parsed) ? parsed.map(normalizeCastLibraryEntry) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async getCastLibraryEntry(castId: string): Promise<CastLibraryEntry | null> {
+    assertSafeId("castId", castId);
+    const list = await this.loadCastLibrary();
+    return list.find((c) => c.id === castId) ?? null;
+  }
+
+  async saveCastLibrary(
+    entries: CastLibraryEntry[],
+    castId?: string,
+  ): Promise<CastLibraryEntry[]> {
+    const normalized = entries.map(normalizeCastLibraryEntry);
+    await this.writeJsonAtomic(this.getCastLibraryRegistryPath(), normalized);
+    this.invalidateStorageCache();
+    this.emitEvent({
+      type: "cast_library_updated",
+      castId,
+      count: normalized.length,
+    });
+    return normalized;
+  }
+
+  async upsertCastLibraryEntry(entry: CastLibraryEntry): Promise<CastLibraryEntry[]> {
+    assertSafeId("castId", entry.id);
+    const list = await this.loadCastLibrary();
+    const clean = normalizeCastLibraryEntry(entry);
+    const idx = list.findIndex((c) => c.id === clean.id);
+    if (idx >= 0) {
+      list[idx] = clean;
+    } else {
+      list.push(clean);
+    }
+    return this.saveCastLibrary(list, clean.id);
+  }
+
+  async updateCastLibraryMetadata(
+    castId: string,
+    patch: {
+      name?: string;
+      tags?: string[];
+      description?: string;
+      defaultInstructions?: string;
+    },
+  ): Promise<CastLibraryEntry> {
+    assertSafeId("castId", castId);
+    const list = await this.loadCastLibrary();
+    const idx = list.findIndex((c) => c.id === castId);
+    if (idx < 0) {
+      throw new Error(`キャストライブラリ "${castId}" が見つかりません。`);
+    }
+    const current = list[idx];
+    const updated = normalizeCastLibraryEntry({
+      ...current,
+      name: patch.name?.trim() || current.name,
+      tags: patch.tags !== undefined ? patch.tags : current.tags,
+      description:
+        patch.description !== undefined ? patch.description : current.description,
+      defaultInstructions:
+        patch.defaultInstructions?.trim() || current.defaultInstructions,
+      updatedAt: new Date().toISOString(),
+    });
+    list[idx] = updated;
+    await this.saveCastLibrary(list, updated.id);
+    return updated;
+  }
+
+  async listCastLibraryUsage(): Promise<Record<string, CastLibraryUsageItem[]>> {
+    const works = await this.listWorks();
+    const usage: Record<string, CastLibraryUsageItem[]> = {};
+    const addUsage = (castId: string, item: CastLibraryUsageItem) => {
+      if (!usage[castId]) usage[castId] = [];
+      usage[castId].push(item);
+    };
+
+    for (const w of works) {
+      const speakers = await this.loadSpeakers(w.workKey);
+      for (const sp of speakers) {
+        if (sp.libraryCastId) {
+          addUsage(sp.libraryCastId, {
+            workKey: w.workKey,
+            workTitle: w.title,
+            speakerId: sp.id,
+            speakerName: sp.name,
+            mode: sp.libraryLinkMode ?? "copy",
+          });
+        }
+        for (const v of sp.variants ?? []) {
+          if (v.libraryCastId) {
+            addUsage(v.libraryCastId, {
+              workKey: w.workKey,
+              workTitle: w.title,
+              speakerId: sp.id,
+              speakerName: sp.name,
+              variantId: v.id,
+              variantLabel: v.label,
+              mode: v.libraryLinkMode ?? "copy",
+            });
+          }
+        }
+      }
+    }
+
+    return usage;
+  }
+
+  private async copySampleIntoCastLibrary(
+    sourceSamplePath: string | null,
+    castId: string,
+  ): Promise<string> {
+    const libDir = this.getCastLibraryDir();
+    await fs.mkdir(libDir, { recursive: true });
+    const opusPath = path.join(libDir, `${castId}_sample.opus`);
+    const wavPath = path.join(libDir, `${castId}_sample.wav`);
+
+    if (!sourceSamplePath) {
+      return `/media/_cast_library/${castId}_sample.opus`;
+    }
+
+    try {
+      await fs.access(sourceSamplePath);
+    } catch {
+      return `/media/_cast_library/${castId}_sample.opus`;
+    }
+
+    if (/\.opus$/i.test(sourceSamplePath)) {
+      if (path.resolve(sourceSamplePath) !== path.resolve(opusPath)) {
+        await fs.copyFile(sourceSamplePath, opusPath);
+      }
+      await fs.rm(wavPath, { force: true }).catch(() => {});
+      return `/media/_cast_library/${castId}_sample.opus`;
+    }
+
+    // WAV ソースの場合は Opus 圧縮して保存（GStreamer不在時は WAV にフォールバック）
+    const tmpWav = path.join(libDir, `${castId}_sample.${process.pid}.${Date.now()}.tmp.wav`);
+    await fs.copyFile(sourceSamplePath, tmpWav);
+    const ext = await finalizeSegmentAudioAsOpus({ wavPath: tmpWav, opusPath });
+    if (ext === "opus") {
+      await fs.rm(wavPath, { force: true }).catch(() => {});
+      return `/media/_cast_library/${castId}_sample.opus`;
+    }
+    await fs.rename(tmpWav, wavPath);
+    await fs.rm(opusPath, { force: true }).catch(() => {});
+    return `/media/_cast_library/${castId}_sample.wav`;
+  }
+
+  /**
+   * 既存作品の話者（または発展形バリアント）をキャストライブラリへ明示的に保存する。
+   */
+  async saveSpeakerToCastLibrary(params: {
+    workKey: string;
+    speakerId: string;
+    variantId?: string;
+    castId?: string;
+    name?: string;
+    tags?: string[];
+    description?: string;
+    overwrite?: boolean;
+  }): Promise<CastLibraryEntry> {
+    const work = await this.loadWork(params.workKey);
+    const speakers = await this.loadSpeakers(params.workKey);
+    const sp = speakers.find((s) => s.id === params.speakerId);
+    if (!sp) {
+      throw new Error(`話者 "${params.speakerId}" が見つかりません。`);
+    }
+
+    let sourceVoiceFile = sp.voiceFile;
+    let sourceSampleUrl = sp.sampleAudioUrl;
+    let voiceCaption = sp.voiceCaption;
+    let defaultInstructions = sp.defaultInstructions;
+    let seed = sp.voiceSeed;
+    let sampleText = sp.sampleText;
+    let defaultName = sp.name;
+    let defaultDesc = sp.attributes;
+    let variantLabel: string | undefined;
+
+    if (params.variantId) {
+      const variant = (sp.variants ?? []).find((v) => v.id === params.variantId);
+      if (!variant) {
+        throw new Error(`バリアント "${params.variantId}" が見つかりません。`);
+      }
+      if (variant.kind !== "evolution" || !variant.voiceFile) {
+        throw new Error(
+          `バリアント "${variant.label}" は専用声モデルを持たないため保存できません。基本形の話者から保存してください。`,
+        );
+      }
+      sourceVoiceFile = variant.voiceFile;
+      sourceSampleUrl = variant.sampleAudioUrl || sp.sampleAudioUrl;
+      voiceCaption = variant.voiceCaption || sp.voiceCaption;
+      defaultInstructions = variant.defaultInstructions || sp.defaultInstructions;
+      seed = variant.voiceSeed ?? sp.voiceSeed;
+      sampleText = variant.sampleText ?? sp.sampleText;
+      defaultName = `${sp.name}（${variant.label}）`;
+      defaultDesc = variant.attributes || sp.attributes;
+      variantLabel = variant.label;
+    }
+
+    try {
+      await fs.access(sourceVoiceFile);
+    } catch {
+      throw new Error(`声モデルファイルが見つかりません: ${sourceVoiceFile}`);
+    }
+
+    const existingList = await this.loadCastLibrary();
+    const existingIds = new Set(existingList.map((e) => e.id));
+
+    let castId = params.castId?.trim() || "";
+    if (castId) {
+      assertSafeId("castId", castId);
+      if (existingIds.has(castId) && !params.overwrite) {
+        throw new Error(
+          `キャストライブラリID "${castId}" は既に存在します。別IDを指定するか overwrite を有効にしてください。`,
+        );
+      }
+    } else {
+      const baseSlug = (params.variantId ? `${sp.id}_${params.variantId}` : sp.id)
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, "_")
+        .replace(/^_+|_+$/g, "") || "cast";
+      castId = baseSlug;
+      let suffix = 2;
+      while (existingIds.has(castId)) {
+        castId = `${baseSlug}_${suffix++}`;
+      }
+    }
+
+    const libDir = this.getCastLibraryDir();
+    await fs.mkdir(libDir, { recursive: true });
+    const destVoicePath = this.getCastLibraryVoicePath(castId);
+    if (path.resolve(sourceVoiceFile) !== path.resolve(destVoicePath)) {
+      await fs.copyFile(sourceVoiceFile, destVoicePath);
+    }
+
+    const sourceSamplePath = this.resolveMediaUrlToPath(sourceSampleUrl);
+    const sampleAudioUrl = await this.copySampleIntoCastLibrary(sourceSamplePath, castId);
+
+    const prev = existingList.find((e) => e.id === castId);
+    const now = new Date().toISOString();
+    const entry = normalizeCastLibraryEntry({
+      id: castId,
+      name: params.name?.trim() || prev?.name || defaultName,
+      tags: params.tags !== undefined ? params.tags : prev?.tags,
+      description:
+        params.description !== undefined
+          ? params.description
+          : prev?.description ?? defaultDesc,
+      voiceCaption,
+      defaultInstructions,
+      seed,
+      sampleText,
+      voiceFile: destVoicePath,
+      sampleAudioUrl,
+      source: {
+        workKey: work.workKey,
+        workTitle: work.title,
+        speakerId: sp.id,
+        speakerName: sp.name,
+        ...(params.variantId ? { variantId: params.variantId, variantLabel } : {}),
+      },
+      createdAt: prev?.createdAt ?? now,
+      updatedAt: now,
+    });
+
+    await this.upsertCastLibraryEntry(entry);
+    return entry;
+  }
+
+  /**
+   * キャストライブラリエントリを安全に削除する。
+   * リンク参照中の作品話者・バリアントがあれば作品側 voices/ へ自動コピーして独立化してから削除する。
+   */
+  async deleteCastLibraryEntry(castId: string): Promise<{
+    deleted: boolean;
+    detachedCount: number;
+    detachedTargets: Array<{ workKey: string; speakerId: string; variantId?: string }>;
+  }> {
+    assertSafeId("castId", castId);
+    const list = await this.loadCastLibrary();
+    const target = list.find((e) => e.id === castId);
+    if (!target) {
+      return { deleted: false, detachedCount: 0, detachedTargets: [] };
+    }
+
+    const targetVoiceAbs = path.resolve(target.voiceFile);
+    const targetSamplePath = this.resolveMediaUrlToPath(target.sampleAudioUrl);
+    const detachedTargets: Array<{ workKey: string; speakerId: string; variantId?: string }> = [];
+
+    const works = await this.listWorks();
+    for (const w of works) {
+      const speakers = await this.loadSpeakers(w.workKey);
+      let workChanged = false;
+      const workVoiceDir = this.getVoiceDir(w.workKey);
+
+      for (let i = 0; i < speakers.length; i++) {
+        const sp = speakers[i];
+        const isSpLinked =
+          (sp.libraryCastId === castId && sp.libraryLinkMode === "link") ||
+          path.resolve(sp.voiceFile) === targetVoiceAbs;
+
+        if (isSpLinked) {
+          await fs.mkdir(workVoiceDir, { recursive: true });
+          const localVoicePath = path.join(workVoiceDir, `${sp.id}.voice.gguf`);
+          try {
+            await fs.copyFile(target.voiceFile, localVoicePath);
+          } catch {
+            // ライブラリ側ファイル欠損時はスキップ
+          }
+          let localSampleUrl = sp.sampleAudioUrl;
+          if (targetSamplePath) {
+            const ext = path.extname(targetSamplePath) || ".opus";
+            const localSamplePath = path.join(workVoiceDir, `${sp.id}_sample${ext}`);
+            try {
+              await fs.copyFile(targetSamplePath, localSamplePath);
+              localSampleUrl = `/media/${w.workKey}/voices/${sp.id}_sample${ext}`;
+            } catch {
+              // ignore
+            }
+          }
+          speakers[i] = normalizeSpeakerProfile({
+            ...sp,
+            voiceFile: localVoicePath,
+            sampleAudioUrl: localSampleUrl,
+            libraryCastId: undefined,
+            libraryLinkMode: undefined,
+            updatedAt: new Date().toISOString(),
+          });
+          detachedTargets.push({ workKey: w.workKey, speakerId: sp.id });
+          workChanged = true;
+        } else if (sp.libraryCastId === castId) {
+          // コピー参照だった出典IDも整理（ローカル音声はそのまま維持）
+          speakers[i] = normalizeSpeakerProfile({
+            ...sp,
+            libraryCastId: undefined,
+            libraryLinkMode: undefined,
+          });
+          workChanged = true;
+        }
+
+        const latestSp = speakers[i];
+        if (latestSp.variants && latestSp.variants.length > 0) {
+          let variantsChanged = false;
+          const nextVariants = [...latestSp.variants];
+          for (let vi = 0; vi < nextVariants.length; vi++) {
+            const v = nextVariants[vi];
+            const isVarLinked =
+              (v.libraryCastId === castId && v.libraryLinkMode === "link") ||
+              (v.voiceFile && path.resolve(v.voiceFile) === targetVoiceAbs);
+            if (isVarLinked) {
+              await fs.mkdir(workVoiceDir, { recursive: true });
+              const fileBase = `${latestSp.id}__${v.id}`;
+              const localVoicePath = path.join(workVoiceDir, `${fileBase}.voice.gguf`);
+              try {
+                await fs.copyFile(target.voiceFile, localVoicePath);
+              } catch {
+                // ignore
+              }
+              let localSampleUrl = v.sampleAudioUrl;
+              if (targetSamplePath) {
+                const ext = path.extname(targetSamplePath) || ".opus";
+                const localSamplePath = path.join(workVoiceDir, `${fileBase}_sample${ext}`);
+                try {
+                  await fs.copyFile(targetSamplePath, localSamplePath);
+                  localSampleUrl = `/media/${w.workKey}/voices/${fileBase}_sample${ext}`;
+                } catch {
+                  // ignore
+                }
+              }
+              nextVariants[vi] = normalizeSpeakerVariant({
+                ...v,
+                voiceFile: localVoicePath,
+                sampleAudioUrl: localSampleUrl,
+                libraryCastId: undefined,
+                libraryLinkMode: undefined,
+                updatedAt: new Date().toISOString(),
+              });
+              detachedTargets.push({
+                workKey: w.workKey,
+                speakerId: latestSp.id,
+                variantId: v.id,
+              });
+              variantsChanged = true;
+            } else if (v.libraryCastId === castId) {
+              nextVariants[vi] = normalizeSpeakerVariant({
+                ...v,
+                libraryCastId: undefined,
+                libraryLinkMode: undefined,
+              });
+              variantsChanged = true;
+            }
+          }
+          if (variantsChanged) {
+            speakers[i] = normalizeSpeakerProfile({
+              ...latestSp,
+              variants: nextVariants,
+              updatedAt: new Date().toISOString(),
+            });
+            workChanged = true;
+          }
+        }
+      }
+
+      if (workChanged) {
+        await this.saveSpeakers(w.workKey, speakers);
+      }
+    }
+
+    const nextList = list.filter((e) => e.id !== castId);
+    await this.saveCastLibrary(nextList, castId);
+
+    // ライブラリ側ファイルを削除
+    const libDir = this.getCastLibraryDir();
+    for (const f of [
+      target.voiceFile,
+      path.join(libDir, `${castId}.voice.gguf`),
+      path.join(libDir, `${castId}_sample.opus`),
+      path.join(libDir, `${castId}_sample.wav`),
+    ]) {
+      if (f && path.resolve(f).startsWith(`${path.resolve(libDir)}${path.sep}`)) {
+        await fs.unlink(f).catch(() => {});
+      }
+    }
+
+    return {
+      deleted: true,
+      detachedCount: detachedTargets.length,
+      detachedTargets,
+    };
+  }
+
+  /**
+   * キャストライブラリを単一 JSON バンドル (.cast.json) としてエクスポートする。
+   */
+  async exportCastLibraryBundle(castIds?: string[]): Promise<CastLibraryBundleV1> {
+    const all = await this.loadCastLibrary();
+    const targets =
+      castIds && castIds.length > 0
+        ? all.filter((e) => castIds.includes(e.id))
+        : all;
+
+    if (castIds && castIds.length > 0 && targets.length === 0) {
+      throw new Error(`指定されたキャストIDが見つかりません: ${castIds.join(", ")}`);
+    }
+
+    const items: CastLibraryBundleItem[] = [];
+    for (const entry of targets) {
+      const ggufBuf = await fs.readFile(entry.voiceFile);
+      let sampleAudioBase64: string | undefined;
+      let sampleAudioExt: "opus" | "wav" | undefined;
+      const samplePath = this.resolveMediaUrlToPath(entry.sampleAudioUrl);
+      if (samplePath) {
+        try {
+          const sampleBuf = await fs.readFile(samplePath);
+          sampleAudioBase64 = sampleBuf.toString("base64");
+          sampleAudioExt = /\.wav$/i.test(samplePath) ? "wav" : "opus";
+        } catch {
+          // サンプル音声欠損時は省略可
+        }
+      }
+
+      items.push({
+        id: entry.id,
+        name: entry.name,
+        ...(entry.tags ? { tags: entry.tags } : {}),
+        ...(entry.description ? { description: entry.description } : {}),
+        voiceCaption: entry.voiceCaption,
+        defaultInstructions: entry.defaultInstructions,
+        ...(entry.seed !== undefined ? { seed: entry.seed } : {}),
+        ...(entry.sampleText ? { sampleText: entry.sampleText } : {}),
+        ...(entry.source ? { source: entry.source } : {}),
+        voiceGgufBase64: ggufBuf.toString("base64"),
+        ...(sampleAudioBase64 ? { sampleAudioBase64, sampleAudioExt } : {}),
+        createdAt: entry.createdAt,
+        updatedAt: entry.updatedAt,
+      });
+    }
+
+    return {
+      format: "novel-tts-cast-library-v1",
+      exportedAt: new Date().toISOString(),
+      entries: items,
+    };
+  }
+
+  /**
+   * 単一 JSON バンドル (.cast.json) からキャストライブラリへインポートする。
+   */
+  async importCastLibraryBundle(
+    raw: unknown,
+    options?: { conflictMode?: "rename" | "overwrite" | "skip" },
+  ): Promise<{
+    imported: CastLibraryEntry[];
+    overwritten: CastLibraryEntry[];
+    skipped: string[];
+  }> {
+    const conflictMode = options?.conflictMode ?? "rename";
+    if (!raw || typeof raw !== "object") {
+      throw new Error("不正なバンドル形式です（JSONオブジェクトではありません）。");
+    }
+    const obj = raw as Record<string, unknown>;
+    if (obj.format !== "novel-tts-cast-library-v1" || !Array.isArray(obj.entries)) {
+      throw new Error(
+        `未対応のバンドル形式です（format="novel-tts-cast-library-v1" が必要です）。`,
+      );
+    }
+
+    const libDir = this.getCastLibraryDir();
+    await fs.mkdir(libDir, { recursive: true });
+
+    const currentList = await this.loadCastLibrary();
+    const byId = new Map(currentList.map((e) => [e.id, e]));
+    const imported: CastLibraryEntry[] = [];
+    const overwritten: CastLibraryEntry[] = [];
+    const skipped: string[] = [];
+
+    for (const rawItem of obj.entries) {
+      if (!rawItem || typeof rawItem !== "object") continue;
+      const item = rawItem as Partial<CastLibraryBundleItem>;
+      const name = String(item.name ?? "").trim();
+      const voiceCaption = String(item.voiceCaption ?? "").trim();
+      const defaultInstructions = String(
+        item.defaultInstructions ?? "自然な抑揚と明瞭な発音で落ち着いて話す。",
+      ).trim();
+      const ggufB64 = String(item.voiceGgufBase64 ?? "").trim();
+      if (!name || !voiceCaption || !ggufB64) {
+        throw new Error(
+          `インポート項目に必須フィールド（name / voiceCaption / voiceGgufBase64）が不足しています。`,
+        );
+      }
+
+      const rawId = String(item.id ?? "")
+        .trim()
+        .replace(/[^a-zA-Z0-9_-]+/g, "_")
+        .replace(/^_+|_+$/g, "") || "cast";
+      let targetId = rawId;
+      let isOverwrite = false;
+
+      if (byId.has(targetId)) {
+        if (conflictMode === "skip") {
+          skipped.push(targetId);
+          continue;
+        }
+        if (conflictMode === "overwrite") {
+          isOverwrite = true;
+        } else {
+          let suffix = 2;
+          while (byId.has(`${rawId}_${suffix}`)) suffix++;
+          targetId = `${rawId}_${suffix}`;
+        }
+      }
+
+      const ggufBuf = Buffer.from(ggufB64, "base64");
+      if (ggufBuf.length < 16) {
+        throw new Error(`キャスト "${targetId}" の .voice.gguf データが不正です。`);
+      }
+
+      const voiceFile = this.getCastLibraryVoicePath(targetId);
+      const tmpGguf = `${voiceFile}.${process.pid}.${Date.now()}.tmp`;
+      await fs.writeFile(tmpGguf, ggufBuf);
+      await fs.rename(tmpGguf, voiceFile);
+
+      let sampleAudioUrl = `/media/_cast_library/${targetId}_sample.opus`;
+      if (item.sampleAudioBase64) {
+        const ext: "opus" | "wav" = item.sampleAudioExt === "wav" ? "wav" : "opus";
+        const sampleBuf = Buffer.from(String(item.sampleAudioBase64), "base64");
+        if (sampleBuf.length > 0) {
+          const samplePath = path.join(libDir, `${targetId}_sample.${ext}`);
+          await fs.writeFile(samplePath, sampleBuf);
+          const otherExt = ext === "opus" ? "wav" : "opus";
+          await fs.rm(path.join(libDir, `${targetId}_sample.${otherExt}`), { force: true }).catch(() => {});
+          sampleAudioUrl = `/media/_cast_library/${targetId}_sample.${ext}`;
+        }
+      }
+
+      const now = new Date().toISOString();
+      const prev = byId.get(targetId);
+      const entry = normalizeCastLibraryEntry({
+        id: targetId,
+        name,
+        tags: Array.isArray(item.tags) ? item.tags.map(String) : undefined,
+        description: item.description ? String(item.description) : undefined,
+        voiceCaption,
+        defaultInstructions,
+        seed: typeof item.seed === "number" ? item.seed : undefined,
+        sampleText: item.sampleText ? String(item.sampleText) : undefined,
+        voiceFile,
+        sampleAudioUrl,
+        source: item.source,
+        createdAt: isOverwrite ? prev?.createdAt ?? item.createdAt ?? now : now,
+        updatedAt: now,
+      });
+
+      byId.set(targetId, entry);
+      if (isOverwrite) {
+        overwritten.push(entry);
+      } else {
+        imported.push(entry);
+      }
+    }
+
+    await this.saveCastLibrary([...byId.values()]);
+    return { imported, overwritten, skipped };
   }
 }
