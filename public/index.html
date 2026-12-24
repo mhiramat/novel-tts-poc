@@ -69,6 +69,10 @@
       background: var(--danger-soft);
       color: var(--danger);
     }
+    .badge.info {
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
     .selectors {
       display: flex;
       flex-wrap: wrap;
@@ -697,6 +701,104 @@
       display: none;
     }
     .toast.visible { display: block; }
+    .cast-lib-apply-box {
+      padding: 8px;
+      border-radius: 6px;
+      background: #f3f7f7;
+      border: 1px solid #cfe0df;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .cast-lib-apply-title {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--accent);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+    }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 40;
+      background: rgba(20, 24, 28, 0.5);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    .modal-backdrop.open {
+      display: flex;
+    }
+    .modal-dialog {
+      width: min(860px, 100%);
+      max-height: 88vh;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.22);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .modal-header {
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      background: #faf9f6;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .modal-header h2 {
+      margin: 0;
+      font-size: 15px;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .modal-body {
+      padding: 14px 16px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .modal-toolbar {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+      justify-content: space-between;
+    }
+    .cast-lib-card {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      background: #fcfbf9;
+    }
+    .cast-lib-card-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .cast-lib-usage {
+      margin-top: 6px;
+      padding-top: 6px;
+      border-top: 1px dashed var(--border);
+      font-size: 11px;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      align-items: center;
+    }
   </style>
 </head>
 <body>
@@ -709,6 +811,7 @@
     <div class="selectors">
       <select id="workSelect"><option value="">作品を選択</option></select>
       <select id="epSelect"><option value="">エピソード</option></select>
+      <button id="openCastLibraryBtn" type="button" title="作品横断で再利用するキャストの管理・試聴・書き出し／読み込み">キャストライブラリ <span id="castLibraryCountBadge" class="badge" style="margin-left:4px;">0</span></button>
       <button id="reloadBtn" type="button">再読込</button>
     </div>
   </header>
@@ -787,6 +890,29 @@
           </div>
         </details>
 
+        <details class="sub-box">
+          <summary>キャストライブラリ自動起用（任意）</summary>
+          <div style="margin-top:8px; display:flex; flex-direction:column; gap:8px;">
+            <label style="font-size:11px; display:flex; align-items:flex-start; gap:5px; line-height:1.45;">
+              <input id="useCastLibraryChk" type="checkbox" style="margin-top:2px;" />
+              <span>登録済みキャストライブラリから合いそうなキャストを優先起用（適任がいなければ新規生成／同一作品内の重複なし）</span>
+            </label>
+            <div class="field" style="margin-bottom:0;">
+              <label for="narratorLibraryCastSelect">ナレーター固定キャスト（任意）</label>
+              <select id="narratorLibraryCastSelect">
+                <option value="">指定なし（作品ごとに設計）</option>
+              </select>
+            </div>
+            <div class="field" style="margin-bottom:0;">
+              <label for="libraryCastModeSelect">自動起用時の参照方式</label>
+              <select id="libraryCastModeSelect">
+                <option value="link" selected>リンク（ライブラリ直参照・作品側で変更時は自動独立）</option>
+                <option value="copy">コピー（作品側へ最初から独立コピー）</option>
+              </select>
+            </div>
+          </div>
+        </details>
+
         <div class="btn-grid">
           <button id="prepareBtn" class="primary full" type="button">下ごしらえ開始（キャスト＋台本＋冒頭合成）</button>
           <button id="castOnlyBtn" type="button">キャスト設計のみ</button>
@@ -830,6 +956,22 @@
           <div class="field">
             <label>人物属性 (必須)</label>
             <input id="newSpAttrInput" type="text" placeholder="例: 高校1年生の女子生徒。控えめで優しい性格。" />
+          </div>
+          <div id="newSpCastLibBox" class="cast-lib-apply-box" style="display:none;">
+            <div class="cast-lib-apply-title">
+              <span>キャストライブラリから即時起用（声生成待ちなし）</span>
+            </div>
+            <div class="row">
+              <select id="newSpLibCastSelect"></select>
+              <button class="small" type="button" onclick="previewSelectedLibraryCast('newSpLibCastSelect')">試聴</button>
+            </div>
+            <div class="row">
+              <select id="newSpLibModeSelect" style="flex:0 0 140px;">
+                <option value="link" selected>リンク参照</option>
+                <option value="copy">独立コピー</option>
+              </select>
+              <button id="createSpeakerFromLibBtn" class="primary small" type="button">ライブラリから即時追加</button>
+            </div>
           </div>
           <div class="field">
             <label>声質描写 voiceCaption (必須: 誰の声かのみ記述)</label>
@@ -981,6 +1123,81 @@
     </section>
   </main>
 
+  <div id="castLibraryModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="castLibraryModalTitle">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h2 id="castLibraryModalTitle">
+          <span>キャストライブラリ</span>
+          <span id="castLibraryModalBadge" class="badge">0件</span>
+        </h2>
+        <div class="row" style="gap:6px;">
+          <button id="toggleNewLibraryCastBtn" class="primary small" type="button">+ 新規キャスト作成</button>
+          <button id="exportAllCastLibraryBtn" class="small" type="button" title="登録済み全キャストを .cast.json バンドルとして書き出し">全件書き出し</button>
+          <select id="castLibraryImportConflictSelect" class="small" style="padding:3px 6px; font-size:11px;" title="インポート時に同じIDが存在した場合の挙動">
+            <option value="rename" selected>衝突時: 別ID採番</option>
+            <option value="overwrite">衝突時: 上書き</option>
+            <option value="skip">衝突時: スキップ</option>
+          </select>
+          <button id="importCastLibraryBtn" class="small" type="button" title=".cast.json バンドルファイルを読み込み">インポート</button>
+          <input id="castLibraryImportFileInput" type="file" accept=".json,.cast.json,application/json" hidden />
+          <button id="closeCastLibraryBtn" class="small" type="button">閉じる</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div style="font-size:12px; color:var(--muted);">
+          別作品でも再利用したい声モデルだけを明示的に登録・管理します（通常の作品キャストは作品固有のままです）。
+        </div>
+
+        <div id="newLibraryCastForm" class="inline-editor" style="display:none; margin-top:0; padding:10px; border:1px solid #cfe0df; border-radius:8px; background:#f6fafa;">
+          <div style="font-size:12px; font-weight:700; color:var(--accent);">キャストライブラリへ新規キャストを単体生成</div>
+          <div class="row">
+            <input id="newLibCastIdInput" type="text" placeholder="ID (任意・半角英数 例: calm_narrator)" />
+            <input id="newLibCastNameInput" type="text" placeholder="表示名 (必須 例: 落ち着いた男性ナレーター)" />
+          </div>
+          <div class="row">
+            <input id="newLibCastTagsInput" type="text" placeholder="タグ（カンマ区切り 例: 男性, ナレーター, 落ち着き）" />
+            <input id="newLibCastDescInput" type="text" placeholder="得意な役柄・メモ（任意）" />
+          </div>
+          <div class="field">
+            <label>声質描写 voiceCaption (必須: 誰の声かのみ記述)</label>
+            <div id="vb-slot-castlib_new"></div>
+            <textarea id="sp-cap-castlib_new" rows="2" placeholder="例: 落ち着いた大人の男性の声。やや低めの音域で、温かみのある豊かな響きと濁りのない滑らかな質感。"></textarea>
+          </div>
+          <div class="row">
+            <div class="field" style="flex:1; margin-bottom:0;">
+              <label>サンプル生成時の基本口調（任意）</label>
+              <input id="sp-inst-castlib_new" type="text" placeholder="自然な抑揚と明瞭な発音で落ち着いて話す。" />
+            </div>
+            <div class="field" style="flex:1; margin-bottom:0;">
+              <label>試聴用サンプル文（任意）</label>
+              <input id="sp-sample-castlib_new" type="text" placeholder="空欄なら既定の挨拶文で生成" />
+            </div>
+          </div>
+          <div class="row">
+            <button id="createLibraryCastBtn" class="primary small" type="button">1発で生成して登録</button>
+            <select id="cand-count-castlib_new" style="flex:0 0 82px;">
+              <option value="3">3候補</option>
+              <option value="4" selected>4候補</option>
+              <option value="5">5候補</option>
+            </select>
+            <button class="small" type="button" onclick="generateCastLibraryCandidates('castlib_new', true)">複数候補を聴き比べ</button>
+            <button id="cancelNewLibraryCastBtn" class="small" type="button">キャンセル</button>
+          </div>
+          <div id="cand-slot-castlib_new"></div>
+        </div>
+
+        <div class="modal-toolbar">
+          <input id="castLibrarySearchInput" type="text" placeholder="名前・ID・タグ・声質・メモで絞り込み..." style="flex:1; min-width:200px;" />
+          <div id="castLibraryTagFilterBar" class="chip-group" style="margin-top:0;"></div>
+        </div>
+
+        <div id="castLibraryList">
+          <div class="empty">まだキャストライブラリに保存されたキャストはありません。</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast"></div>
   <audio id="mainAudio" preload="auto"></audio>
   <audio id="previewAudio" preload="none"></audio>
@@ -995,6 +1212,12 @@
       workKey: "",
       episodeId: "ep_001",
       speakers: [],
+      castLibrary: [],
+      castLibraryUsage: {},
+      castLibrarySearch: "",
+      castLibraryTagFilter: "",
+      editingLibraryCastId: null,
+      editingLibraryCastTab: null,
       episodeCast: { episodeId: "ep_001", speakers: [], updatedAt: "" },
       directionCatalog: { maxStates: 2, emotions: [], intensities: [], states: [] },
       voiceBuilderCatalog: { maxTextures: 2, genders: [], ages: [], pitches: [], resonances: [], textures: [] },
@@ -1031,6 +1254,33 @@
       workSelect: document.getElementById("workSelect"),
       epSelect: document.getElementById("epSelect"),
       reloadBtn: document.getElementById("reloadBtn"),
+      openCastLibraryBtn: document.getElementById("openCastLibraryBtn"),
+      castLibraryCountBadge: document.getElementById("castLibraryCountBadge"),
+      castLibraryModal: document.getElementById("castLibraryModal"),
+      castLibraryModalBadge: document.getElementById("castLibraryModalBadge"),
+      closeCastLibraryBtn: document.getElementById("closeCastLibraryBtn"),
+      toggleNewLibraryCastBtn: document.getElementById("toggleNewLibraryCastBtn"),
+      cancelNewLibraryCastBtn: document.getElementById("cancelNewLibraryCastBtn"),
+      newLibraryCastForm: document.getElementById("newLibraryCastForm"),
+      newLibCastIdInput: document.getElementById("newLibCastIdInput"),
+      newLibCastNameInput: document.getElementById("newLibCastNameInput"),
+      newLibCastTagsInput: document.getElementById("newLibCastTagsInput"),
+      newLibCastDescInput: document.getElementById("newLibCastDescInput"),
+      createLibraryCastBtn: document.getElementById("createLibraryCastBtn"),
+      exportAllCastLibraryBtn: document.getElementById("exportAllCastLibraryBtn"),
+      importCastLibraryBtn: document.getElementById("importCastLibraryBtn"),
+      castLibraryImportFileInput: document.getElementById("castLibraryImportFileInput"),
+      castLibraryImportConflictSelect: document.getElementById("castLibraryImportConflictSelect"),
+      castLibrarySearchInput: document.getElementById("castLibrarySearchInput"),
+      castLibraryTagFilterBar: document.getElementById("castLibraryTagFilterBar"),
+      castLibraryList: document.getElementById("castLibraryList"),
+      useCastLibraryChk: document.getElementById("useCastLibraryChk"),
+      narratorLibraryCastSelect: document.getElementById("narratorLibraryCastSelect"),
+      libraryCastModeSelect: document.getElementById("libraryCastModeSelect"),
+      newSpCastLibBox: document.getElementById("newSpCastLibBox"),
+      newSpLibCastSelect: document.getElementById("newSpLibCastSelect"),
+      newSpLibModeSelect: document.getElementById("newSpLibModeSelect"),
+      createSpeakerFromLibBtn: document.getElementById("createSpeakerFromLibBtn"),
       compressStorageBtn: document.getElementById("compressStorageBtn"),
       refreshStorageBtn: document.getElementById("refreshStorageBtn"),
       storageSummaryBox: document.getElementById("storageSummaryBox"),
@@ -1383,6 +1633,7 @@
           els.annotationModeSelect.value = dirRes.defaultAnnotationMode;
         }
         renderVoiceBuilderSlot("new");
+        renderVoiceBuilderSlot("castlib_new");
       } catch (err) {
         console.error("Failed to load presets:", err);
       }
@@ -1687,6 +1938,609 @@
       }
     };
 
+    function renderCastLibraryCandidatesHtml(prefix, isNew, castId) {
+      const entry = state.voiceCandidateBatches[prefix];
+      if (!entry) return "";
+      const cands = entry.candidates || [];
+      if (!cands.length) {
+        return `<div class="speaker-meta">声候補を生成しています...（完了した候補からここに表示されます）</div>`;
+      }
+      const idArg = castId ? `'${escapeHtml(castId)}'` : "null";
+      return `
+        <div class="candidate-list">
+          <div style="font-size:11px; font-weight:600; color:var(--accent);">聴き比べ候補（${cands.length}件）</div>
+          ${cands
+            .map(
+              (c, i) => `
+            <div class="candidate-item">
+              <span><strong>候補 #${i + 1}</strong> <span class="speaker-id">seed:${c.seed}</span></span>
+              <div class="row" style="flex:0 0 auto;">
+                <button class="small" type="button" onclick="previewSpeaker('${escapeHtml(c.audioUrl)}')">試聴</button>
+                <button class="primary small" type="button" onclick="adoptCastLibraryCandidate('${escapeHtml(prefix)}', '${escapeHtml(entry.batchId)}', '${escapeHtml(c.id)}', ${isNew ? "true" : "false"}, ${idArg})">この声を採用</button>
+              </div>
+            </div>
+          `,
+            )
+            .join("")}
+        </div>
+      `;
+    }
+
+    function renderCastLibraryCandidatesSlot(prefix, isNew, castId) {
+      const slot = document.getElementById(`cand-slot-${prefix}`);
+      if (slot) {
+        const entry = state.voiceCandidateBatches[prefix];
+        slot.innerHTML = renderCastLibraryCandidatesHtml(
+          prefix,
+          isNew,
+          castId ?? entry?.castId ?? null,
+        );
+      }
+    }
+
+    async function refreshCastLibraryCandidateBatch(prefix, batchId, isNew) {
+      if (!batchId) return;
+      try {
+        const prev = state.voiceCandidateBatches[prefix];
+        const res = await apiJson(
+          `/api/cast-library/voice-candidates/${encodeURIComponent(batchId)}`,
+        );
+        if (res.batch) {
+          state.voiceCandidateBatches[prefix] = {
+            ...res.batch,
+            castId: res.batch.speakerId ?? prev?.castId,
+          };
+          renderCastLibraryCandidatesSlot(
+            prefix,
+            isNew,
+            state.voiceCandidateBatches[prefix].castId,
+          );
+        }
+      } catch {
+        // ignore while initializing
+      }
+    }
+
+    window.generateCastLibraryCandidates = async function (prefix, isNew, castId) {
+      const capEl = document.getElementById(`sp-cap-${prefix}`);
+      const instEl = document.getElementById(`sp-inst-${prefix}`);
+      const sampleEl = document.getElementById(`sp-sample-${prefix}`);
+      const countEl = document.getElementById(`cand-count-${prefix}`);
+
+      const voiceCaption = capEl?.value.trim();
+      if (!voiceCaption) {
+        showToast("声質描写 (voiceCaption) を入力または声質ビルダーで組み立ててください");
+        return;
+      }
+      const defaultInstructions = instEl?.value.trim() || undefined;
+      const sampleText = sampleEl?.value.trim() || undefined;
+      const count = Math.min(8, Math.max(1, Number(countEl?.value || 4)));
+
+      try {
+        const res = await apiJson("/api/cast-library/voice-candidates", {
+          method: "POST",
+          body: JSON.stringify({
+            castId: isNew ? undefined : castId,
+            voiceCaption,
+            defaultInstructions,
+            sampleText,
+            count,
+          }),
+        });
+        state.voiceCandidateBatches[prefix] = {
+          batchId: res.batchId,
+          isNew,
+          castId: isNew ? undefined : castId,
+          candidates: [],
+        };
+        renderCastLibraryCandidatesSlot(prefix, isNew, isNew ? undefined : castId);
+        renderJobStatus(res.job);
+        showToast(`キャストライブラリ用に ${count} パターンの声候補を生成開始しました`);
+      } catch (err) {
+        showToast(`候補生成エラー: ${err.message}`);
+      }
+    };
+
+    window.adoptCastLibraryCandidate = async function (prefix, batchId, candidateId, isNew, castId) {
+      const payload = {
+        candidateId,
+        createNew: isNew,
+      };
+      if (isNew) {
+        const name = els.newLibCastNameInput.value.trim();
+        if (!name) {
+          showToast("新規登録するには表示名を入力してください");
+          return;
+        }
+        const tags = (els.newLibCastTagsInput.value || "")
+          .split(/[,、，\n]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        payload.castId = els.newLibCastIdInput.value.trim() || undefined;
+        payload.name = name;
+        payload.tags = tags.length ? tags : undefined;
+        payload.description = els.newLibCastDescInput.value.trim() || undefined;
+        payload.voiceCaption = document.getElementById(`sp-cap-${prefix}`)?.value.trim() || undefined;
+        payload.defaultInstructions = document.getElementById(`sp-inst-${prefix}`)?.value.trim() || undefined;
+      } else {
+        payload.castId = castId;
+        payload.voiceCaption = document.getElementById(`sp-cap-${prefix}`)?.value.trim() || undefined;
+        payload.defaultInstructions = document.getElementById(`sp-inst-${prefix}`)?.value.trim() || undefined;
+      }
+
+      try {
+        const res = await apiJson(
+          `/api/cast-library/voice-candidates/${encodeURIComponent(batchId)}/adopt`,
+          {
+            method: "POST",
+            body: JSON.stringify(payload),
+          },
+        );
+        delete state.voiceCandidateBatches[prefix];
+        if (isNew) {
+          els.newLibCastIdInput.value = "";
+          els.newLibCastNameInput.value = "";
+          els.newLibCastTagsInput.value = "";
+          els.newLibCastDescInput.value = "";
+          const cap = document.getElementById("sp-cap-castlib_new");
+          const inst = document.getElementById("sp-inst-castlib_new");
+          const sample = document.getElementById("sp-sample-castlib_new");
+          if (cap) cap.value = "";
+          if (inst) inst.value = "";
+          if (sample) sample.value = "";
+          els.newLibraryCastForm.style.display = "none";
+          renderCastLibraryCandidatesSlot("castlib_new", true);
+        } else {
+          state.editingLibraryCastId = null;
+          state.editingLibraryCastTab = null;
+        }
+        showToast(`キャストライブラリ「${res.entry.name}」に選択した声を採用しました`);
+        await loadCastLibrary();
+      } catch (err) {
+        showToast(`採用エラー: ${err.message}`);
+      }
+    };
+
+    async function loadCastLibrary() {
+      try {
+        const res = await apiJson("/api/cast-library");
+        state.castLibrary = res.entries || [];
+        state.castLibraryUsage = res.usage || {};
+        renderCastLibrarySelectors();
+        renderCastLibraryModal();
+        if (state.workKey && !state.editingSpeakerId) {
+          renderSpeakers();
+        }
+      } catch (err) {
+        console.error("Failed to load cast library:", err);
+      }
+    }
+
+    function buildCastLibraryOptionHtml(selectedId = "") {
+      return state.castLibrary
+        .map((c) => {
+          const tagsStr = c.tags && c.tags.length > 0 ? ` [${c.tags.slice(0, 3).join("/")}]` : "";
+          return `<option value="${escapeHtml(c.id)}" ${c.id === selectedId ? "selected" : ""}>${escapeHtml(c.name)} (${escapeHtml(c.id)})${escapeHtml(tagsStr)}</option>`;
+        })
+        .join("");
+    }
+
+    function renderCastLibrarySelectors() {
+      const count = state.castLibrary.length;
+      if (els.castLibraryCountBadge) els.castLibraryCountBadge.textContent = String(count);
+      if (els.castLibraryModalBadge) els.castLibraryModalBadge.textContent = `${count}件`;
+      if (els.exportAllCastLibraryBtn) els.exportAllCastLibraryBtn.disabled = count === 0;
+
+      if (els.narratorLibraryCastSelect) {
+        const prev = els.narratorLibraryCastSelect.value;
+        els.narratorLibraryCastSelect.innerHTML =
+          `<option value="">指定なし（作品ごとに設計）</option>` + buildCastLibraryOptionHtml(prev);
+        if (prev && state.castLibrary.some((c) => c.id === prev)) {
+          els.narratorLibraryCastSelect.value = prev;
+        }
+      }
+
+      if (els.newSpCastLibBox && els.newSpLibCastSelect) {
+        if (count === 0) {
+          els.newSpCastLibBox.style.display = "none";
+        } else {
+          const prev = els.newSpLibCastSelect.value;
+          els.newSpCastLibBox.style.display = "flex";
+          els.newSpLibCastSelect.innerHTML = buildCastLibraryOptionHtml(prev);
+        }
+      }
+    }
+
+    window.previewSelectedLibraryCast = function (selectId) {
+      const sel = document.getElementById(selectId);
+      const castId = sel?.value;
+      if (!castId) {
+        showToast("試聴するキャストを選択してください");
+        return;
+      }
+      const entry = state.castLibrary.find((c) => c.id === castId);
+      if (!entry || !entry.sampleAudioUrl) {
+        showToast("試聴用音声が見つかりません");
+        return;
+      }
+      window.previewSpeaker(entry.sampleAudioUrl);
+    };
+
+    function renderCastLibraryModal() {
+      if (!els.castLibraryList) return;
+      const allTags = [...new Set(state.castLibrary.flatMap((c) => c.tags || []))];
+      if (els.castLibraryTagFilterBar) {
+        if (allTags.length === 0) {
+          els.castLibraryTagFilterBar.innerHTML = "";
+        } else {
+          els.castLibraryTagFilterBar.innerHTML = [
+            `<button type="button" class="chip ${!state.castLibraryTagFilter ? "selected" : ""}" onclick="setCastLibraryTagFilter('')">すべて</button>`,
+            ...allTags.map(
+              (t) =>
+                `<button type="button" class="chip ${state.castLibraryTagFilter === t ? "selected" : ""}" onclick="setCastLibraryTagFilter('${escapeHtml(t)}')">${escapeHtml(t)}</button>`,
+            ),
+          ].join("");
+        }
+      }
+
+      if (!state.castLibrary.length) {
+        els.castLibraryList.innerHTML =
+          '<div class="empty">まだキャストライブラリに保存されたキャストはありません。<br />作品の話者カードから「ライブラリへ保存」するか、右上の「+ 新規キャスト作成」から登録できます。</div>';
+        return;
+      }
+
+      const q = (state.castLibrarySearch || "").trim().toLowerCase();
+      const filtered = state.castLibrary.filter((c) => {
+        if (state.castLibraryTagFilter && !(c.tags || []).includes(state.castLibraryTagFilter)) {
+          return false;
+        }
+        if (!q) return true;
+        const hay = [
+          c.id,
+          c.name,
+          ...(c.tags || []),
+          c.description || "",
+          c.voiceCaption || "",
+          c.source?.workTitle || "",
+          c.source?.speakerName || "",
+        ]
+          .join(" ")
+          .toLowerCase();
+        return hay.includes(q);
+      });
+
+      if (!filtered.length) {
+        els.castLibraryList.innerHTML =
+          '<div class="empty">条件に一致するキャストが見つかりません。</div>';
+        return;
+      }
+
+      els.castLibraryList.innerHTML = filtered
+        .map((c) => {
+          const isVoiceEdit =
+            state.editingLibraryCastId === c.id && state.editingLibraryCastTab === "voice";
+          const isMetaEdit =
+            state.editingLibraryCastId === c.id && state.editingLibraryCastTab === "meta";
+          const prefix = `castlib_${c.id}`;
+          const tagsHtml =
+            c.tags && c.tags.length > 0
+              ? `<div class="alias-bar">${c.tags.map((t) => `<span class="alias-pill">#${escapeHtml(t)}</span>`).join("")}</div>`
+              : "";
+          const usages = state.castLibraryUsage[c.id] || [];
+          const usageHtml =
+            usages.length > 0
+              ? `<div class="cast-lib-usage">
+                   <span>利用中 (${usages.length}):</span>
+                   ${usages
+                     .map(
+                       (u) =>
+                         `<span class="badge ${u.mode === "link" ? "info" : ""}">${escapeHtml(u.workTitle)} / ${escapeHtml(u.speakerName)}${u.variantLabel ? `(${escapeHtml(u.variantLabel)})` : ""} [${u.mode === "link" ? "リンク" : "コピー"}]</span>`,
+                     )
+                     .join("")}
+                 </div>`
+              : "";
+          const sourceText = c.source?.workTitle
+            ? `作成元: ${c.source.workTitle} / ${c.source.speakerName || c.source.speakerId}${c.source.variantLabel ? ` (${c.source.variantLabel})` : ""}`
+            : "";
+
+          return `
+            <div class="cast-lib-card">
+              <div class="cast-lib-card-head">
+                <div style="min-width:0; flex:1;">
+                  <div class="row" style="gap:6px;">
+                    <span class="speaker-name">${escapeHtml(c.name)}</span>
+                    <span class="speaker-id">${escapeHtml(c.id)}</span>
+                    ${c.seed !== undefined ? `<span class="badge" title="記録済み生成シード">seed:${c.seed}</span>` : ""}
+                  </div>
+                  ${tagsHtml}
+                </div>
+                <div class="row" style="flex:0 0 auto; gap:4px;">
+                  <button class="small" type="button" onclick="previewSpeaker('${escapeHtml(c.sampleAudioUrl)}')">試聴</button>
+                  <button class="small ${isVoiceEdit ? "primary" : ""}" type="button" onclick="toggleEditLibraryCast('${escapeHtml(c.id)}', 'voice')">${isVoiceEdit ? "閉じる" : "声質再生成"}</button>
+                  <button class="small ${isMetaEdit ? "primary" : ""}" type="button" onclick="toggleEditLibraryCast('${escapeHtml(c.id)}', 'meta')">${isMetaEdit ? "閉じる" : "編集"}</button>
+                  <button class="small" type="button" onclick="exportCastLibrary(['${escapeHtml(c.id)}'])">書き出し</button>
+                  <button class="small danger" type="button" onclick="deleteLibraryCast('${escapeHtml(c.id)}')">削除</button>
+                </div>
+              </div>
+              <div class="speaker-meta" style="margin-top:6px;">
+                ${c.description ? `<div><strong>メモ:</strong> ${escapeHtml(c.description)}</div>` : ""}
+                <div><strong>声指定:</strong> ${escapeHtml(c.voiceCaption)}</div>
+                <div><strong>基本口調:</strong> ${escapeHtml(c.defaultInstructions)}</div>
+                ${sourceText ? `<div style="font-size:11px; margin-top:2px;">${escapeHtml(sourceText)}</div>` : ""}
+              </div>
+              ${usageHtml}
+              ${
+                isMetaEdit
+                  ? `
+                <div class="inline-editor">
+                  <div class="field">
+                    <label>表示名</label>
+                    <input id="lib-meta-name-${escapeHtml(c.id)}" type="text" value="${escapeHtml(c.name)}" />
+                  </div>
+                  <div class="field">
+                    <label>タグ（カンマ区切り）</label>
+                    <input id="lib-meta-tags-${escapeHtml(c.id)}" type="text" value="${escapeHtml((c.tags || []).join(", "))}" placeholder="例: 女性, 10代, 透明感" />
+                  </div>
+                  <div class="field">
+                    <label>得意な役柄・メモ</label>
+                    <input id="lib-meta-desc-${escapeHtml(c.id)}" type="text" value="${escapeHtml(c.description || "")}" />
+                  </div>
+                  <div class="field">
+                    <label>基本口調</label>
+                    <input id="lib-meta-inst-${escapeHtml(c.id)}" type="text" value="${escapeHtml(c.defaultInstructions)}" />
+                  </div>
+                  <div class="row">
+                    <button class="primary small" type="button" onclick="saveLibraryCastMeta('${escapeHtml(c.id)}')">メタデータを保存</button>
+                    <button class="small" type="button" onclick="toggleEditLibraryCast(null)">キャンセル</button>
+                  </div>
+                </div>
+              `
+                  : ""
+              }
+              ${
+                isVoiceEdit
+                  ? `
+                <div class="inline-editor">
+                  <div style="font-size:11px; color:var(--muted);">
+                    ライブラリ側の声を作り直すと、リンク参照中の作品は今後の新規合成から新しい声が使われます（生成済みフレーズは自動一括再合成しません）。
+                  </div>
+                  <div class="field">
+                    <label>声質描写 (voiceCaption)</label>
+                    <div id="vb-slot-${escapeHtml(prefix)}">${renderVoiceBuilderHtml(prefix)}</div>
+                    <textarea id="sp-cap-${escapeHtml(prefix)}" rows="2">${escapeHtml(c.voiceCaption)}</textarea>
+                  </div>
+                  <div class="field">
+                    <label>基本口調</label>
+                    <input id="sp-inst-${escapeHtml(prefix)}" type="text" value="${escapeHtml(c.defaultInstructions)}" />
+                  </div>
+                  <div class="field">
+                    <label>試聴用サンプル文（任意）</label>
+                    <input id="sp-sample-${escapeHtml(prefix)}" type="text" value="${escapeHtml(c.sampleText || "")}" placeholder="空欄なら既定文で生成" />
+                  </div>
+                  <div class="row">
+                    <button class="primary small" type="button" onclick="regenerateLibraryCast('${escapeHtml(c.id)}')">1発で再生成</button>
+                    <select id="cand-count-${escapeHtml(prefix)}" style="flex:0 0 82px;">
+                      <option value="3">3候補</option>
+                      <option value="4" selected>4候補</option>
+                      <option value="5">5候補</option>
+                    </select>
+                    <button class="small" type="button" onclick="generateCastLibraryCandidates('${escapeHtml(prefix)}', false, '${escapeHtml(c.id)}')">複数候補を聴き比べ</button>
+                    <button class="small" type="button" onclick="toggleEditLibraryCast(null)">キャンセル</button>
+                  </div>
+                  <div id="cand-slot-${escapeHtml(prefix)}">${renderCastLibraryCandidatesHtml(prefix, false, c.id)}</div>
+                </div>
+              `
+                  : ""
+              }
+            </div>
+          `;
+        })
+        .join("");
+    }
+
+    window.setCastLibraryTagFilter = function (tag) {
+      state.castLibraryTagFilter = state.castLibraryTagFilter === tag ? "" : tag;
+      renderCastLibraryModal();
+    };
+
+    window.toggleEditLibraryCast = function (castId, tab = "meta") {
+      if (!castId || (state.editingLibraryCastId === castId && state.editingLibraryCastTab === tab)) {
+        state.editingLibraryCastId = null;
+        state.editingLibraryCastTab = null;
+      } else {
+        state.editingLibraryCastId = castId;
+        state.editingLibraryCastTab = tab;
+      }
+      renderCastLibraryModal();
+    };
+
+    window.saveLibraryCastMeta = async function (castId) {
+      const name = document.getElementById(`lib-meta-name-${castId}`)?.value.trim();
+      const tagsRaw = document.getElementById(`lib-meta-tags-${castId}`)?.value || "";
+      const tags = tagsRaw
+        .split(/[,、，\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const description = document.getElementById(`lib-meta-desc-${castId}`)?.value.trim() || "";
+      const defaultInstructions = document.getElementById(`lib-meta-inst-${castId}`)?.value.trim();
+      if (!name) {
+        showToast("表示名を入力してください");
+        return;
+      }
+      try {
+        await apiJson(`/api/cast-library/${encodeURIComponent(castId)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ name, tags, description, defaultInstructions }),
+        });
+        state.editingLibraryCastId = null;
+        state.editingLibraryCastTab = null;
+        showToast("キャストライブラリの情報を更新しました");
+        await loadCastLibrary();
+      } catch (err) {
+        showToast(`更新エラー: ${err.message}`);
+      }
+    };
+
+    window.regenerateLibraryCast = async function (castId) {
+      const prefix = `castlib_${castId}`;
+      const voiceCaption = document.getElementById(`sp-cap-${prefix}`)?.value.trim() || undefined;
+      const defaultInstructions = document.getElementById(`sp-inst-${prefix}`)?.value.trim() || undefined;
+      const sampleText = document.getElementById(`sp-sample-${prefix}`)?.value.trim() || undefined;
+      try {
+        const res = await apiJson(`/api/cast-library/${encodeURIComponent(castId)}/regenerate`, {
+          method: "POST",
+          body: JSON.stringify({ voiceCaption, defaultInstructions, sampleText }),
+        });
+        state.editingLibraryCastId = null;
+        state.editingLibraryCastTab = null;
+        renderCastLibraryModal();
+        renderJobStatus(res.job);
+        showToast("キャストライブラリの声モデル再生成を開始しました");
+      } catch (err) {
+        showToast(`再生成エラー: ${err.message}`);
+      }
+    };
+
+    window.deleteLibraryCast = async function (castId) {
+      const entry = state.castLibrary.find((c) => c.id === castId);
+      const usages = state.castLibraryUsage[castId] || [];
+      const linkCount = usages.filter((u) => u.mode === "link").length;
+      const msg =
+        linkCount > 0
+          ? `キャストライブラリ「${entry?.name || castId}」を削除します。\nリンク参照中の ${linkCount} 件の話者には作品側へ自動で声モデルをコピーして独立化します。よろしいですか？`
+          : `キャストライブラリ「${entry?.name || castId}」を削除します。よろしいですか？`;
+      if (!confirm(msg)) return;
+      try {
+        const res = await apiJson(`/api/cast-library/${encodeURIComponent(castId)}`, {
+          method: "DELETE",
+        });
+        showToast(
+          res.detachedCount > 0
+            ? `削除しました（リンク中だった ${res.detachedCount} 件を作品ローカルへ独立コピー済み）`
+            : `キャストライブラリ「${entry?.name || castId}」を削除しました`,
+        );
+        await loadCastLibrary();
+        if (state.workKey) await loadEpisode();
+      } catch (err) {
+        showToast(`削除エラー: ${err.message}`);
+      }
+    };
+
+    window.exportCastLibrary = function (castIds) {
+      const url =
+        Array.isArray(castIds) && castIds.length > 0
+          ? `/api/cast-library/export?ids=${encodeURIComponent(castIds.join(","))}`
+          : "/api/cast-library/export";
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    };
+
+    function openCastLibraryModal() {
+      els.castLibraryModal.classList.add("open");
+      loadCastLibrary();
+    }
+
+    function closeCastLibraryModal() {
+      els.castLibraryModal.classList.remove("open");
+    }
+
+    window.saveSpeakerToCastLibrary = async function (speakerId, variantId) {
+      if (!state.workKey) return;
+      const key = variantId ? `${speakerId}__${variantId}` : speakerId;
+      const castId = document.getElementById(`save-lib-id-${key}`)?.value.trim() || undefined;
+      const name = document.getElementById(`save-lib-name-${key}`)?.value.trim() || undefined;
+      const tagsRaw = document.getElementById(`save-lib-tags-${key}`)?.value || "";
+      const tags = tagsRaw
+        .split(/[,、，\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const description = document.getElementById(`save-lib-desc-${key}`)?.value.trim() || undefined;
+      const overwrite = Boolean(document.getElementById(`save-lib-overwrite-${key}`)?.checked);
+
+      try {
+        const res = await apiJson("/api/cast-library/from-speaker", {
+          method: "POST",
+          body: JSON.stringify({
+            workKey: state.workKey,
+            speakerId,
+            variantId: variantId || undefined,
+            castId,
+            name,
+            tags: tags.length ? tags : undefined,
+            description,
+            overwrite,
+          }),
+        });
+        state.editingSpeakerId = null;
+        state.editingSpeakerTab = null;
+        state.editingVariantId = null;
+        showToast(`「${res.entry.name} (${res.entry.id})」をキャストライブラリに保存しました`);
+        await loadCastLibrary();
+        renderSpeakers();
+      } catch (err) {
+        showToast(`ライブラリ保存エラー: ${err.message}`);
+      }
+    };
+
+    window.applyCastLibraryToSpeaker = async function (speakerId, variantId) {
+      if (!state.workKey) return;
+      const key = variantId ? `${speakerId}__${variantId}` : speakerId;
+      const castId = document.getElementById(`apply-lib-sel-${key}`)?.value;
+      const mode = document.getElementById(`apply-lib-mode-${key}`)?.value || "link";
+      if (!castId) {
+        showToast("適用するキャストを選択してください");
+        return;
+      }
+      try {
+        const res = await apiJson(
+          `/api/works/${encodeURIComponent(state.workKey)}/speakers/${encodeURIComponent(speakerId)}/apply-cast-library`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              castId,
+              mode,
+              variantId: variantId || undefined,
+              episodeId: state.episodeId,
+              resynthesizeSegments: true,
+            }),
+          },
+        );
+        state.editingSpeakerId = null;
+        state.editingSpeakerTab = null;
+        state.editingVariantId = null;
+        if (res.job) renderJobStatus(res.job);
+        showToast(
+          res.job
+            ? `キャストライブラリを${mode === "link" ? "リンク" : "コピー"}適用し、発言フレーズの再合成を開始しました`
+            : `キャストライブラリを${mode === "link" ? "リンク" : "コピー"}適用しました`,
+        );
+        await Promise.all([loadEpisode(), loadCastLibrary()]);
+      } catch (err) {
+        showToast(`適用エラー: ${err.message}`);
+      }
+    };
+
+    window.detachSpeakerFromCastLibrary = async function (speakerId, variantId) {
+      if (!state.workKey) return;
+      try {
+        await apiJson(
+          `/api/works/${encodeURIComponent(state.workKey)}/speakers/${encodeURIComponent(speakerId)}/detach-cast-library`,
+          {
+            method: "POST",
+            body: JSON.stringify({ variantId: variantId || undefined }),
+          },
+        );
+        showToast("ライブラリとのリンクを解除し、この作品専用の独立コピーにしました");
+        await Promise.all([loadEpisode(), loadCastLibrary()]);
+      } catch (err) {
+        showToast(`リンク解除エラー: ${err.message}`);
+      }
+    };
+
     function formatDirectionLabelClient(dir) {
       if (!dir) return "";
       const parts = [];
@@ -1831,11 +2685,15 @@
         .map((sp) => {
           const isVoiceEdit = state.editingSpeakerId === sp.id && state.editingSpeakerTab === "voice";
           const isMetaEdit = state.editingSpeakerId === sp.id && state.editingSpeakerTab === "meta";
+          const isSaveLib = state.editingSpeakerId === sp.id && state.editingSpeakerTab === "save_lib";
           const isExpanded = state.expandedSpeakerIds.has(sp.id) || state.editingSpeakerId === sp.id;
           const variantCount = (sp.variants || []).length;
           const aliasCount = (sp.aliases || []).length;
+          const linkedLibEntry = sp.libraryCastId
+            ? state.castLibrary.find((c) => c.id === sp.libraryCastId)
+            : null;
           const collapsedMiniBadges = !isExpanded
-            ? `${sp.aliasOf ? `<span class="badge warn speaker-mini-badge" title="別名リンク">別名</span>` : ""}${variantCount > 0 ? `<span class="badge speaker-mini-badge" title="登録済み形態数">形態${variantCount}</span>` : ""}`
+            ? `${sp.libraryLinkMode === "link" ? `<span class="badge info speaker-mini-badge" title="キャストライブラリとリンク中">共有</span>` : ""}${sp.aliasOf ? `<span class="badge warn speaker-mini-badge" title="別名リンク">別名</span>` : ""}${variantCount > 0 ? `<span class="badge speaker-mini-badge" title="登録済み形態数">形態${variantCount}</span>` : ""}`
             : "";
           const collapsedIdSuffix = !isExpanded && aliasCount > 0 ? ` · 別名${aliasCount}` : "";
 
@@ -1881,26 +2739,84 @@
                       state.editingSpeakerId === sp.id &&
                       state.editingSpeakerTab === "variant" &&
                       state.editingVariantId === v.id;
+                    const isVarSaveLib =
+                      state.editingSpeakerId === sp.id &&
+                      state.editingSpeakerTab === "variant_save_lib" &&
+                      state.editingVariantId === v.id;
                     const varCapVal = v.voiceCaption || sp.voiceCaption || "";
+                    const varLibEntry = v.libraryCastId
+                      ? state.castLibrary.find((c) => c.id === v.libraryCastId)
+                      : null;
+                    const varLibBanner = v.libraryCastId
+                      ? v.libraryLinkMode === "link"
+                        ? `<div class="alias-bar" style="align-items:center;">
+                             <span class="badge info">ライブラリリンク → ${escapeHtml(varLibEntry ? `${varLibEntry.name} (${varLibEntry.id})` : v.libraryCastId)}</span>
+                             <button class="small" type="button" onclick="detachSpeakerFromCastLibrary('${escapeHtml(sp.id)}', '${escapeHtml(v.id)}')">独立コピー化</button>
+                           </div>`
+                        : `<div class="alias-bar"><span class="badge">ライブラリ由来(コピー): ${escapeHtml(varLibEntry ? `${varLibEntry.name} (${varLibEntry.id})` : v.libraryCastId)}</span></div>`
+                      : "";
+                    const varApplyLibHtml =
+                      state.castLibrary.length > 0
+                        ? `<div class="cast-lib-apply-box">
+                             <div class="cast-lib-apply-title"><span>キャストライブラリから適用</span></div>
+                             <div class="row">
+                               <select id="apply-lib-sel-${escapeHtml(varPrefix)}">${buildCastLibraryOptionHtml(v.libraryCastId || "")}</select>
+                               <button class="small" type="button" onclick="previewSelectedLibraryCast('apply-lib-sel-${escapeHtml(varPrefix)}')">試聴</button>
+                             </div>
+                             <div class="row">
+                               <select id="apply-lib-mode-${escapeHtml(varPrefix)}" style="flex:0 0 130px;">
+                                 <option value="link" ${(v.libraryLinkMode || "link") === "link" ? "selected" : ""}>リンク参照</option>
+                                 <option value="copy" ${v.libraryLinkMode === "copy" ? "selected" : ""}>独立コピー</option>
+                               </select>
+                               <button class="primary small" type="button" onclick="applyCastLibraryToSpeaker('${escapeHtml(sp.id)}', '${escapeHtml(v.id)}')">この声を適用</button>
+                             </div>
+                           </div>`
+                        : "";
                     return `
                       <div class="variant-item" style="flex-direction:column; align-items:stretch;">
                         <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
                           <div style="min-width:0;">
                             <strong>${escapeHtml(v.label)}</strong>
                             <span class="badge">${v.kind === "evolution" ? "発展形(別声)" : "多面性(声共有)"}</span>
+                            ${varLibBanner}
                             ${dirLabel ? `<div style="color:var(--muted);">既定演出: ${escapeHtml(dirLabel)}</div>` : ""}
                             ${v.voiceCaption ? `<div style="color:var(--muted); margin-top:2px;"><strong>声指定:</strong> ${escapeHtml(v.voiceCaption)}</div>` : ""}
                           </div>
                           <div class="row" style="flex:0 0 auto;">
                             ${v.sampleAudioUrl ? `<button class="small" type="button" onclick="previewSpeaker('${escapeHtml(v.sampleAudioUrl)}')">試聴</button>` : ""}
                             <button class="small" type="button" onclick="toggleEditVariant('${escapeHtml(sp.id)}', '${escapeHtml(v.id)}')">${isVarEdit ? "閉じる" : "声質"}</button>
+                            ${v.kind === "evolution" && v.voiceFile ? `<button class="small ${isVarSaveLib ? "primary" : ""}" type="button" onclick="toggleSaveVariantToLibrary('${escapeHtml(sp.id)}', '${escapeHtml(v.id)}')">${isVarSaveLib ? "閉じる" : "ライブラリ保存"}</button>` : ""}
                             <button class="small danger" type="button" onclick="deleteSpeakerVariant('${escapeHtml(sp.id)}', '${escapeHtml(v.id)}')">削除</button>
                           </div>
                         </div>
                         ${
+                          isVarSaveLib
+                            ? `
+                          <div class="inline-editor" style="margin-top:6px;">
+                            <div style="font-size:11px; color:var(--accent); font-weight:600;">発展形「${escapeHtml(v.label)}」をキャストライブラリへ保存</div>
+                            <div class="row">
+                              <input id="save-lib-id-${escapeHtml(varPrefix)}" type="text" value="${escapeHtml(v.libraryCastId || "")}" placeholder="保存ID (空欄=自動採番)" />
+                              <input id="save-lib-name-${escapeHtml(varPrefix)}" type="text" value="${escapeHtml(`${sp.name}（${v.label}）`)}" placeholder="ライブラリ表示名" />
+                            </div>
+                            <input id="save-lib-tags-${escapeHtml(varPrefix)}" type="text" placeholder="タグ（カンマ区切り 例: 女性, 大人）" />
+                            <input id="save-lib-desc-${escapeHtml(varPrefix)}" type="text" value="${escapeHtml(v.attributes || "")}" placeholder="得意な役柄・メモ" />
+                            <label style="font-size:11px; display:flex; align-items:center; gap:5px;">
+                              <input id="save-lib-overwrite-${escapeHtml(varPrefix)}" type="checkbox" ${v.libraryCastId ? "checked" : ""} />
+                              同じIDが既にあれば上書き更新する
+                            </label>
+                            <div class="row">
+                              <button class="primary small" type="button" onclick="saveSpeakerToCastLibrary('${escapeHtml(sp.id)}', '${escapeHtml(v.id)}')">ライブラリに保存</button>
+                              <button class="small" type="button" onclick="toggleEditVariant(null, null)">キャンセル</button>
+                            </div>
+                          </div>
+                        `
+                            : ""
+                        }
+                        ${
                           isVarEdit
                             ? `
                           <div class="inline-editor" style="margin-top:6px;">
+                            ${varApplyLibHtml}
                             <div class="row">
                               <input id="var-edit-label-${escapeHtml(varPrefix)}" type="text" value="${escapeHtml(v.label)}" placeholder="表示名" />
                               <select id="var-edit-kind-${escapeHtml(varPrefix)}" style="flex:0 0 155px;">
@@ -1967,6 +2883,37 @@
             .map((other) => `<option value="${escapeHtml(other.id)}" ${other.id === "narrator" ? "selected" : ""}>${escapeHtml(other.name)} (${escapeHtml(other.id)})</option>`)
             .join("");
 
+          const libraryProvenanceBanner = sp.libraryCastId
+            ? sp.libraryLinkMode === "link"
+              ? `<div class="alias-bar" style="align-items:center;">
+                   <span class="badge info">ライブラリリンク → ${escapeHtml(linkedLibEntry ? `${linkedLibEntry.name} (${linkedLibEntry.id})` : sp.libraryCastId)}</span>
+                   <button class="small" type="button" onclick="detachSpeakerFromCastLibrary('${escapeHtml(sp.id)}')">独立コピー化</button>
+                 </div>`
+              : `<div class="alias-bar">
+                   <span class="badge">ライブラリ由来(コピー): ${escapeHtml(linkedLibEntry ? `${linkedLibEntry.name} (${linkedLibEntry.id})` : sp.libraryCastId)}</span>
+                 </div>`
+            : "";
+          const applyLibBoxHtml =
+            state.castLibrary.length > 0
+              ? `<div class="cast-lib-apply-box">
+                   <div class="cast-lib-apply-title">
+                     <span>キャストライブラリから声を適用</span>
+                     <button class="small" type="button" onclick="openCastLibraryModal()">一覧を開く</button>
+                   </div>
+                   <div class="row">
+                     <select id="apply-lib-sel-${escapeHtml(sp.id)}">${buildCastLibraryOptionHtml(sp.libraryCastId || "")}</select>
+                     <button class="small" type="button" onclick="previewSelectedLibraryCast('apply-lib-sel-${escapeHtml(sp.id)}')">試聴</button>
+                   </div>
+                   <div class="row">
+                     <select id="apply-lib-mode-${escapeHtml(sp.id)}" style="flex:0 0 130px;">
+                       <option value="link" ${(sp.libraryLinkMode || "link") === "link" ? "selected" : ""}>リンク参照</option>
+                       <option value="copy" ${sp.libraryLinkMode === "copy" ? "selected" : ""}>独立コピー</option>
+                     </select>
+                     <button class="primary small" type="button" onclick="applyCastLibraryToSpeaker('${escapeHtml(sp.id)}')">この声を適用</button>
+                   </div>
+                 </div>`
+              : "";
+
           return `
         <div class="speaker-card expanded">
           <div class="speaker-head">
@@ -1993,7 +2940,9 @@
             <div class="speaker-body-actions">
               <button class="small ${isVoiceEdit ? "primary" : ""}" type="button" onclick="toggleEditSpeaker('${escapeHtml(sp.id)}', 'voice')">${isVoiceEdit ? "声質を閉じる" : "声質"}</button>
               <button class="small ${isMetaEdit ? "primary" : ""}" type="button" onclick="toggleEditSpeaker('${escapeHtml(sp.id)}', 'meta')">${isMetaEdit ? "別名・形態を閉じる" : "別名・形態"}</button>
+              <button class="small ${isSaveLib ? "primary" : ""}" type="button" onclick="toggleEditSpeaker('${escapeHtml(sp.id)}', 'save_lib')">${isSaveLib ? "保存を閉じる" : "ライブラリへ保存"}</button>
             </div>
+            ${libraryProvenanceBanner}
             ${aliasLinkBanner}
             ${aliasesHtml}
             <div class="speaker-meta">
@@ -2002,9 +2951,39 @@
             </div>
             ${variantsHtml}
             ${
+              isSaveLib
+                ? `
+            <div class="inline-editor">
+              <div style="font-size:11px; font-weight:600; color:var(--accent);">再利用したいキャストとしてキャストライブラリへ保存</div>
+              <div class="row">
+                <input id="save-lib-id-${escapeHtml(sp.id)}" type="text" value="${escapeHtml(sp.libraryCastId || "")}" placeholder="保存ID (空欄=自動採番)" />
+                <input id="save-lib-name-${escapeHtml(sp.id)}" type="text" value="${escapeHtml(linkedLibEntry?.name || sp.name)}" placeholder="ライブラリ表示名" />
+              </div>
+              <div class="field">
+                <label>タグ（カンマ区切り・検索＆自動起用用）</label>
+                <input id="save-lib-tags-${escapeHtml(sp.id)}" type="text" value="${escapeHtml((linkedLibEntry?.tags || []).join(", "))}" placeholder="例: 女性, 10代, 透明感, ナレーター" />
+              </div>
+              <div class="field">
+                <label>得意な役柄・メモ</label>
+                <input id="save-lib-desc-${escapeHtml(sp.id)}" type="text" value="${escapeHtml(linkedLibEntry?.description || sp.attributes || "")}" placeholder="他作品で起用する際の目安メモ" />
+              </div>
+              <label style="font-size:11px; display:flex; align-items:center; gap:5px;">
+                <input id="save-lib-overwrite-${escapeHtml(sp.id)}" type="checkbox" ${sp.libraryCastId ? "checked" : ""} />
+                同じIDが既に存在すれば上書き更新する
+              </label>
+              <div class="row">
+                <button class="primary small" type="button" onclick="saveSpeakerToCastLibrary('${escapeHtml(sp.id)}')">キャストライブラリに保存</button>
+                <button class="small" type="button" onclick="toggleEditSpeaker(null)">キャンセル</button>
+              </div>
+            </div>
+          `
+                : ""
+            }
+            ${
               isVoiceEdit
                 ? `
             <div class="inline-editor">
+              ${applyLibBoxHtml}
               <div class="field">
                 <label>声質描写 (voiceCaption: 誰の声かのみ記述)</label>
                 <div id="vb-slot-${escapeHtml(sp.id)}">${renderVoiceBuilderHtml(sp.id)}</div>
@@ -2184,6 +3163,26 @@
       } else {
         state.editingSpeakerId = speakerId;
         state.editingSpeakerTab = "variant";
+        state.editingVariantId = variantId;
+        state.expandedSpeakerIds.add(speakerId);
+      }
+      renderSpeakers();
+    };
+
+    window.toggleSaveVariantToLibrary = function (speakerId, variantId) {
+      if (
+        !speakerId ||
+        !variantId ||
+        (state.editingSpeakerId === speakerId &&
+          state.editingSpeakerTab === "variant_save_lib" &&
+          state.editingVariantId === variantId)
+      ) {
+        state.editingSpeakerId = null;
+        state.editingSpeakerTab = null;
+        state.editingVariantId = null;
+      } else {
+        state.editingSpeakerId = speakerId;
+        state.editingSpeakerTab = "variant_save_lib";
         state.editingVariantId = variantId;
         state.expandedSpeakerIds.add(speakerId);
       }
@@ -3350,6 +4349,9 @@
       const castModel = els.castModelInput.value.trim() || undefined;
       const scriptModel = els.scriptModelInput.value.trim() || undefined;
       const initialSegmentLimit = Math.max(1, Number(els.initialLimitInput.value || 5));
+      const useCastLibrary = Boolean(els.useCastLibraryChk?.checked);
+      const narratorLibraryCastId = els.narratorLibraryCastSelect?.value || undefined;
+      const libraryCastMode = els.libraryCastModeSelect?.value || "link";
 
       try {
         const res = await apiJson(
@@ -3363,6 +4365,9 @@
               castModel,
               scriptModel,
               initialSegmentLimit,
+              useCastLibrary,
+              narratorLibraryCastId,
+              libraryCastMode,
             }),
           },
         );
@@ -3396,6 +4401,145 @@
 
     els.cancelNewSpeakerBtn.addEventListener("click", () => {
       els.newSpeakerForm.style.display = "none";
+    });
+
+    els.createSpeakerFromLibBtn.addEventListener("click", async () => {
+      if (!state.workKey) return;
+      const castId = els.newSpLibCastSelect?.value;
+      const mode = els.newSpLibModeSelect?.value || "link";
+      const speakerId = els.newSpIdInput.value.trim() || undefined;
+      const name = els.newSpNameInput.value.trim();
+      const aliases = (els.newSpAliasesInput.value || "")
+        .split(/[,、，\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const attributes = els.newSpAttrInput.value.trim();
+      if (!castId) {
+        showToast("適用するキャストライブラリを選択してください");
+        return;
+      }
+      if (!name || !attributes) {
+        showToast("表示名と人物属性を入力してください");
+        return;
+      }
+      try {
+        const res = await apiJson(
+          `/api/works/${encodeURIComponent(state.workKey)}/speakers`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              speakerId,
+              name,
+              aliases: aliases.length ? aliases : undefined,
+              attributes,
+              libraryCastId: castId,
+              libraryLinkMode: mode,
+            }),
+          },
+        );
+        els.newSpIdInput.value = "";
+        els.newSpNameInput.value = "";
+        els.newSpAliasesInput.value = "";
+        els.newSpAttrInput.value = "";
+        els.newSpeakerForm.style.display = "none";
+        if (res.speakerId) state.expandedSpeakerIds.add(res.speakerId);
+        showToast(`キャストライブラリから新規話者「${name} (${res.speakerId})」を追加しました`);
+        await Promise.all([loadEpisode(), loadCastLibrary()]);
+      } catch (err) {
+        showToast(`追加エラー: ${err.message}`);
+      }
+    });
+
+    els.openCastLibraryBtn.addEventListener("click", () => openCastLibraryModal());
+    els.closeCastLibraryBtn.addEventListener("click", () => closeCastLibraryModal());
+    els.castLibraryModal.addEventListener("click", (e) => {
+      if (e.target === els.castLibraryModal) closeCastLibraryModal();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && els.castLibraryModal.classList.contains("open")) {
+        closeCastLibraryModal();
+      }
+    });
+    els.castLibrarySearchInput.addEventListener("input", () => {
+      state.castLibrarySearch = els.castLibrarySearchInput.value;
+      renderCastLibraryModal();
+    });
+    els.toggleNewLibraryCastBtn.addEventListener("click", () => {
+      const visible = els.newLibraryCastForm.style.display !== "none";
+      els.newLibraryCastForm.style.display = visible ? "none" : "flex";
+    });
+    els.cancelNewLibraryCastBtn.addEventListener("click", () => {
+      els.newLibraryCastForm.style.display = "none";
+    });
+    els.createLibraryCastBtn.addEventListener("click", async () => {
+      const castId = els.newLibCastIdInput.value.trim() || undefined;
+      const name = els.newLibCastNameInput.value.trim();
+      const tags = (els.newLibCastTagsInput.value || "")
+        .split(/[,、，\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const description = els.newLibCastDescInput.value.trim() || undefined;
+      const voiceCaption = document.getElementById("sp-cap-castlib_new")?.value.trim();
+      const defaultInstructions = document.getElementById("sp-inst-castlib_new")?.value.trim() || undefined;
+      const sampleText = document.getElementById("sp-sample-castlib_new")?.value.trim() || undefined;
+      if (!name || !voiceCaption) {
+        showToast("表示名と声質描写 (voiceCaption) を入力してください");
+        return;
+      }
+      try {
+        const res = await apiJson("/api/cast-library", {
+          method: "POST",
+          body: JSON.stringify({
+            castId,
+            name,
+            tags: tags.length ? tags : undefined,
+            description,
+            voiceCaption,
+            defaultInstructions,
+            sampleText,
+          }),
+        });
+        els.newLibCastIdInput.value = "";
+        els.newLibCastNameInput.value = "";
+        els.newLibCastTagsInput.value = "";
+        els.newLibCastDescInput.value = "";
+        const cap = document.getElementById("sp-cap-castlib_new");
+        const inst = document.getElementById("sp-inst-castlib_new");
+        const sample = document.getElementById("sp-sample-castlib_new");
+        if (cap) cap.value = "";
+        if (inst) inst.value = "";
+        if (sample) sample.value = "";
+        els.newLibraryCastForm.style.display = "none";
+        if (res.job) renderJobStatus(res.job);
+        showToast(`キャストライブラリ「${name}」の声モデル生成を開始しました`);
+      } catch (err) {
+        showToast(`作成エラー: ${err.message}`);
+      }
+    });
+    els.exportAllCastLibraryBtn.addEventListener("click", () => window.exportCastLibrary());
+    els.importCastLibraryBtn.addEventListener("click", () => {
+      els.castLibraryImportFileInput.value = "";
+      els.castLibraryImportFileInput.click();
+    });
+    els.castLibraryImportFileInput.addEventListener("change", async () => {
+      const file = els.castLibraryImportFileInput.files?.[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const bundle = JSON.parse(text);
+        const conflictMode = els.castLibraryImportConflictSelect?.value || "rename";
+        const res = await apiJson("/api/cast-library/import", {
+          method: "POST",
+          body: JSON.stringify({ bundle, conflictMode }),
+        });
+        const imp = (res.imported || []).length;
+        const ovw = (res.overwritten || []).length;
+        const skp = (res.skipped || []).length;
+        showToast(`インポート完了（新規 ${imp}件 / 上書き ${ovw}件 / スキップ ${skp}件）`);
+        await loadCastLibrary();
+      } catch (err) {
+        showToast(`インポートエラー: ${err.message}`);
+      }
     });
 
     els.createSpeakerBtn.addEventListener("click", async () => {
@@ -3622,12 +4766,22 @@
                 }
               }
             }
+            if (ev.job?.kind && ev.job.kind.startsWith("cast_library_candidates:")) {
+              const batchId = ev.job.kind.slice("cast_library_candidates:".length);
+              for (const [prefix, info] of Object.entries(state.voiceCandidateBatches)) {
+                if (info && info.batchId === batchId) {
+                  await refreshCastLibraryCandidateBatch(prefix, batchId, prefix === "castlib_new");
+                }
+              }
+            }
             if (!ev.job.running && state.workKey && !state.editingSegmentId && !state.editingSpeakerId) {
               await loadEpisode();
             }
             if (!ev.job.running) {
               loadStorageUsage(true);
             }
+          } else if (ev.type === "cast_library_updated") {
+            await loadCastLibrary();
           } else if (ev.type === "job_queue_updated") {
             renderJobQueue(ev.queue || []);
           } else if (ev.type === "episode_fetch_updated") {
@@ -3730,7 +4884,13 @@
       if (params.get("work")) state.workKey = params.get("work");
       if (params.get("ep")) state.episodeId = params.get("ep");
 
-      await Promise.all([loadDirectionCatalog(), loadLlmInfo(), loadWorks(true), loadStorageUsage(false)]);
+      await Promise.all([
+        loadDirectionCatalog(),
+        loadLlmInfo(),
+        loadWorks(true),
+        loadCastLibrary(),
+        loadStorageUsage(false),
+      ]);
       if (state.workKey) {
         await loadEpisode();
       } else {
