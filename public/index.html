@@ -254,12 +254,40 @@
       width: 0%;
       transition: width 0.2s ease;
     }
+    .speaker-toolbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 8px;
+      padding: 4px 2px;
+      border-bottom: 1px dashed var(--border);
+    }
+    .speaker-toolbar-meta {
+      font-size: 11px;
+      color: var(--muted);
+      font-weight: 600;
+    }
     .speaker-card, .dict-item {
       border: 1px solid var(--border);
       border-radius: 8px;
       padding: 10px;
       margin-bottom: 8px;
       background: #fcfbf9;
+      text-align: left;
+    }
+    .speaker-card {
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+    .speaker-card.collapsed {
+      padding: 6px 9px;
+      margin-bottom: 5px;
+    }
+    .speaker-card.expanded {
+      padding: 9px 10px;
+      margin-bottom: 8px;
+      background: var(--surface);
+      border-color: #c5d6d5;
     }
     .speaker-head {
       display: flex;
@@ -267,14 +295,81 @@
       align-items: center;
       gap: 6px;
     }
+    .speaker-toggle {
+      border: none;
+      background: transparent;
+      padding: 0;
+      margin: 0;
+      color: inherit;
+      text-align: left;
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      align-items: flex-start;
+      gap: 6px;
+      cursor: pointer;
+    }
+    .speaker-toggle:hover .speaker-name {
+      color: var(--accent);
+    }
+    .speaker-toggle:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+      border-radius: 4px;
+    }
+    .speaker-chevron {
+      flex: 0 0 12px;
+      font-size: 11px;
+      line-height: 1.5;
+      color: var(--muted);
+      user-select: none;
+    }
+    .speaker-title-block {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      flex: 1;
+      line-height: 1.3;
+    }
+    .speaker-title-row {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 4px;
+      min-width: 0;
+    }
     .speaker-name {
       font-weight: 700;
-      font-size: 14px;
+      font-size: 13.5px;
+      word-break: break-word;
     }
     .speaker-id {
       font-size: 11px;
       color: var(--muted);
       font-family: monospace;
+      margin-top: 1px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .speaker-mini-badge {
+      font-size: 10px;
+      padding: 1px 5px;
+      line-height: 1.3;
+    }
+    .speaker-head-actions {
+      flex: 0 0 auto;
+    }
+    .speaker-body {
+      margin-top: 8px;
+      padding-top: 8px;
+      border-top: 1px dashed var(--border);
+    }
+    .speaker-body-actions {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-bottom: 6px;
     }
     .speaker-meta {
       font-size: 12px;
@@ -761,7 +856,14 @@
           </div>
           <div id="cand-slot-new"></div>
         </div>
-        <div id="speakerList" class="empty">まだ話者が登録されていません</div>
+        <div id="speakerListToolbar" class="speaker-toolbar" style="display:none;">
+          <span id="speakerExpandedSummary" class="speaker-toolbar-meta"></span>
+          <div class="row" style="gap:4px;">
+            <button id="expandAllSpeakersBtn" class="small" type="button">すべて展開</button>
+            <button id="collapseAllSpeakersBtn" class="small" type="button">すべて折りたたむ</button>
+          </div>
+        </div>
+        <div id="speakerList"><div class="empty">まだ話者が登録されていません</div></div>
       </div>
 
       <!-- 3. カスタム読み辞書 & 抽出読み候補 -->
@@ -913,6 +1015,8 @@
       editingSpeakerId: null,
       editingSpeakerTab: null,
       editingVariantId: null,
+      expandedSpeakerIds: new Set(),
+      lastSpeakersWorkKey: "",
       currentIndex: -1,
       isPlaying: false,
       playSessionId: 0,
@@ -965,6 +1069,10 @@
       clearJobQueueBtn: document.getElementById("clearJobQueueBtn"),
       jobQueueList: document.getElementById("jobQueueList"),
       speakerList: document.getElementById("speakerList"),
+      speakerListToolbar: document.getElementById("speakerListToolbar"),
+      speakerExpandedSummary: document.getElementById("speakerExpandedSummary"),
+      expandAllSpeakersBtn: document.getElementById("expandAllSpeakersBtn"),
+      collapseAllSpeakersBtn: document.getElementById("collapseAllSpeakersBtn"),
       toggleNewSpeakerBtn: document.getElementById("toggleNewSpeakerBtn"),
       newSpeakerForm: document.getElementById("newSpeakerForm"),
       newSpIdInput: document.getElementById("newSpIdInput"),
@@ -1561,6 +1669,7 @@
           els.newSpSampleInput.value = "";
           els.newSpeakerForm.style.display = "none";
           renderVoiceCandidatesSlot("new", true);
+          if (res.speaker?.id) state.expandedSpeakerIds.add(res.speaker.id);
         } else {
           state.editingSpeakerId = null;
           state.editingSpeakerTab = null;
@@ -1597,6 +1706,10 @@
     }
 
     function applyLoadedEpisodeData(data) {
+      if (state.lastSpeakersWorkKey !== state.workKey) {
+        state.expandedSpeakerIds.clear();
+        state.lastSpeakersWorkKey = state.workKey;
+      }
       state.speakers = data.speakers || [];
       state.episodeCast = data.episodeCast || { episodeId: state.episodeId, speakers: [], updatedAt: "" };
       state.segments = data.segments || [];
@@ -1690,9 +1803,27 @@
 
     function renderSpeakers() {
       if (!state.speakers.length) {
+        state.expandedSpeakerIds.clear();
+        els.speakerListToolbar.style.display = "none";
         els.speakerList.innerHTML = '<div class="empty">まだ話者が登録されていません</div>';
         return;
       }
+      const validIds = new Set(state.speakers.map((sp) => sp.id));
+      for (const id of Array.from(state.expandedSpeakerIds)) {
+        if (!validIds.has(id)) state.expandedSpeakerIds.delete(id);
+      }
+      if (state.editingSpeakerId && validIds.has(state.editingSpeakerId)) {
+        state.expandedSpeakerIds.add(state.editingSpeakerId);
+      }
+
+      const total = state.speakers.length;
+      const expandedCount = state.expandedSpeakerIds.size;
+      els.speakerListToolbar.style.display = "flex";
+      els.speakerExpandedSummary.textContent =
+        expandedCount > 0 ? `${total}名（展開 ${expandedCount}）` : `全 ${total} 名`;
+      els.expandAllSpeakersBtn.disabled = expandedCount >= total;
+      els.collapseAllSpeakersBtn.disabled = expandedCount === 0;
+
       const emotions = state.directionCatalog.emotions || [];
       const states = state.directionCatalog.states || [];
 
@@ -1700,6 +1831,42 @@
         .map((sp) => {
           const isVoiceEdit = state.editingSpeakerId === sp.id && state.editingSpeakerTab === "voice";
           const isMetaEdit = state.editingSpeakerId === sp.id && state.editingSpeakerTab === "meta";
+          const isExpanded = state.expandedSpeakerIds.has(sp.id) || state.editingSpeakerId === sp.id;
+          const variantCount = (sp.variants || []).length;
+          const aliasCount = (sp.aliases || []).length;
+          const collapsedMiniBadges = !isExpanded
+            ? `${sp.aliasOf ? `<span class="badge warn speaker-mini-badge" title="別名リンク">別名</span>` : ""}${variantCount > 0 ? `<span class="badge speaker-mini-badge" title="登録済み形態数">形態${variantCount}</span>` : ""}`
+            : "";
+          const collapsedIdSuffix = !isExpanded && aliasCount > 0 ? ` · 別名${aliasCount}` : "";
+
+          if (!isExpanded) {
+            return `
+        <div class="speaker-card collapsed">
+          <div class="speaker-head">
+            <button
+              type="button"
+              class="speaker-toggle"
+              onclick="toggleSpeakerExpand('${escapeHtml(sp.id)}')"
+              aria-expanded="false"
+              title="展開して詳細・編集を表示"
+            >
+              <span class="speaker-chevron" aria-hidden="true">▸</span>
+              <span class="speaker-title-block">
+                <span class="speaker-title-row">
+                  <span class="speaker-name">${escapeHtml(sp.name)}</span>
+                  ${collapsedMiniBadges}
+                </span>
+                <span class="speaker-id">${escapeHtml(sp.id)}${escapeHtml(collapsedIdSuffix)}</span>
+              </span>
+            </button>
+            <div class="row speaker-head-actions">
+              <button class="small" type="button" onclick="previewSpeaker('${escapeHtml(sp.sampleAudioUrl)}')">試聴</button>
+            </div>
+          </div>
+        </div>
+      `;
+          }
+
           const aliasesHtml =
             sp.aliases && sp.aliases.length > 0
               ? `<div class="alias-bar">${sp.aliases.map((a) => `<span class="alias-pill">別名: ${escapeHtml(a)}</span>`).join("")}</div>`
@@ -1801,28 +1968,42 @@
             .join("");
 
           return `
-        <div class="speaker-card">
+        <div class="speaker-card expanded">
           <div class="speaker-head">
-            <div>
-              <div class="speaker-name">${escapeHtml(sp.name)}</div>
-              <div class="speaker-id">${escapeHtml(sp.id)}</div>
-            </div>
-            <div class="row">
+            <button
+              type="button"
+              class="speaker-toggle"
+              onclick="toggleSpeakerExpand('${escapeHtml(sp.id)}')"
+              aria-expanded="true"
+              title="折りたたむ"
+            >
+              <span class="speaker-chevron" aria-hidden="true">▾</span>
+              <span class="speaker-title-block">
+                <span class="speaker-title-row">
+                  <span class="speaker-name">${escapeHtml(sp.name)}</span>
+                </span>
+                <span class="speaker-id">${escapeHtml(sp.id)}</span>
+              </span>
+            </button>
+            <div class="row speaker-head-actions">
               <button class="small" type="button" onclick="previewSpeaker('${escapeHtml(sp.sampleAudioUrl)}')">試聴</button>
-              <button class="small" type="button" onclick="toggleEditSpeaker('${escapeHtml(sp.id)}', 'voice')">${isVoiceEdit ? "閉じる" : "声質"}</button>
-              <button class="small" type="button" onclick="toggleEditSpeaker('${escapeHtml(sp.id)}', 'meta')">${isMetaEdit ? "閉じる" : "別名・形態"}</button>
             </div>
           </div>
-          ${aliasLinkBanner}
-          ${aliasesHtml}
-          <div class="speaker-meta">
-            <div><strong>属性:</strong> ${escapeHtml(sp.attributes)}</div>
-            <div><strong>声指定:</strong> ${escapeHtml(sp.voiceCaption)}</div>
-          </div>
-          ${variantsHtml}
-          ${
-            isVoiceEdit
-              ? `
+          <div class="speaker-body">
+            <div class="speaker-body-actions">
+              <button class="small ${isVoiceEdit ? "primary" : ""}" type="button" onclick="toggleEditSpeaker('${escapeHtml(sp.id)}', 'voice')">${isVoiceEdit ? "声質を閉じる" : "声質"}</button>
+              <button class="small ${isMetaEdit ? "primary" : ""}" type="button" onclick="toggleEditSpeaker('${escapeHtml(sp.id)}', 'meta')">${isMetaEdit ? "別名・形態を閉じる" : "別名・形態"}</button>
+            </div>
+            ${aliasLinkBanner}
+            ${aliasesHtml}
+            <div class="speaker-meta">
+              <div><strong>属性:</strong> ${escapeHtml(sp.attributes)}</div>
+              <div><strong>声指定:</strong> ${escapeHtml(sp.voiceCaption)}</div>
+            </div>
+            ${variantsHtml}
+            ${
+              isVoiceEdit
+                ? `
             <div class="inline-editor">
               <div class="field">
                 <label>声質描写 (voiceCaption: 誰の声かのみ記述)</label>
@@ -1850,11 +2031,11 @@
               <div id="cand-slot-${escapeHtml(sp.id)}">${renderVoiceCandidatesHtml(sp.id, false)}</div>
             </div>
           `
-              : ""
-          }
-          ${
-            isMetaEdit
-              ? `
+                : ""
+            }
+            ${
+              isMetaEdit
+                ? `
             <div class="inline-editor">
               <div class="field">
                 <label>代表名</label>
@@ -1946,13 +2127,29 @@
               </details>
             </div>
           `
-              : ""
-          }
+                : ""
+            }
+          </div>
         </div>
       `;
         })
         .join("");
     }
+
+    window.toggleSpeakerExpand = function (speakerId) {
+      if (!speakerId) return;
+      if (state.expandedSpeakerIds.has(speakerId)) {
+        state.expandedSpeakerIds.delete(speakerId);
+        if (state.editingSpeakerId === speakerId) {
+          state.editingSpeakerId = null;
+          state.editingSpeakerTab = null;
+          state.editingVariantId = null;
+        }
+      } else {
+        state.expandedSpeakerIds.add(speakerId);
+      }
+      renderSpeakers();
+    };
 
     window.previewSpeaker = function (url) {
       els.previewAudio.src = `${url}?t=${Date.now()}`;
@@ -1968,6 +2165,7 @@
         state.editingSpeakerId = speakerId;
         state.editingSpeakerTab = tab;
         state.editingVariantId = null;
+        state.expandedSpeakerIds.add(speakerId);
       }
       renderSpeakers();
     };
@@ -1987,6 +2185,7 @@
         state.editingSpeakerId = speakerId;
         state.editingSpeakerTab = "variant";
         state.editingVariantId = variantId;
+        state.expandedSpeakerIds.add(speakerId);
       }
       renderSpeakers();
     };
@@ -2848,6 +3047,9 @@
       state.currentIndex = -1;
       state.editingSegmentId = null;
       state.editingSpeakerId = null;
+      state.editingSpeakerTab = null;
+      state.editingVariantId = null;
+      state.expandedSpeakerIds.clear();
       await loadEpisode();
     });
 
@@ -3179,6 +3381,19 @@
       els.newSpeakerForm.style.display = visible ? "none" : "flex";
     });
 
+    els.expandAllSpeakersBtn.addEventListener("click", () => {
+      state.speakers.forEach((sp) => state.expandedSpeakerIds.add(sp.id));
+      renderSpeakers();
+    });
+
+    els.collapseAllSpeakersBtn.addEventListener("click", () => {
+      state.expandedSpeakerIds.clear();
+      state.editingSpeakerId = null;
+      state.editingSpeakerTab = null;
+      state.editingVariantId = null;
+      renderSpeakers();
+    });
+
     els.cancelNewSpeakerBtn.addEventListener("click", () => {
       els.newSpeakerForm.style.display = "none";
     });
@@ -3224,6 +3439,7 @@
         els.newSpInstInput.value = "";
         els.newSpSampleInput.value = "";
         els.newSpeakerForm.style.display = "none";
+        if (res.speakerId) state.expandedSpeakerIds.add(res.speakerId);
         if (res.job) renderJobStatus(res.job);
         showToast(`新規話者「${name} (${res.speakerId})」の声モデル生成を開始しました`);
       } catch (err) {
