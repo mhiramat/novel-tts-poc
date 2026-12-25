@@ -181,10 +181,25 @@ const RegenerateCastLibraryBodySchema = z.object({
   seed: z.number().int().min(0).optional(),
 });
 
+const DeriveCastLibraryBodySchema = z.object({
+  castId: z
+    .string()
+    .regex(/^[a-zA-Z0-9_-]+$/, "castIdは半角英数字・ハイフン・アンダースコアのみ")
+    .optional(),
+  name: z.string().min(1),
+  tags: z.array(z.string()).optional(),
+  description: z.string().optional(),
+  actingInstructions: z.string().min(1),
+  sampleText: z.string().optional(),
+  seed: z.number().int().min(0).optional(),
+});
+
 const GenerateCastLibraryCandidatesBodySchema = z.object({
   castId: z.string().min(1).optional(),
-  voiceCaption: z.string().min(1),
+  parentCastId: z.string().min(1).optional(),
+  voiceCaption: z.string().optional(),
   defaultInstructions: z.string().optional(),
+  actingInstructions: z.string().optional(),
   sampleText: z.string().optional(),
   count: z.number().int().min(1).max(8).default(4),
   seeds: z.array(z.number().int().min(0)).optional(),
@@ -197,6 +212,8 @@ const AdoptCastLibraryCandidateBodySchema = z.object({
     .string()
     .regex(/^[a-zA-Z0-9_-]+$/, "castIdは半角英数字・ハイフン・アンダースコアのみ")
     .optional(),
+  parentCastId: z.string().min(1).optional(),
+  actingInstructions: z.string().min(1).optional(),
   name: z.string().min(1).optional(),
   tags: z.array(z.string()).optional(),
   description: z.string().optional(),
@@ -1469,27 +1486,93 @@ export function createWebApp(deps: {
     }
   });
 
-  // キャストライブラリ用：声候補の複数生成（聴き比べ）API
+  // キャストライブラリ用：親キャストから演じ分け派生キャストを1発生成して別ID登録API（方法A）
+  app.post("/api/cast-library/:parentCastId/derive", async (c) => {
+    if (!pipeline || !jobs) {
+      return c.json({ error: "Preprocess pipeline is not configured" }, 503);
+    }
+    const { parentCastId } = c.req.param();
+    try {
+      const body = DeriveCastLibraryBodySchema.parse(await c.req.json());
+      const { job } = jobs.startJob(
+        {
+          kind: `cast_library_derive:${parentCastId}`,
+          initialPhase: "speaker_regenerate",
+          initialMessage: `親キャスト "${parentCastId}" から演じ分け派生「${body.name}」を生成中`,
+        },
+        ({ signal, report }) =>
+          pipeline.createDerivedCastLibraryEntry({
+            parentCastId,
+            castId: body.castId,
+            name: body.name,
+            tags: body.tags,
+            description: body.description,
+            actingInstructions: body.actingInstructions,
+            sampleText: body.sampleText,
+            seed: body.seed,
+            signal,
+            onProgress: report,
+          }),
+      );
+      return c.json({ status: "started", job }, 202);
+    } catch (err) {
+      return c.json({ error: errorMessageFor(err) }, errorStatusFor(err));
+    }
+  });
+
+  // キャストライブラリ用：声候補の複数生成（聴き比べ／親キャストからの演じ分け候補生成にも対応）API
   app.post("/api/cast-library/voice-candidates", async (c) => {
     if (!pipeline || !jobs) {
       return c.json({ error: "Preprocess pipeline is not configured" }, 503);
     }
     try {
       const body = GenerateCastLibraryCandidatesBodySchema.parse(await c.req.json());
+      let baseVoiceGgufPath: string | undefined;
+      let resolvedVoiceCaption = body.voiceCaption?.trim() || "";
+      let resolvedInstructions =
+        body.actingInstructions?.trim() || body.defaultInstructions?.trim() || undefined;
+
+      if (body.parentCastId) {
+        const parent = await store.getCastLibraryEntry(body.parentCastId);
+        if (!parent) {
+          return c.json(
+            { error: `親キャスト "${body.parentCastId}" が見つかりません。` },
+            404,
+          );
+        }
+        baseVoiceGgufPath = parent.voiceFile;
+        if (!resolvedVoiceCaption) resolvedVoiceCaption = parent.voiceCaption;
+        if (!resolvedInstructions) {
+          return c.json(
+            { error: "演じ分け派生候補の生成には演じ分け指示 (actingInstructions) が必要です。" },
+            400,
+          );
+        }
+      } else if (!resolvedVoiceCaption) {
+        return c.json(
+          { error: "voiceCaption または parentCastId を指定してください。" },
+          400,
+        );
+      }
+
       const batchId = `vb_${Date.now().toString(36)}_${crypto.randomBytes(3).toString("hex")}`;
       const { job } = jobs.startJob(
         {
           kind: `cast_library_candidates:${batchId}`,
           initialPhase: "speaker_regenerate",
-          initialMessage: `キャストライブラリ声候補を ${body.count} 件生成中...`,
+          initialMessage: body.parentCastId
+            ? `親キャスト "${body.parentCastId}" の演じ分け候補を ${body.count} 件生成中...`
+            : `キャストライブラリ声候補を ${body.count} 件生成中...`,
         },
         ({ signal, report }) =>
           pipeline.generateVoiceCandidates({
             workKey: "_cast_library",
             batchId,
             speakerId: body.castId,
-            voiceCaption: body.voiceCaption,
-            defaultInstructions: body.defaultInstructions,
+            baseCastId: body.parentCastId,
+            baseVoiceGgufPath,
+            voiceCaption: resolvedVoiceCaption,
+            defaultInstructions: resolvedInstructions,
             sampleText: body.sampleText,
             count: body.count,
             seeds: body.seeds,
@@ -1533,6 +1616,8 @@ export function createWebApp(deps: {
         candidateId: body.candidateId,
         createNew: body.createNew,
         castId: body.castId,
+        parentCastId: body.parentCastId,
+        actingInstructions: body.actingInstructions,
         name: body.name,
         tags: body.tags,
         description: body.description,

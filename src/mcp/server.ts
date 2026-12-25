@@ -1342,6 +1342,48 @@ export function createNovelMcpServer(deps: {
     },
   );
 
+  // 15.7.5. 親キャストから演じ分け派生キャストを別IDで生成・登録（方法A）
+  server.tool(
+    "derive_cast_library_variant",
+    "キャストライブラリの親キャスト(.voice.gguf)をベースに、演じ分け指示(actingInstructions)とサンプル文から派生.voice.ggufを焼き直し、別IDのキャストとしてライブラリへ登録する",
+    {
+      parentCastId: z.string().min(1).describe("ベースにする親キャストライブラリID"),
+      castId: z
+        .string()
+        .regex(/^[a-zA-Z0-9_-]+$/)
+        .optional()
+        .describe("派生キャストのID（省略時は <parentCastId>_var1 形式で自動採番）"),
+      name: z.string().min(1).describe("派生キャストの表示名（例: 葵・元気モード / 葵・クール悪役）"),
+      actingInstructions: z
+        .string()
+        .min(1)
+        .describe("演じ分けの口調・テンション指示（例: 少し高めのトーンで明るく弾むように早口で話す）"),
+      sampleText: z
+        .string()
+        .optional()
+        .describe("役作り用サンプルセリフ（キャラらしい口調の文を入れるほど演じ分けが定着しやすい）"),
+      tags: z.array(z.string().min(1)).optional().describe("タグ（省略時は親キャストのタグを継承）"),
+      description: z.string().optional().describe("どんな役柄に向くかのメモ"),
+      seed: z.number().int().min(0).optional().describe("生成シード（省略時は自動生成）"),
+    },
+    async (args) => {
+      if (!deps.pipeline) {
+        throw new Error("前処理パイプラインが初期化されていません。");
+      }
+      const entry = await deps.pipeline.createDerivedCastLibraryEntry({
+        parentCastId: args.parentCastId,
+        castId: args.castId,
+        name: args.name,
+        actingInstructions: args.actingInstructions,
+        sampleText: args.sampleText,
+        tags: args.tags,
+        description: args.description,
+        seed: args.seed,
+      });
+      return jsonResult({ status: "derived", entry });
+    },
+  );
+
   // 15.8. キャストライブラリを作品の話者へ適用（link / copy）
   server.tool(
     "apply_cast_library",

@@ -1938,7 +1938,74 @@
       }
     };
 
-    function renderCastLibraryCandidatesHtml(prefix, isNew, castId) {
+    const ACTING_DERIVE_PRESETS = [
+      {
+        id: "cheerful",
+        label: "明るく元気",
+        instructions: "少し高めのトーンで明るく弾むように、テンポよく生き生きと話す。",
+        sampleText: "ねえねえ、聞いてよ！今日はすごくいいことがあったんだ！",
+      },
+      {
+        id: "polite",
+        label: "落ち着き・丁寧",
+        instructions: "落ち着いたテンポで丁寧に、上品で穏やかな抑揚を込めて話す。",
+        sampleText: "お待たせいたしました。どうぞ、こちらへお掛けください。",
+      },
+      {
+        id: "cool",
+        label: "クール・冷淡",
+        instructions: "感情を抑えて低く落ち着いたトーンで、淡々と冷ややかに話す。",
+        sampleText: "……そうか。それが君の結論なら、これ以上言うことはない。",
+      },
+      {
+        id: "languid",
+        label: "気だるげ・脱力",
+        instructions: "力を抜いてややゆっくりと、気だるげでアンニュイな雰囲気で話す。",
+        sampleText: "はあ……めんどくさいなぁ。もう少しだけ、このままにしててよ。",
+      },
+      {
+        id: "whisper",
+        label: "ささやき・親密",
+        instructions: "息遣いを近く感じるほど声を落とし、優しく囁くように親密に話す。",
+        sampleText: "しっ……静かに。誰にも聞こえないように、今だけ教えてあげる。",
+      },
+      {
+        id: "strong",
+        label: "力強く勇ましい",
+        instructions: "腹から声を出し、自信と芯の強さを込めて力強くハキハキ話す。",
+        sampleText: "心配するな！どんな困難が立ち塞がっても、必ず乗り越えてみせる！",
+      },
+      {
+        id: "shy",
+        label: "控えめ・おどおど",
+        instructions: "少し自信なさげに声量を抑え、遠慮がちにたどたどしく話す。",
+        sampleText: "あ、あの……すみません。私なんかが話しかけて、大丈夫でしょうか……。",
+      },
+      {
+        id: "teasing",
+        label: "からかい・妖艶",
+        instructions: "余裕のある笑みを滲ませ、相手をからかうように艶のある抑揚で話す。",
+        sampleText: "ふふ、そんなに慌ててどうしたの？顔に全部書いてあるわよ。",
+      },
+    ];
+
+    window.applyActingDerivePreset = function (parentCastId, presetId) {
+      const preset = ACTING_DERIVE_PRESETS.find((p) => p.id === presetId);
+      if (!preset) return;
+      const instEl = document.getElementById(`derive-inst-${parentCastId}`);
+      const sampleEl = document.getElementById(`derive-sample-${parentCastId}`);
+      const idEl = document.getElementById(`derive-id-${parentCastId}`);
+      const nameEl = document.getElementById(`derive-name-${parentCastId}`);
+      const parent = state.castLibrary.find((c) => c.id === parentCastId);
+      if (instEl) instEl.value = preset.instructions;
+      if (sampleEl && !sampleEl.value.trim()) sampleEl.value = preset.sampleText;
+      if (idEl && !idEl.value.trim()) idEl.value = `${parentCastId}_${preset.id}`;
+      if (nameEl && !nameEl.value.trim() && parent) {
+        nameEl.value = `${parent.name}（${preset.label}）`;
+      }
+    };
+
+    function renderCastLibraryCandidatesHtml(prefix, isNew, castId, parentCastId) {
       const entry = state.voiceCandidateBatches[prefix];
       if (!entry) return "";
       const cands = entry.candidates || [];
@@ -1946,6 +2013,7 @@
         return `<div class="speaker-meta">声候補を生成しています...（完了した候補からここに表示されます）</div>`;
       }
       const idArg = castId ? `'${escapeHtml(castId)}'` : "null";
+      const parentArg = parentCastId ? `'${escapeHtml(parentCastId)}'` : "null";
       return `
         <div class="candidate-list">
           <div style="font-size:11px; font-weight:600; color:var(--accent);">聴き比べ候補（${cands.length}件）</div>
@@ -1956,7 +2024,7 @@
               <span><strong>候補 #${i + 1}</strong> <span class="speaker-id">seed:${c.seed}</span></span>
               <div class="row" style="flex:0 0 auto;">
                 <button class="small" type="button" onclick="previewSpeaker('${escapeHtml(c.audioUrl)}')">試聴</button>
-                <button class="primary small" type="button" onclick="adoptCastLibraryCandidate('${escapeHtml(prefix)}', '${escapeHtml(entry.batchId)}', '${escapeHtml(c.id)}', ${isNew ? "true" : "false"}, ${idArg})">この声を採用</button>
+                <button class="primary small" type="button" onclick="adoptCastLibraryCandidate('${escapeHtml(prefix)}', '${escapeHtml(entry.batchId)}', '${escapeHtml(c.id)}', ${isNew ? "true" : "false"}, ${idArg}, ${parentArg})">この声を採用</button>
               </div>
             </div>
           `,
@@ -1966,7 +2034,7 @@
       `;
     }
 
-    function renderCastLibraryCandidatesSlot(prefix, isNew, castId) {
+    function renderCastLibraryCandidatesSlot(prefix, isNew, castId, parentCastId) {
       const slot = document.getElementById(`cand-slot-${prefix}`);
       if (slot) {
         const entry = state.voiceCandidateBatches[prefix];
@@ -1974,6 +2042,7 @@
           prefix,
           isNew,
           castId ?? entry?.castId ?? null,
+          parentCastId ?? entry?.parentCastId ?? entry?.baseCastId ?? null,
         );
       }
     }
@@ -1988,18 +2057,56 @@
         if (res.batch) {
           state.voiceCandidateBatches[prefix] = {
             ...res.batch,
+            isNew,
             castId: res.batch.speakerId ?? prev?.castId,
+            parentCastId: res.batch.baseCastId ?? prev?.parentCastId,
           };
           renderCastLibraryCandidatesSlot(
             prefix,
             isNew,
             state.voiceCandidateBatches[prefix].castId,
+            state.voiceCandidateBatches[prefix].parentCastId,
           );
         }
       } catch {
         // ignore while initializing
       }
     }
+
+    window.generateDerivedCastLibraryCandidates = async function (parentCastId) {
+      const prefix = `castlib_derive_${parentCastId}`;
+      const actingInstructions = document.getElementById(`derive-inst-${parentCastId}`)?.value.trim();
+      const sampleText = document.getElementById(`derive-sample-${parentCastId}`)?.value.trim() || undefined;
+      const countEl = document.getElementById(`cand-count-${prefix}`);
+      const count = Math.min(8, Math.max(1, Number(countEl?.value || 4)));
+
+      if (!actingInstructions) {
+        showToast("演じ分け指示 (instructions) を入力するかプリセットから選択してください");
+        return;
+      }
+      try {
+        const res = await apiJson("/api/cast-library/voice-candidates", {
+          method: "POST",
+          body: JSON.stringify({
+            parentCastId,
+            actingInstructions,
+            sampleText,
+            count,
+          }),
+        });
+        state.voiceCandidateBatches[prefix] = {
+          batchId: res.batchId,
+          isNew: true,
+          parentCastId,
+          candidates: [],
+        };
+        renderCastLibraryCandidatesSlot(prefix, true, null, parentCastId);
+        renderJobStatus(res.job);
+        showToast(`親キャストから ${count} パターンの演じ分け候補を生成開始しました`);
+      } catch (err) {
+        showToast(`候補生成エラー: ${err.message}`);
+      }
+    };
 
     window.generateCastLibraryCandidates = async function (prefix, isNew, castId) {
       const capEl = document.getElementById(`sp-cap-${prefix}`);
@@ -2041,12 +2148,39 @@
       }
     };
 
-    window.adoptCastLibraryCandidate = async function (prefix, batchId, candidateId, isNew, castId) {
+    window.adoptCastLibraryCandidate = async function (
+      prefix,
+      batchId,
+      candidateId,
+      isNew,
+      castId,
+      parentCastId,
+    ) {
       const payload = {
         candidateId,
         createNew: isNew,
       };
-      if (isNew) {
+      const isDerive = Boolean(parentCastId);
+      if (isDerive) {
+        const name = document.getElementById(`derive-name-${parentCastId}`)?.value.trim();
+        if (!name) {
+          showToast("派生キャストとして登録するには表示名を入力してください");
+          return;
+        }
+        const tags = (document.getElementById(`derive-tags-${parentCastId}`)?.value || "")
+          .split(/[,、，\n]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        payload.createNew = true;
+        payload.parentCastId = parentCastId;
+        payload.castId = document.getElementById(`derive-id-${parentCastId}`)?.value.trim() || undefined;
+        payload.name = name;
+        payload.tags = tags.length ? tags : undefined;
+        payload.description = document.getElementById(`derive-desc-${parentCastId}`)?.value.trim() || undefined;
+        payload.actingInstructions =
+          document.getElementById(`derive-inst-${parentCastId}`)?.value.trim() || undefined;
+        payload.defaultInstructions = payload.actingInstructions;
+      } else if (isNew) {
         const name = els.newLibCastNameInput.value.trim();
         if (!name) {
           showToast("新規登録するには表示名を入力してください");
@@ -2077,7 +2211,10 @@
           },
         );
         delete state.voiceCandidateBatches[prefix];
-        if (isNew) {
+        if (isDerive) {
+          state.editingLibraryCastId = null;
+          state.editingLibraryCastTab = null;
+        } else if (isNew) {
           els.newLibCastIdInput.value = "";
           els.newLibCastNameInput.value = "";
           els.newLibCastTagsInput.value = "";
@@ -2094,7 +2231,11 @@
           state.editingLibraryCastId = null;
           state.editingLibraryCastTab = null;
         }
-        showToast(`キャストライブラリ「${res.entry.name}」に選択した声を採用しました`);
+        showToast(
+          isDerive
+            ? `演じ分け派生キャスト「${res.entry.name} (${res.entry.id})」を登録しました`
+            : `キャストライブラリ「${res.entry.name}」に選択した声を採用しました`,
+        );
         await loadCastLibrary();
       } catch (err) {
         showToast(`採用エラー: ${err.message}`);
@@ -2215,13 +2356,27 @@
         return;
       }
 
+      const childCountMap = new Map();
+      for (const item of state.castLibrary) {
+        if (item.parentCastId) {
+          childCountMap.set(item.parentCastId, (childCountMap.get(item.parentCastId) || 0) + 1);
+        }
+      }
+
       els.castLibraryList.innerHTML = filtered
         .map((c) => {
           const isVoiceEdit =
             state.editingLibraryCastId === c.id && state.editingLibraryCastTab === "voice";
           const isMetaEdit =
             state.editingLibraryCastId === c.id && state.editingLibraryCastTab === "meta";
+          const isDerive =
+            state.editingLibraryCastId === c.id && state.editingLibraryCastTab === "derive";
           const prefix = `castlib_${c.id}`;
+          const derivePrefix = `castlib_derive_${c.id}`;
+          const parentEntry = c.parentCastId
+            ? state.castLibrary.find((p) => p.id === c.parentCastId)
+            : null;
+          const childCount = childCountMap.get(c.id) || 0;
           const tagsHtml =
             c.tags && c.tags.length > 0
               ? `<div class="alias-bar">${c.tags.map((t) => `<span class="alias-pill">#${escapeHtml(t)}</span>`).join("")}</div>`
@@ -2244,18 +2399,21 @@
             : "";
 
           return `
-            <div class="cast-lib-card">
+            <div class="cast-lib-card" ${c.parentCastId ? 'style="border-left: 3px solid var(--accent);"' : ""}>
               <div class="cast-lib-card-head">
                 <div style="min-width:0; flex:1;">
                   <div class="row" style="gap:6px;">
                     <span class="speaker-name">${escapeHtml(c.name)}</span>
                     <span class="speaker-id">${escapeHtml(c.id)}</span>
+                    ${c.parentCastId ? `<span class="badge info" title="親キャストの声質をベースに演じ分け派生生成">派生元: ${escapeHtml(parentEntry ? parentEntry.name : c.parentCastId)}</span>` : ""}
+                    ${childCount > 0 ? `<span class="badge" title="このキャストから作成された演じ分け派生数">派生 ${childCount}件</span>` : ""}
                     ${c.seed !== undefined ? `<span class="badge" title="記録済み生成シード">seed:${c.seed}</span>` : ""}
                   </div>
                   ${tagsHtml}
                 </div>
                 <div class="row" style="flex:0 0 auto; gap:4px;">
                   <button class="small" type="button" onclick="previewSpeaker('${escapeHtml(c.sampleAudioUrl)}')">試聴</button>
+                  <button class="small ${isDerive ? "primary" : ""}" type="button" onclick="toggleEditLibraryCast('${escapeHtml(c.id)}', 'derive')" title="この声質(.voice.gguf)をベースに演じ分けバリアントを別IDで作成">${isDerive ? "閉じる" : "演じ分け派生"}</button>
                   <button class="small ${isVoiceEdit ? "primary" : ""}" type="button" onclick="toggleEditLibraryCast('${escapeHtml(c.id)}', 'voice')">${isVoiceEdit ? "閉じる" : "声質再生成"}</button>
                   <button class="small ${isMetaEdit ? "primary" : ""}" type="button" onclick="toggleEditLibraryCast('${escapeHtml(c.id)}', 'meta')">${isMetaEdit ? "閉じる" : "編集"}</button>
                   <button class="small" type="button" onclick="exportCastLibrary(['${escapeHtml(c.id)}'])">書き出し</button>
@@ -2264,11 +2422,62 @@
               </div>
               <div class="speaker-meta" style="margin-top:6px;">
                 ${c.description ? `<div><strong>メモ:</strong> ${escapeHtml(c.description)}</div>` : ""}
+                ${c.actingInstructions ? `<div><strong>演じ分け指示:</strong> ${escapeHtml(c.actingInstructions)}</div>` : ""}
                 <div><strong>声指定:</strong> ${escapeHtml(c.voiceCaption)}</div>
                 <div><strong>基本口調:</strong> ${escapeHtml(c.defaultInstructions)}</div>
                 ${sourceText ? `<div style="font-size:11px; margin-top:2px;">${escapeHtml(sourceText)}</div>` : ""}
               </div>
               ${usageHtml}
+              ${
+                isDerive
+                  ? `
+                <div class="inline-editor" style="background:#f6fafa; padding:10px; border-radius:6px; border:1px solid #cfe0df;">
+                  <div style="font-size:12px; font-weight:700; color:var(--accent);">
+                    「${escapeHtml(c.name)}」の声質をベースに演じ分け派生キャストを別IDで作成
+                  </div>
+                  <div style="font-size:11px; color:var(--muted);">
+                    親の .voice.gguf を参照声にして役作りサンプルを生成し、新しい .voice.gguf へ焼き直します。作成した別IDは各作品のキャラへ自由に割り当てられます。
+                  </div>
+                  <div class="row">
+                    <input id="derive-id-${escapeHtml(c.id)}" type="text" placeholder="派生ID (空欄=自動採番 例: ${escapeHtml(c.id)}_cheerful)" />
+                    <input id="derive-name-${escapeHtml(c.id)}" type="text" placeholder="派生キャスト名 (必須 例: ${escapeHtml(c.name)}・元気Ver)" />
+                  </div>
+                  <div class="field" style="margin-bottom:2px;">
+                    <label>クイック演技プリセット（クリックで下欄へ入力）</label>
+                    <div class="chip-group">
+                      ${ACTING_DERIVE_PRESETS.map(
+                        (p) =>
+                          `<button type="button" class="chip" onclick="applyActingDerivePreset('${escapeHtml(c.id)}', '${escapeHtml(p.id)}')">${escapeHtml(p.label)}</button>`,
+                      ).join("")}
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label>演じ分け指示 instructions（必須：口調・テンション・声の張りなど）</label>
+                    <textarea id="derive-inst-${escapeHtml(c.id)}" rows="2" placeholder="例: 少し高めのトーンで明るく弾むように、テンポよく生き生きと話す。"></textarea>
+                  </div>
+                  <div class="field">
+                    <label>役作り用サンプル文（任意：キャラらしいセリフを入れるほど演じ分けが定着します）</label>
+                    <input id="derive-sample-${escapeHtml(c.id)}" type="text" placeholder="空欄なら親キャストのサンプル文を使用" />
+                  </div>
+                  <div class="row">
+                    <input id="derive-tags-${escapeHtml(c.id)}" type="text" value="${escapeHtml((c.tags || []).join(", "))}" placeholder="タグ（カンマ区切り・親タグ初期入力）" />
+                    <input id="derive-desc-${escapeHtml(c.id)}" type="text" placeholder="向いている役柄・メモ（任意）" />
+                  </div>
+                  <div class="row">
+                    <button class="primary small" type="button" onclick="deriveLibraryCast('${escapeHtml(c.id)}')">1発で派生を生成して登録</button>
+                    <select id="cand-count-${escapeHtml(derivePrefix)}" style="flex:0 0 82px;">
+                      <option value="3">3候補</option>
+                      <option value="4" selected>4候補</option>
+                      <option value="5">5候補</option>
+                    </select>
+                    <button class="small" type="button" onclick="generateDerivedCastLibraryCandidates('${escapeHtml(c.id)}')">複数候補を聴き比べ</button>
+                    <button class="small" type="button" onclick="toggleEditLibraryCast(null)">キャンセル</button>
+                  </div>
+                  <div id="cand-slot-${escapeHtml(derivePrefix)}">${renderCastLibraryCandidatesHtml(derivePrefix, true, null, c.id)}</div>
+                </div>
+              `
+                  : ""
+              }
               ${
                 isMetaEdit
                   ? `
@@ -2378,6 +2587,47 @@
         await loadCastLibrary();
       } catch (err) {
         showToast(`更新エラー: ${err.message}`);
+      }
+    };
+
+    window.deriveLibraryCast = async function (parentCastId) {
+      const castId = document.getElementById(`derive-id-${parentCastId}`)?.value.trim() || undefined;
+      const name = document.getElementById(`derive-name-${parentCastId}`)?.value.trim();
+      const actingInstructions = document.getElementById(`derive-inst-${parentCastId}`)?.value.trim();
+      const sampleText = document.getElementById(`derive-sample-${parentCastId}`)?.value.trim() || undefined;
+      const tagsRaw = document.getElementById(`derive-tags-${parentCastId}`)?.value || "";
+      const tags = tagsRaw
+        .split(/[,、，\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const description = document.getElementById(`derive-desc-${parentCastId}`)?.value.trim() || undefined;
+
+      if (!name || !actingInstructions) {
+        showToast("派生キャスト名と演じ分け指示 (instructions) を入力してください");
+        return;
+      }
+      try {
+        const res = await apiJson(
+          `/api/cast-library/${encodeURIComponent(parentCastId)}/derive`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              castId,
+              name,
+              actingInstructions,
+              sampleText,
+              tags: tags.length ? tags : undefined,
+              description,
+            }),
+          },
+        );
+        state.editingLibraryCastId = null;
+        state.editingLibraryCastTab = null;
+        renderCastLibraryModal();
+        if (res.job) renderJobStatus(res.job);
+        showToast(`演じ分け派生キャスト「${name}」の生成を開始しました`);
+      } catch (err) {
+        showToast(`派生生成エラー: ${err.message}`);
       }
     };
 
@@ -4770,7 +5020,7 @@
               const batchId = ev.job.kind.slice("cast_library_candidates:".length);
               for (const [prefix, info] of Object.entries(state.voiceCandidateBatches)) {
                 if (info && info.batchId === batchId) {
-                  await refreshCastLibraryCandidateBatch(prefix, batchId, prefix === "castlib_new");
+                  await refreshCastLibraryCandidateBatch(prefix, batchId, Boolean(info.isNew));
                 }
               }
             }

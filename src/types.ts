@@ -130,6 +130,10 @@ export interface CastLibraryEntry {
   name: string;
   tags?: string[];
   description?: string;
+  /** 親キャストの .voice.gguf から演じ分け派生生成した場合の親キャストID */
+  parentCastId?: string;
+  /** 演じ分け派生生成時に指定した演技・口調指示 (instructions) */
+  actingInstructions?: string;
   voiceCaption: string;
   defaultInstructions: string;
   seed?: number;
@@ -146,6 +150,8 @@ export interface CastLibraryBundleItem {
   name: string;
   tags?: string[];
   description?: string;
+  parentCastId?: string;
+  actingInstructions?: string;
   voiceCaption: string;
   defaultInstructions: string;
   seed?: number;

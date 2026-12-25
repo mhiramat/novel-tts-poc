@@ -511,6 +511,116 @@ export class IrodoriClient {
   }
 
   /**
+   * 既存の親 .voice.gguf と演じ分け指示 (instructions) ＋ 任意シードから、
+   * 派生キャスト試聴用の候補サンプル音声(WAV)を生成する（方法A: 同一声質ベースの演じ分け）。
+   */
+  async generateDerivedVoiceCandidate(params: {
+    baseVoiceGgufPath: string;
+    instructions: string;
+    sampleText: string;
+    seed?: number;
+    outputWavPath: string;
+  }): Promise<void> {
+    return this.enqueue(async () => {
+      await fs.mkdir(path.dirname(params.outputWavPath), { recursive: true });
+      const safeSampleText =
+        sanitizeIrodoriText(params.sampleText) || params.sampleText.trim();
+      const instructions = params.instructions.trim() || undefined;
+
+      if (this.mode === "worker") {
+        const voiceEntry = await this.registerVoiceFile(params.baseVoiceGgufPath);
+        await this.synthesizeViaWorker({
+          voice: voiceEntry.name,
+          requiredVoices: [voiceEntry],
+          text: safeSampleText,
+          instructions,
+          seed: params.seed,
+          outputWavPath: params.outputWavPath,
+        });
+        return;
+      }
+
+      const sayArgs = [
+        "say",
+        this.model,
+        "--voice",
+        params.baseVoiceGgufPath,
+        ...(instructions ? ["--instructions", instructions] : []),
+        ...(typeof params.seed === "number" && Number.isInteger(params.seed) && params.seed >= 0
+          ? ["--seed", String(params.seed)]
+          : []),
+        ...this.commonRuntimeFlags(),
+        "--text",
+        safeSampleText,
+        "-o",
+        params.outputWavPath,
+      ];
+      await this.runIrodori(sayArgs);
+    });
+  }
+
+  /**
+   * 既存の親 .voice.gguf をベースに演じ分けサンプル音声(WAV)を生成し、
+   * それを新たな派生 .voice.gguf へ焼き直す（2段焼き演じ分けバリアント生成）。
+   */
+  async createDerivedVoiceFromBase(params: {
+    baseVoiceGgufPath: string;
+    instructions: string;
+    sampleText: string;
+    seed?: number;
+    sampleWavPath: string;
+    voiceGgufPath: string;
+  }): Promise<void> {
+    return this.enqueue(async () => {
+      await fs.mkdir(path.dirname(params.sampleWavPath), { recursive: true });
+      await fs.mkdir(path.dirname(params.voiceGgufPath), { recursive: true });
+
+      const safeSampleText =
+        sanitizeIrodoriText(params.sampleText) || params.sampleText.trim();
+      const instructions = params.instructions.trim() || undefined;
+
+      if (this.mode === "worker") {
+        const voiceEntry = await this.registerVoiceFile(params.baseVoiceGgufPath);
+        await this.synthesizeViaWorker({
+          voice: voiceEntry.name,
+          requiredVoices: [voiceEntry],
+          text: safeSampleText,
+          instructions,
+          seed: params.seed,
+          outputWavPath: params.sampleWavPath,
+        });
+      } else {
+        const sayArgs = [
+          "say",
+          this.model,
+          "--voice",
+          params.baseVoiceGgufPath,
+          ...(instructions ? ["--instructions", instructions] : []),
+          ...(typeof params.seed === "number" && Number.isInteger(params.seed) && params.seed >= 0
+            ? ["--seed", String(params.seed)]
+            : []),
+          ...this.commonRuntimeFlags(),
+          "--text",
+          safeSampleText,
+          "-o",
+          params.sampleWavPath,
+        ];
+        await this.runIrodori(sayArgs);
+      }
+
+      await this.runIrodori([
+        "voice",
+        "--model",
+        this.model,
+        params.sampleWavPath,
+        params.voiceGgufPath,
+      ]);
+
+      await this.registerVoiceFile(params.voiceGgufPath);
+    });
+  }
+
+  /**
    * 既存のサンプルWAVファイルを .voice.gguf へ変換して登録する（聴き比べ候補の採用用）。
    */
   async convertSampleWavToVoiceGguf(params: {

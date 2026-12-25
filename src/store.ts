@@ -62,6 +62,9 @@ function normalizeTags(tags: string[] | undefined): string[] | undefined {
 function normalizeCastLibraryEntry(entry: CastLibraryEntry): CastLibraryEntry {
   const tags = normalizeTags(entry.tags);
   const description = entry.description?.trim() || undefined;
+  const rawParent = entry.parentCastId?.trim();
+  const parentCastId = rawParent && rawParent !== entry.id.trim() ? rawParent : undefined;
+  const actingInstructions = entry.actingInstructions?.trim() || undefined;
   const sampleText = entry.sampleText?.trim() || undefined;
   const seed =
     typeof entry.seed === "number" && Number.isInteger(entry.seed) && entry.seed >= 0
@@ -73,6 +76,8 @@ function normalizeCastLibraryEntry(entry: CastLibraryEntry): CastLibraryEntry {
     name: entry.name.trim(),
     ...(tags ? { tags } : { tags: undefined }),
     ...(description ? { description } : { description: undefined }),
+    ...(parentCastId ? { parentCastId } : { parentCastId: undefined }),
+    ...(actingInstructions ? { actingInstructions } : { actingInstructions: undefined }),
     voiceCaption: entry.voiceCaption.trim(),
     defaultInstructions: entry.defaultInstructions.trim(),
     ...(seed !== undefined ? { seed } : { seed: undefined }),
@@ -1933,6 +1938,8 @@ export class WorkStore {
         name: entry.name,
         ...(entry.tags ? { tags: entry.tags } : {}),
         ...(entry.description ? { description: entry.description } : {}),
+        ...(entry.parentCastId ? { parentCastId: entry.parentCastId } : {}),
+        ...(entry.actingInstructions ? { actingInstructions: entry.actingInstructions } : {}),
         voiceCaption: entry.voiceCaption,
         defaultInstructions: entry.defaultInstructions,
         ...(entry.seed !== undefined ? { seed: entry.seed } : {}),
@@ -2049,6 +2056,10 @@ export class WorkStore {
         name,
         tags: Array.isArray(item.tags) ? item.tags.map(String) : undefined,
         description: item.description ? String(item.description) : undefined,
+        parentCastId: item.parentCastId ? String(item.parentCastId) : undefined,
+        actingInstructions: item.actingInstructions
+          ? String(item.actingInstructions)
+          : undefined,
         voiceCaption,
         defaultInstructions,
         seed: typeof item.seed === "number" ? item.seed : undefined,

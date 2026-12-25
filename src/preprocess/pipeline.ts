@@ -119,6 +119,8 @@ export interface VoiceCandidateBatch {
   workKey: string;
   speakerId?: string;
   variantId?: string;
+  /** 親キャストの .voice.gguf から演じ分け派生候補を生成した場合の親キャストID */
+  baseCastId?: string;
   voiceCaption: string;
   defaultInstructions: string;
   sampleText: string;
@@ -1224,6 +1226,121 @@ export class NovelPreprocessPipeline {
   }
 
   /**
+   * 親キャストの .voice.gguf をベースに演じ分け指示(actingInstructions)でサンプル生成し、
+   * 別IDの派生キャストとしてキャストライブラリへ登録する（方法A: 同一声質ベースの演じ分け）。
+   */
+  async createDerivedCastLibraryEntry(params: {
+    parentCastId: string;
+    castId?: string;
+    name: string;
+    tags?: string[];
+    description?: string;
+    actingInstructions: string;
+    sampleText?: string;
+    seed?: number;
+    signal?: AbortSignal;
+    onProgress?: ProgressReporter;
+  }): Promise<CastLibraryEntry> {
+    throwIfAborted(params.signal);
+    const parent = await this.deps.store.getCastLibraryEntry(params.parentCastId);
+    if (!parent) {
+      throw new Error(`親キャスト "${params.parentCastId}" がキャストライブラリに見つかりません。`);
+    }
+    try {
+      await fs.access(parent.voiceFile);
+    } catch {
+      throw new Error(`親キャストの声モデルが見つかりません: ${parent.voiceFile}`);
+    }
+
+    await this.deps.llm.unloadModel();
+    throwIfAborted(params.signal);
+
+    const existing = await this.deps.store.loadCastLibrary();
+    const usedIds = new Set(existing.map((e) => e.id));
+    let castId = params.castId?.trim() || "";
+    if (castId) {
+      if (!/^[a-zA-Z0-9_-]+$/.test(castId)) {
+        throw new Error("castId は半角英数字・_・- のみ指定できます。");
+      }
+      if (usedIds.has(castId)) {
+        throw new Error(`キャストライブラリID "${castId}" は既に存在します。`);
+      }
+    } else {
+      let idx = 1;
+      do {
+        castId = `${parent.id}_var${idx++}`;
+      } while (usedIds.has(castId));
+    }
+
+    const libDir = this.deps.store.getCastLibraryDir();
+    await fs.mkdir(libDir, { recursive: true });
+    const voiceGgufPath = this.deps.store.getCastLibraryVoicePath(castId);
+    const tmpWavPath = path.join(libDir, `${castId}_sample.wav`);
+    const opusPath = path.join(libDir, `${castId}_sample.opus`);
+    const usedSeed =
+      typeof params.seed === "number" && Number.isInteger(params.seed) && params.seed >= 0
+        ? params.seed
+        : crypto.randomInt(1, 2147483647);
+    const actingInstructions = params.actingInstructions.trim();
+    if (!actingInstructions) {
+      throw new Error("演じ分け指示 (actingInstructions) を入力してください。");
+    }
+    const sampleText =
+      params.sampleText?.trim() ||
+      parent.sampleText ||
+      `こんにちは、${params.name.trim()}です。これから物語を読み上げます。`;
+
+    params.onProgress?.({
+      phase: "speaker_regenerate",
+      message: `演じ分け派生キャスト生成中: ${params.name.trim()} (親: ${parent.name})`,
+      completed: 0,
+      total: 1,
+    });
+
+    await this.deps.tts.createDerivedVoiceFromBase({
+      baseVoiceGgufPath: parent.voiceFile,
+      instructions: actingInstructions,
+      sampleText,
+      seed: usedSeed,
+      sampleWavPath: tmpWavPath,
+      voiceGgufPath,
+    });
+
+    const sampleExt = await finalizeSegmentAudioAsOpus({
+      wavPath: tmpWavPath,
+      opusPath,
+    });
+
+    const now = new Date().toISOString();
+    const entry: CastLibraryEntry = {
+      id: castId,
+      name: params.name.trim(),
+      tags: params.tags !== undefined ? params.tags : parent.tags,
+      description: params.description?.trim() || undefined,
+      parentCastId: parent.id,
+      actingInstructions,
+      voiceCaption: parent.voiceCaption,
+      defaultInstructions: actingInstructions,
+      seed: usedSeed,
+      sampleText,
+      voiceFile: voiceGgufPath,
+      sampleAudioUrl: `/media/_cast_library/${castId}_sample.${sampleExt}`,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await this.deps.store.upsertCastLibraryEntry(entry);
+
+    params.onProgress?.({
+      phase: "speaker_regenerate",
+      message: `演じ分け派生キャスト登録完了: ${entry.name} (${entry.id})`,
+      completed: 1,
+      total: 1,
+    });
+
+    return entry;
+  }
+
+  /**
    * 聴き比べ候補からキャストライブラリエントリを新規作成または更新する。
    */
   async adoptCastLibraryCandidate(params: {
@@ -1231,6 +1348,8 @@ export class NovelPreprocessPipeline {
     candidateId: string;
     createNew?: boolean;
     castId?: string;
+    parentCastId?: string;
+    actingInstructions?: string;
     name?: string;
     tags?: string[];
     description?: string;
@@ -1248,14 +1367,20 @@ export class NovelPreprocessPipeline {
 
     const existingList = await this.deps.store.loadCastLibrary();
     const usedIds = new Set(existingList.map((e) => e.id));
-    let castId = (params.castId ?? batch.speakerId ?? "").trim();
+    const resolvedParentId = (params.parentCastId ?? batch.baseCastId ?? "").trim() || undefined;
+    const parentEntry = resolvedParentId
+      ? existingList.find((e) => e.id === resolvedParentId)
+      : undefined;
+
+    let castId = (params.castId ?? (params.createNew ? "" : batch.speakerId) ?? "").trim();
     const existing = castId ? existingList.find((e) => e.id === castId) : undefined;
 
     if (params.createNew) {
       if (!castId) {
-        let idx = existingList.length + 1;
+        const prefix = parentEntry ? `${parentEntry.id}_var` : "cast_";
+        let idx = parentEntry ? 1 : existingList.length + 1;
         do {
-          castId = `cast_${idx++}`;
+          castId = `${prefix}${idx++}`;
         } while (usedIds.has(castId));
       } else {
         if (!/^[a-zA-Z0-9_-]+$/.test(castId)) {
@@ -1288,6 +1413,10 @@ export class NovelPreprocessPipeline {
       opusPath,
     });
 
+    const resolvedActing =
+      params.actingInstructions?.trim() ||
+      (resolvedParentId ? params.defaultInstructions?.trim() || batch.defaultInstructions : undefined);
+
     const now = new Date().toISOString();
     const entry: CastLibraryEntry = existing
       ? {
@@ -1296,10 +1425,16 @@ export class NovelPreprocessPipeline {
           tags: params.tags !== undefined ? params.tags : existing.tags,
           description:
             params.description !== undefined ? params.description : existing.description,
+          parentCastId: resolvedParentId ?? existing.parentCastId,
+          actingInstructions: resolvedActing ?? existing.actingInstructions,
           voiceCaption:
-            params.voiceCaption?.trim() || batch.voiceCaption || existing.voiceCaption,
+            params.voiceCaption?.trim() ||
+            parentEntry?.voiceCaption ||
+            batch.voiceCaption ||
+            existing.voiceCaption,
           defaultInstructions:
             params.defaultInstructions?.trim() ||
+            resolvedActing ||
             batch.defaultInstructions ||
             existing.defaultInstructions,
           seed: chosen.seed,
@@ -1311,11 +1446,18 @@ export class NovelPreprocessPipeline {
       : {
           id: castId,
           name: params.name!.trim(),
-          tags: params.tags,
+          tags: params.tags !== undefined ? params.tags : parentEntry?.tags,
           description: params.description?.trim() || undefined,
-          voiceCaption: params.voiceCaption?.trim() || batch.voiceCaption,
+          ...(resolvedParentId ? { parentCastId: resolvedParentId } : {}),
+          ...(resolvedActing ? { actingInstructions: resolvedActing } : {}),
+          voiceCaption:
+            params.voiceCaption?.trim() ||
+            parentEntry?.voiceCaption ||
+            batch.voiceCaption,
           defaultInstructions:
-            params.defaultInstructions?.trim() || batch.defaultInstructions,
+            params.defaultInstructions?.trim() ||
+            resolvedActing ||
+            batch.defaultInstructions,
           seed: chosen.seed,
           sampleText: batch.sampleText,
           voiceFile: voiceGgufPath,
@@ -1504,13 +1646,15 @@ export class NovelPreprocessPipeline {
   }
 
   /**
-   * 同じ voiceCaption から複数シードのサンプル音声候補を生成して聴き比べ可能にする。
+   * 同じ voiceCaption（または baseVoiceGgufPath＋演じ分け指示）から複数シードのサンプル音声候補を生成して聴き比べ可能にする。
    */
   async generateVoiceCandidates(params: {
     workKey: string;
     batchId?: string;
     speakerId?: string;
     variantId?: string;
+    baseCastId?: string;
+    baseVoiceGgufPath?: string;
     voiceCaption: string;
     defaultInstructions?: string;
     sampleText?: string;
@@ -1557,6 +1701,7 @@ export class NovelPreprocessPipeline {
       workKey: params.workKey,
       speakerId: params.speakerId,
       variantId: params.variantId,
+      ...(params.baseCastId ? { baseCastId: params.baseCastId } : {}),
       voiceCaption,
       defaultInstructions,
       sampleText,
@@ -1575,18 +1720,30 @@ export class NovelPreprocessPipeline {
 
       params.onProgress?.({
         phase: "speaker_regenerate",
-        message: `声候補を生成中 (${i + 1}/${seeds.length}, seed=${seed})`,
+        message: params.baseVoiceGgufPath
+          ? `演じ分け派生候補を生成中 (${i + 1}/${seeds.length}, seed=${seed})`
+          : `声候補を生成中 (${i + 1}/${seeds.length}, seed=${seed})`,
         completed: i,
         total: seeds.length,
       });
 
-      await this.deps.tts.generateVoiceSampleCandidate({
-        voiceCaption,
-        defaultInstructions,
-        sampleText,
-        seed,
-        outputWavPath: wavPath,
-      });
+      if (params.baseVoiceGgufPath) {
+        await this.deps.tts.generateDerivedVoiceCandidate({
+          baseVoiceGgufPath: params.baseVoiceGgufPath,
+          instructions: defaultInstructions,
+          sampleText,
+          seed,
+          outputWavPath: wavPath,
+        });
+      } else {
+        await this.deps.tts.generateVoiceSampleCandidate({
+          voiceCaption,
+          defaultInstructions,
+          sampleText,
+          seed,
+          outputWavPath: wavPath,
+        });
+      }
 
       const audioUrl =
         params.workKey === "_cast_library"
