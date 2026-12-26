@@ -152,3 +152,9 @@ Copyright 2026 Masami Hiramatsu
 本ソフトウェアは [Apache License 2.0](LICENSE) の下で公開されています。
 
 外部連携するランタイム（`irodori-cpu` / `Ollama` / `MeCab` 等）や各 TTS・ローカル LLM モデル（Irodori-TTS、Qwen、Gemma、Swallow、LLM-jp 等）は本リポジトリには同梱していません。それぞれのライセンスおよびモデルカード記載の利用条件・倫理制限は利用者の責任で確認してください。
+
+---
+
+## 開発について
+
+本プログラム（ソースコード・WebUI・ドキュメント等）は、大規模言語モデル（LLM）を用いて開発されました。
