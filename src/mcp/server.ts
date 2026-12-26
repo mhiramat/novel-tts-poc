@@ -1274,10 +1274,10 @@ export function createNovelMcpServer(deps: {
     },
   );
 
-  // 15.5.5. 複数エピソード音声の連結＆形式変換エクスポート
+  // 15.5.5. 複数エピソード音声の連結＆形式変換エクスポート（単一結合 / エピソード別ZIP）
   server.tool(
     "export_episodes_audio",
-    "複数のエピソードを選んで（episodeIds または fromEpisodeId〜toEpisodeId）話間ポーズ付きで1本の音声ファイルへ連結・変換して出力する",
+    "複数のエピソードを選んで（episodeIds または fromEpisodeId〜toEpisodeId）1本の音声ファイルへ連結、またはエピソード別音声ファイルをZIPアーカイブとして出力する",
     {
       workKey: z.string().min(1),
       episodeIds: z
@@ -1298,15 +1298,19 @@ export function createNovelMcpServer(deps: {
         .enum(["mp3", "opus", "wav", "ogg", "flac"])
         .default("mp3")
         .describe("出力フォーマット (mp3 / opus / wav / ogg / flac)"),
+      mode: z
+        .enum(["merged", "zip"])
+        .default("merged")
+        .describe("出力方式: merged=1本の音声ファイルに連結 / zip=エピソードごとの音声ファイルをZIP化"),
       episodePauseMs: z
         .number()
         .int()
         .min(0)
         .max(10000)
         .default(1500)
-        .describe("エピソード間に挿入する無音間隔 (ms・既定1500)"),
+        .describe("merged モード時にエピソード間に挿入する無音間隔 (ms・既定1500)"),
     },
-    async ({ workKey, episodeIds, fromEpisodeId, toEpisodeId, format, episodePauseMs }) => {
+    async ({ workKey, episodeIds, fromEpisodeId, toEpisodeId, format, mode, episodePauseMs }) => {
       let targetIds = episodeIds ?? [];
       if (targetIds.length === 0) {
         const work = await deps.store.loadWork(workKey);
@@ -1329,6 +1333,7 @@ export function createNovelMcpServer(deps: {
         workKey,
         episodeIds: targetIds,
         format,
+        mode,
         episodePauseMs,
         playerBaseUrl: deps.playerBaseUrl,
       });

@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import zlib from "node:zlib";
 import type { JobPhase } from "../types.js";
 import type { WorkStore } from "../store.js";
 
@@ -31,10 +32,128 @@ export function mimeTypeForAudioExt(ext: string): string {
       return "audio/ogg";
     case "flac":
       return "audio/flac";
+    case "zip":
+      return "application/zip";
     case "wav":
     default:
       return "audio/wav";
   }
+}
+
+export type MultiEpisodeExportMode = "merged" | "zip";
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function toDosTimeDate(date: Date): { dosTime: number; dosDate: number } {
+  const year = Math.max(1980, Math.min(2107, date.getFullYear()));
+  const month = date.getMonth() + 1;
+  const day = date.getDate();
+  const hours = date.getHours();
+  const minutes = date.getMinutes();
+  const seconds = Math.floor(date.getSeconds() / 2);
+  const dosTime = ((hours & 0x1f) << 11) | ((minutes & 0x3f) << 5) | (seconds & 0x1f);
+  const dosDate = (((year - 1980) & 0x7f) << 9) | ((month & 0x0f) << 5) | (day & 0x1f);
+  return { dosTime, dosDate };
+}
+
+/**
+ * 依存ゼロの標準 ZIP アーカイブビルダー（UTF-8 ファイル名対応）。
+ * 既に圧縮済みの音声形式 (mp3/opus/ogg/flac) は STORE(無圧縮) で高速に格納し、
+ * 非圧縮 WAV のみ DEFLATE で圧縮する。
+ */
+function buildZipBuffer(
+  entries: Array<{ name: string; data: Buffer; compress?: boolean }>,
+): Buffer {
+  const { dosTime, dosDate } = toDosTimeDate(new Date());
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, "utf-8");
+    const uncompressed = entry.data;
+    const checksum = crc32(uncompressed);
+    const useDeflate = Boolean(entry.compress);
+    const payload = useDeflate ? zlib.deflateRawSync(uncompressed, { level: 6 }) : uncompressed;
+    const method = useDeflate ? 8 : 0;
+    const flags = 0x0800; // UTF-8 filename encoding
+
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0); // local file header signature
+    localHeader.writeUInt16LE(20, 4); // version needed to extract (2.0)
+    localHeader.writeUInt16LE(flags, 6);
+    localHeader.writeUInt16LE(method, 8);
+    localHeader.writeUInt16LE(dosTime, 10);
+    localHeader.writeUInt16LE(dosDate, 12);
+    localHeader.writeUInt32LE(checksum, 14);
+    localHeader.writeUInt32LE(payload.length, 18);
+    localHeader.writeUInt32LE(uncompressed.length, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    localHeader.writeUInt16LE(0, 28); // extra field length
+
+    localParts.push(localHeader, nameBuf, payload);
+
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0); // central directory file header signature
+    centralHeader.writeUInt16LE(20, 4); // version made by
+    centralHeader.writeUInt16LE(20, 6); // version needed
+    centralHeader.writeUInt16LE(flags, 8);
+    centralHeader.writeUInt16LE(method, 10);
+    centralHeader.writeUInt16LE(dosTime, 12);
+    centralHeader.writeUInt16LE(dosDate, 14);
+    centralHeader.writeUInt32LE(checksum, 16);
+    centralHeader.writeUInt32LE(payload.length, 20);
+    centralHeader.writeUInt32LE(uncompressed.length, 24);
+    centralHeader.writeUInt16LE(nameBuf.length, 28);
+    centralHeader.writeUInt16LE(0, 30); // extra length
+    centralHeader.writeUInt16LE(0, 32); // comment length
+    centralHeader.writeUInt16LE(0, 34); // disk number start
+    centralHeader.writeUInt16LE(0, 36); // internal attrs
+    centralHeader.writeUInt32LE(0, 38); // external attrs
+    centralHeader.writeUInt32LE(offset, 42); // relative offset of local header
+
+    centralParts.push(centralHeader, nameBuf);
+    offset += localHeader.length + nameBuf.length + payload.length;
+  }
+
+  const centralDirBuf = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0); // end of central dir signature
+  eocd.writeUInt16LE(0, 4); // disk number
+  eocd.writeUInt16LE(0, 6); // disk with central dir
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralDirBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20); // comment length
+
+  return Buffer.concat([...localParts, centralDirBuf, eocd]);
+}
+
+function sanitizeZipEntryTitle(title: string): string {
+  return title
+    .replace(/[\\/:*?"<>|\r\n\t]+/g, "_")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 50);
 }
 
 interface ParsedWav {
@@ -445,6 +564,7 @@ export async function exportEpisodeAudio(params: {
 
 export interface ExportEpisodesAudioResult {
   workKey: string;
+  mode: MultiEpisodeExportMode;
   episodeIds: string[];
   includedEpisodeIds: string[];
   skippedEpisodeIds: string[];
@@ -456,6 +576,7 @@ export interface ExportEpisodesAudioResult {
   mediaUrl: string;
   downloadUrl: string;
   bytes: number;
+  fileCount: number;
   segmentCount: number;
   missingSegmentsByEpisode: Record<string, number[]>;
   totalDurationSec: number;
@@ -466,11 +587,13 @@ export async function exportEpisodesAudio(params: {
   workKey: string;
   episodeIds: string[];
   format?: AudioExportFormat;
+  mode?: MultiEpisodeExportMode;
   episodePauseMs?: number;
   playerBaseUrl?: string;
 }): Promise<ExportEpisodesAudioResult> {
   const { store, workKey, playerBaseUrl } = params;
   const format: AudioExportFormat = params.format ?? "mp3";
+  const mode: MultiEpisodeExportMode = params.mode === "zip" ? "zip" : "merged";
   const episodePauseMs = Math.max(
     0,
     Math.min(10000, Math.trunc(params.episodePauseMs ?? 1500)),
@@ -491,13 +614,121 @@ export async function exportEpisodesAudio(params: {
 
   const work = await store.loadWork(workKey);
   const workEpOrder = work.episodes.map((e) => e.episodeId);
-  const workEpSet = new Set(workEpOrder);
+  const workEpMap = new Map(work.episodes.map((e) => [e.episodeId, e]));
   for (const epId of uniqueEpisodeIds) {
-    if (!workEpSet.has(epId)) {
+    if (!workEpMap.has(epId)) {
       throw new Error(`エピソード "${epId}" は作品 "${workKey}" に存在しません。`);
     }
   }
 
+  const computeRangeTag = (includedIds: string[]): string => {
+    if (includedIds.length === 1) return includedIds[0];
+    const indices = includedIds.map((id) => workEpOrder.indexOf(id));
+    const isContiguous =
+      indices[0] >= 0 &&
+      indices.every((idx, i) => i === 0 || idx === indices[i - 1] + 1);
+    const first = includedIds[0];
+    const last = includedIds[includedIds.length - 1];
+    if (isContiguous) return `${first}-${last}`;
+    const hash = crypto
+      .createHash("sha1")
+      .update(includedIds.join(","))
+      .digest("hex")
+      .slice(0, 6);
+    return `${first}_to_${last}_${includedIds.length}eps_${hash}`;
+  };
+
+  // --- ZIPモード: エピソードごとに個別音声ファイルへ連結し、まとめて ZIP 出力 ---
+  if (mode === "zip") {
+    const includedEpisodeIds: string[] = [];
+    const skippedEpisodeIds: string[] = [];
+    const missingSegmentsByEpisode: Record<string, number[]> = {};
+    const zipEntries: Array<{ name: string; data: Buffer; compress?: boolean }> = [];
+    const usedZipNames = new Set<string>();
+    let totalSegmentCount = 0;
+    let totalDurationSec = 0;
+
+    for (const epId of uniqueEpisodeIds) {
+      let exportedEp: ExportEpisodeAudioResult;
+      try {
+        exportedEp = await exportEpisodeAudio({
+          store,
+          workKey,
+          episodeId: epId,
+          format,
+        });
+      } catch {
+        skippedEpisodeIds.push(epId);
+        continue;
+      }
+
+      const data = await fs.readFile(exportedEp.filePath);
+      const epMeta = workEpMap.get(epId);
+      const cleanTitle = epMeta?.title ? sanitizeZipEntryTitle(epMeta.title) : "";
+      const baseEntryName =
+        cleanTitle && cleanTitle !== epId ? `${epId}_${cleanTitle}` : epId;
+      let entryFileName = `${baseEntryName}.${format}`;
+      let dup = 2;
+      while (usedZipNames.has(entryFileName)) {
+        entryFileName = `${baseEntryName}_${dup++}.${format}`;
+      }
+      usedZipNames.add(entryFileName);
+
+      zipEntries.push({
+        name: entryFileName,
+        data,
+        compress: format === "wav",
+      });
+      includedEpisodeIds.push(epId);
+      totalSegmentCount += exportedEp.segmentCount;
+      totalDurationSec += exportedEp.totalDurationSec;
+      if (exportedEp.missingSegmentIds.length > 0) {
+        missingSegmentsByEpisode[epId] = exportedEp.missingSegmentIds;
+      }
+    }
+
+    if (includedEpisodeIds.length === 0) {
+      throw new Error(
+        `選択されたエピソード (${uniqueEpisodeIds.join(", ")}) に生成済み音声ファイルが見つかりません。先に音声合成を実行してください。`,
+      );
+    }
+
+    const rangeTag = computeRangeTag(includedEpisodeIds);
+    const exportDir = path.join(store.getWorkDir(workKey), "exports");
+    await fs.mkdir(exportDir, { recursive: true });
+    const fileName = `${workKey}_${rangeTag}_${format}.zip`;
+    const finalPath = path.join(exportDir, fileName);
+    const zipBuf = buildZipBuffer(zipEntries);
+    await fs.writeFile(finalPath, zipBuf);
+
+    store.invalidateStorageCache();
+    const stat = await fs.stat(finalPath);
+    const relativePath = path.relative(store.dataRoot, finalPath).split(path.sep).join("/");
+    const mediaPath = `/media/${relativePath}`;
+    const downloadPath = `/api/works/${encodeURIComponent(workKey)}/exports/${encodeURIComponent(fileName)}?download=1`;
+
+    return {
+      workKey,
+      mode: "zip",
+      episodeIds: uniqueEpisodeIds,
+      includedEpisodeIds,
+      skippedEpisodeIds,
+      format,
+      mimeType: "application/zip",
+      fileName,
+      filePath: finalPath,
+      relativePath,
+      mediaUrl: playerBaseUrl ? `${playerBaseUrl}${mediaPath}` : mediaPath,
+      downloadUrl: playerBaseUrl ? `${playerBaseUrl}${downloadPath}` : downloadPath,
+      bytes: stat.size,
+      fileCount: includedEpisodeIds.length,
+      segmentCount: totalSegmentCount,
+      missingSegmentsByEpisode,
+      totalDurationSec: Number(totalDurationSec.toFixed(2)),
+    };
+  }
+
+  // --- 単一連結モード (merged): 全選択エピソードを1本の音声ファイルへ連結 ---
   const pcmChunks: Buffer[] = [];
   let baseFmt: {
     audioFormat: number;
@@ -615,29 +846,7 @@ export async function exportEpisodesAudio(params: {
     (totalPcmBytes / (baseFmt.sampleRate * baseFmt.blockAlign)).toFixed(2),
   );
 
-  // ファイル名組み立て（連続範囲なら ep_001-ep_005、非連続なら先頭_末尾_件数_短縮ハッシュ）
-  let rangeTag: string;
-  if (includedEpisodeIds.length === 1) {
-    rangeTag = includedEpisodeIds[0];
-  } else {
-    const indices = includedEpisodeIds.map((id) => workEpOrder.indexOf(id));
-    const isContiguous =
-      indices[0] >= 0 &&
-      indices.every((idx, i) => i === 0 || idx === indices[i - 1] + 1);
-    const first = includedEpisodeIds[0];
-    const last = includedEpisodeIds[includedEpisodeIds.length - 1];
-    if (isContiguous) {
-      rangeTag = `${first}-${last}`;
-    } else {
-      const hash = crypto
-        .createHash("sha1")
-        .update(includedEpisodeIds.join(","))
-        .digest("hex")
-        .slice(0, 6);
-      rangeTag = `${first}_to_${last}_${includedEpisodeIds.length}eps_${hash}`;
-    }
-  }
-
+  const rangeTag = computeRangeTag(includedEpisodeIds);
   const exportDir = path.join(store.getWorkDir(workKey), "exports");
   await fs.mkdir(exportDir, { recursive: true });
 
@@ -672,6 +881,7 @@ export async function exportEpisodesAudio(params: {
 
   return {
     workKey,
+    mode: "merged",
     episodeIds: uniqueEpisodeIds,
     includedEpisodeIds,
     skippedEpisodeIds,
@@ -683,6 +893,7 @@ export async function exportEpisodesAudio(params: {
     mediaUrl: playerBaseUrl ? `${playerBaseUrl}${mediaPath}` : mediaPath,
     downloadUrl: playerBaseUrl ? `${playerBaseUrl}${downloadPath}` : downloadPath,
     bytes: stat.size,
+    fileCount: 1,
     segmentCount: totalSegmentCount,
     missingSegmentsByEpisode,
     totalDurationSec,
