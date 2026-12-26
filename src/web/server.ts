@@ -30,6 +30,7 @@ import {
   type NovelPreprocessPipeline,
 } from "../preprocess/pipeline.js";
 import { applyReadingDict } from "../reading_dict.js";
+import { parseMarkdownNovel } from "../plugins/local_file.js";
 import type { WorkStore } from "../store.js";
 import { getVoiceBuilderCatalog } from "../tts/voice_builder.js";
 import type { ReadingDictScope } from "../types.js";
@@ -503,6 +504,97 @@ export function createWebApp(deps: {
       });
     } catch (err) {
       return c.json({ error: errorMessageFor(err) }, errorStatusFor(err));
+    }
+  });
+
+  // ローカル小説ファイルアップロード取り込みAPI（Markdown .md/.markdown / テキスト .txt / なろう縦書きPDF .pdf）
+  const MAX_TEXT_UPLOAD_BYTES = 20 * 1024 * 1024;
+  app.post("/api/works/upload-file", async (c) => {
+    if (!pipeline) {
+      return c.json({ error: "Preprocess pipeline is not configured" }, 503);
+    }
+    let tmpDir: string | null = null;
+    try {
+      const formData = await c.req.formData();
+      const uploaded = formData.get("file");
+      if (!(uploaded instanceof File)) {
+        return c.json({ error: "ファイル（fileフィールド）を指定してください。" }, 400);
+      }
+
+      const originalName = path.basename(uploaded.name || "novel.md");
+      if (uploaded.size === 0) {
+        return c.json({ error: "ファイルが空です。" }, 400);
+      }
+
+      if (/\.pdf$/i.test(originalName)) {
+        if (uploaded.size > MAX_PDF_UPLOAD_BYTES) {
+          return c.json({ error: "PDFファイルサイズが上限（50MB）を超えています。" }, 400);
+        }
+        const buf = Buffer.from(await uploaded.arrayBuffer());
+        if (buf.subarray(0, 5).toString("ascii") !== "%PDF-") {
+          return c.json({ error: "有効なPDFファイルではありません。" }, 400);
+        }
+        tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "novel-tts-pdf-"));
+        const safeName = originalName.replace(/[^a-zA-Z0-9._-]/g, "_") || "upload.pdf";
+        const tmpPdfPath = path.join(
+          tmpDir,
+          safeName.endsWith(".pdf") ? safeName : `${safeName}.pdf`,
+        );
+        await fs.writeFile(tmpPdfPath, buf);
+
+        const work = await pipeline.fetchWork(tmpPdfPath, "narou_pdf");
+        if (work.sourceUrl === tmpPdfPath) {
+          work.sourceUrl = `uploaded:${originalName}`;
+          await store.saveWork(work);
+        }
+        return c.json({
+          workKey: work.workKey,
+          sourceId: work.sourceId,
+          title: work.title,
+          author: work.author,
+          episodeId: work.episodes[0]?.episodeId ?? "ep_001",
+          totalEpisodes: work.episodes.length,
+          totalRemoteEpisodes: work.totalRemoteEpisodes ?? null,
+          canFetchMore: pipeline.canFetchMoreEpisodes(work),
+          episodes: work.episodes.map((e) => ({ episodeId: e.episodeId, title: e.title })),
+        });
+      }
+
+      if (/\.(md|markdown|txt)$/i.test(originalName)) {
+        if (uploaded.size > MAX_TEXT_UPLOAD_BYTES) {
+          return c.json({ error: "テキスト/Markdownファイルサイズが上限（20MB）を超えています。" }, 400);
+        }
+        const rawText = await uploaded.text();
+        const work = parseMarkdownNovel(rawText, {
+          fileName: originalName,
+          sourceUrl: `uploaded:${originalName}`,
+          sourceId: "local_file",
+          hashSeed: `uploaded:${originalName}`,
+        });
+        await store.saveWork(work);
+        return c.json({
+          workKey: work.workKey,
+          sourceId: work.sourceId,
+          title: work.title,
+          author: work.author,
+          episodeId: work.episodes[0]?.episodeId ?? "ep_001",
+          totalEpisodes: work.episodes.length,
+          totalRemoteEpisodes: null,
+          canFetchMore: false,
+          episodes: work.episodes.map((e) => ({ episodeId: e.episodeId, title: e.title })),
+        });
+      }
+
+      return c.json(
+        { error: "対応ファイル形式は .md / .markdown / .txt / .pdf です。" },
+        400,
+      );
+    } catch (err) {
+      return c.json({ error: errorMessageFor(err) }, errorStatusFor(err));
+    } finally {
+      if (tmpDir) {
+        await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      }
     }
   });
 

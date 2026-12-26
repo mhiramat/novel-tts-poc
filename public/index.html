@@ -875,12 +875,12 @@
         </h2>
 
         <div class="field" id="fetchDropZone">
-          <label for="fetchInput">青空文庫 / カクヨム / なろう URL・ローカルパス (.txt/.md/.pdf)</label>
+          <label for="fetchInput">URL・ローカルパス / ファイルD&amp;D (.md/.txt/.pdf)</label>
           <div class="row">
-            <input id="fetchInput" type="text" placeholder="URL または /path/to/novel.pdf" />
+            <input id="fetchInput" type="text" placeholder="URL または /path/to/novel.md" />
             <button id="fetchBtn" type="button">取得</button>
-            <button id="pdfUploadBtn" type="button" title="小説家になろうの縦書きPDFを選択して取り込み（解析後に一時PDFは自動削除）">PDF選択</button>
-            <input id="pdfFileInput" type="file" accept=".pdf,application/pdf" hidden />
+            <button id="pdfUploadBtn" type="button" title="Markdown (.md/.markdown)・テキスト (.txt)・なろう縦書きPDF (.pdf) を選択またはドラッグ＆ドロップで取り込み">ファイル選択</button>
+            <input id="pdfFileInput" type="file" accept=".md,.markdown,.txt,.pdf,text/markdown,text/plain,application/pdf" hidden />
           </div>
         </div>
 
@@ -4730,10 +4730,10 @@
 
     els.refreshModelsBtn.addEventListener("click", loadLlmInfo);
 
-    async function uploadNarouPdfFile(file) {
+    async function uploadNovelFile(file) {
       if (!file) return;
-      if (!/\.pdf$/i.test(file.name || "")) {
-        showToast("拡張子が .pdf のファイルを選択してください");
+      if (!/\.(md|markdown|txt|pdf)$/i.test(file.name || "")) {
+        showToast("拡張子が .md / .markdown / .txt / .pdf のファイルを選択してください");
         return;
       }
       els.pdfUploadBtn.disabled = true;
@@ -4741,8 +4741,8 @@
       try {
         const formData = new FormData();
         formData.append("file", file);
-        showToast(`PDF「${file.name}」を解析中...`);
-        const resp = await fetch("/api/works/upload-pdf", {
+        showToast(`「${file.name}」を取り込み中...`);
+        const resp = await fetch("/api/works/upload-file", {
           method: "POST",
           body: formData,
         });
@@ -4751,12 +4751,13 @@
           throw new Error(data.error || `HTTP ${resp.status}`);
         }
         state.workKey = data.workKey;
-        state.episodeId = data.episodeId || "ep_001";
+        const existingBm = getBookmark(data.workKey);
+        state.episodeId = existingBm?.episodeId || data.episodeId || "ep_001";
         await loadWorks(true);
         await loadEpisode();
-        showToast(`「${data.title}」（全${data.totalEpisodes}話）をPDFから取り込みました`);
+        showToast(`「${data.title}」（全${data.totalEpisodes}話）を取り込みました`);
       } catch (err) {
-        showToast(`PDF取込エラー: ${err.message}`);
+        showToast(`ファイル取込エラー: ${err.message}`);
       } finally {
         els.pdfUploadBtn.disabled = false;
         els.fetchBtn.disabled = false;
@@ -4770,7 +4771,7 @@
 
     els.pdfFileInput.addEventListener("change", () => {
       const file = els.pdfFileInput.files && els.pdfFileInput.files[0];
-      if (file) uploadNarouPdfFile(file);
+      if (file) uploadNovelFile(file);
     });
 
     els.fetchDropZone.addEventListener("dragover", (e) => {
@@ -4787,7 +4788,7 @@
       els.fetchDropZone.style.outline = "";
       els.fetchDropZone.style.outlineOffset = "";
       const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-      if (file) uploadNarouPdfFile(file);
+      if (file) uploadNovelFile(file);
     });
 
     els.fetchBtn.addEventListener("click", async () => {

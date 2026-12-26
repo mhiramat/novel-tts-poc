@@ -3,7 +3,7 @@
 **irodori-cpu** を使い、小説の取得・話者モデル生成・台本化・読み上げ再生までを **MCPサーバ ＋ ローカルWebプレイヤー** として統合した TypeScript 製技術実証（PoC）パッケージです。
 
 - **デフォルト小説ソース**: 青空文庫（XHTML版）
-- **プラグイン拡張**: `NovelSourcePlugin` インターフェースを実装してカクヨム等を追加可能（ローカル `.txt` / `.md` 読み込みプラグイン同梱）
+- **プラグイン拡張**: `NovelSourcePlugin` インターフェースを実装してカクヨム・小説家になろう・なろう縦書きPDF等に対応。ローカルの **Markdown 小説（`.md` / `.markdown`）** およびテキスト（`.txt`）の読み込み・WebUI からのファイルアップロード／ドラッグ＆ドロップも同梱（形式仕様: [docs/MARKDOWN_NOVEL_FORMAT.md](docs/MARKDOWN_NOVEL_FORMAT.md)、テンプレート: [templates/novel_template.md](templates/novel_template.md)）
 - **司令塔（MCPクライアント）**: Antigravity などの MCP 対応エージェントが本文を読み込み、地の文／会話文の分離・登場人物の声質設計・発話者特定・感情タグ付与を担当
 - **ローカルWebプレイヤー**: ブラウザ上でキャスト試聴、リアルタイム進捗反映（SSE）、読み上げ箇所の同期ハイライト再生が可能
 
@@ -128,7 +128,8 @@ ollama pull qwen3:8b
 
 ## 設計・実装ドキュメント
 
-システム全体のアーキテクチャ、各処理フェーズ（MeCab＋辞書によるよみがな変換、演出解決、LLM/TTSメモリ排他制御、SSE通知）、および `data/` 配下のファイル構成・JSONフォーマットの詳細は [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) を参照してください。
+- システム全体のアーキテクチャ、各処理フェーズ（MeCab＋辞書によるよみがな変換、演出解決、LLM/TTSメモリ排他制御、SSE通知）、および `data/` 配下のファイル構成・JSONフォーマットの詳細は [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) を参照してください。
+- ローカルの Markdown 小説ファイルの書き方（YAML Frontmatter、`##` 見出しでのエピソード分割、ルビ記法、HTML コメント除外など）は [docs/MARKDOWN_NOVEL_FORMAT.md](docs/MARKDOWN_NOVEL_FORMAT.md) を参照してください。そのままコピーして使えるひな形を [templates/novel_template.md](templates/novel_template.md) に用意しています。
 
 ---
 
