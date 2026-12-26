@@ -1204,7 +1204,109 @@
 
   <script>
     const AUTO_NEXT_STORAGE_KEY = "novelTts.autoNextEpisode";
+    const PREF_STORAGE_KEYS = {
+      llmModel: "novelTts.pref.llmModel",
+      castModel: "novelTts.pref.castModel",
+      scriptModel: "novelTts.pref.scriptModel",
+      exportFormat: "novelTts.pref.exportFormat",
+      playbackRate: "novelTts.pref.playbackRate",
+      lastWorkKey: "novelTts.pref.lastWorkKey",
+      bookmarks: "novelTts.bookmarks",
+    };
     const EPISODE_TRANSITION_PAUSE_MS = 1500;
+
+    function readStorage(key) {
+      try {
+        return localStorage.getItem(key);
+      } catch {
+        return null;
+      }
+    }
+
+    function writeStorage(key, value) {
+      try {
+        if (value === null || value === undefined) {
+          localStorage.removeItem(key);
+        } else {
+          localStorage.setItem(key, String(value));
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
+
+    function loadBookmarksMap() {
+      const raw = readStorage(PREF_STORAGE_KEYS.bookmarks);
+      if (!raw) return {};
+      try {
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+      } catch {
+        return {};
+      }
+    }
+
+    function getBookmark(workKey) {
+      if (!workKey) return null;
+      const map = loadBookmarksMap();
+      const entry = map[workKey];
+      if (!entry || typeof entry.episodeId !== "string" || !entry.episodeId) return null;
+      return entry;
+    }
+
+    function saveBookmark(workKey, episodeId, episodeTitle) {
+      if (!workKey || !episodeId) return;
+      const map = loadBookmarksMap();
+      map[workKey] = {
+        episodeId,
+        episodeTitle: episodeTitle || "",
+        updatedAt: new Date().toISOString(),
+      };
+      writeStorage(PREF_STORAGE_KEYS.bookmarks, JSON.stringify(map));
+      writeStorage(PREF_STORAGE_KEYS.lastWorkKey, workKey);
+      renderWorkOptions(true);
+    }
+
+    function formatBookmarkLabel(bm) {
+      if (!bm || !bm.episodeId) return "";
+      const text = (bm.episodeTitle || bm.episodeId).trim();
+      const short = text.length > 18 ? `${text.slice(0, 18)}…` : text;
+      return ` [🔖 ${short}]`;
+    }
+
+    function restoreSavedPreferences() {
+      const savedAutoNext = readStorage(AUTO_NEXT_STORAGE_KEY);
+      if (savedAutoNext === "0") {
+        els.autoNextEpChk.checked = false;
+      }
+
+      const savedRate = readStorage(PREF_STORAGE_KEYS.playbackRate);
+      if (savedRate && [...els.rateSelect.options].some((o) => o.value === savedRate)) {
+        els.rateSelect.value = savedRate;
+        els.mainAudio.playbackRate = Number(savedRate || "1");
+      }
+
+      const savedExportFmt = readStorage(PREF_STORAGE_KEYS.exportFormat);
+      if (
+        savedExportFmt &&
+        [...els.exportFormatSelect.options].some((o) => o.value === savedExportFmt)
+      ) {
+        els.exportFormatSelect.value = savedExportFmt;
+      }
+
+      const savedModel = readStorage(PREF_STORAGE_KEYS.llmModel);
+      if (savedModel !== null) {
+        els.modelInput.value = savedModel;
+      }
+      const savedCastModel = readStorage(PREF_STORAGE_KEYS.castModel);
+      if (savedCastModel !== null) {
+        els.castModelInput.value = savedCastModel;
+      }
+      const savedScriptModel = readStorage(PREF_STORAGE_KEYS.scriptModel);
+      if (savedScriptModel !== null) {
+        els.scriptModelInput.value = savedScriptModel;
+      }
+    }
 
     const state = {
       works: [],
@@ -1410,11 +1512,26 @@
           apiJson("/api/llm/models"),
         ]);
         if (cfgRes.enabled && cfgRes.config) {
-          if (!els.modelInput.value) els.modelInput.value = cfgRes.config.defaultModel || "";
-          if (cfgRes.config.castModel && cfgRes.config.castModel !== cfgRes.config.defaultModel) {
+          const hasSavedModel = readStorage(PREF_STORAGE_KEYS.llmModel) !== null;
+          const hasSavedCastModel = readStorage(PREF_STORAGE_KEYS.castModel) !== null;
+          const hasSavedScriptModel = readStorage(PREF_STORAGE_KEYS.scriptModel) !== null;
+          if (!hasSavedModel && !els.modelInput.value) {
+            els.modelInput.value = cfgRes.config.defaultModel || "";
+          }
+          if (
+            !hasSavedCastModel &&
+            !els.castModelInput.value &&
+            cfgRes.config.castModel &&
+            cfgRes.config.castModel !== cfgRes.config.defaultModel
+          ) {
             els.castModelInput.value = cfgRes.config.castModel;
           }
-          if (cfgRes.config.scriptModel && cfgRes.config.scriptModel !== cfgRes.config.defaultModel) {
+          if (
+            !hasSavedScriptModel &&
+            !els.scriptModelInput.value &&
+            cfgRes.config.scriptModel &&
+            cfgRes.config.scriptModel !== cfgRes.config.defaultModel
+          ) {
             els.scriptModelInput.value = cfgRes.config.scriptModel;
           }
         }
@@ -1599,25 +1716,33 @@
       renderFetchMoreSection();
     }
 
-    async function loadWorks(keepSelection = true) {
-      const data = await apiJson("/api/works");
-      state.works = data.works || [];
-
+    function renderWorkOptions(keepSelection = true) {
+      const bookmarks = loadBookmarksMap();
       els.workSelect.innerHTML =
         '<option value="">作品を選択</option>' +
         state.works
           .map(
             (w) =>
-              `<option value="${escapeHtml(w.workKey)}">${escapeHtml(w.title)} (${escapeHtml(w.author)})</option>`,
+              `<option value="${escapeHtml(w.workKey)}">${escapeHtml(w.title)} (${escapeHtml(w.author)})${escapeHtml(formatBookmarkLabel(bookmarks[w.workKey]))}</option>`,
           )
           .join("");
 
-      if (keepSelection && state.workKey) {
+      if (keepSelection && state.workKey && state.works.some((w) => w.workKey === state.workKey)) {
         els.workSelect.value = state.workKey;
       } else if (!state.workKey && state.works.length > 0) {
-        state.workKey = state.works[0].workKey;
+        const lastWorkKey = readStorage(PREF_STORAGE_KEYS.lastWorkKey);
+        const matchedLast = lastWorkKey && state.works.find((w) => w.workKey === lastWorkKey);
+        state.workKey = matchedLast ? matchedLast.workKey : state.works[0].workKey;
+        els.workSelect.value = state.workKey;
+      } else if (state.workKey) {
         els.workSelect.value = state.workKey;
       }
+    }
+
+    async function loadWorks(keepSelection = true) {
+      const data = await apiJson("/api/works");
+      state.works = data.works || [];
+      renderWorkOptions(keepSelection);
       renderJobStatus(state.currentJob);
     }
 
@@ -2838,6 +2963,7 @@
       renderReadingDict();
       renderSegments();
       renderJobStatus(data.currentJob ?? state.currentJob, data.jobQueue);
+      saveBookmark(state.workKey, state.episodeId, data.episodeTitle);
       updateUrlParams();
     }
 
@@ -2848,9 +2974,15 @@
         renderJobStatus(state.currentJob);
         return;
       }
-      const res = await fetch(
+      let res = await fetch(
         `/api/works/${encodeURIComponent(state.workKey)}/episodes/${encodeURIComponent(state.episodeId)}`,
       );
+      if (!res.ok && state.episodeId !== "ep_001") {
+        state.episodeId = "ep_001";
+        res = await fetch(
+          `/api/works/${encodeURIComponent(state.workKey)}/episodes/${encodeURIComponent(state.episodeId)}`,
+        );
+      }
       if (!res.ok) return;
       const data = await res.json();
       applyLoadedEpisodeData(data);
@@ -4282,7 +4414,26 @@
     });
     els.rateSelect.addEventListener("change", () => {
       els.mainAudio.playbackRate = Number(els.rateSelect.value || "1");
+      writeStorage(PREF_STORAGE_KEYS.playbackRate, els.rateSelect.value);
     });
+    els.exportFormatSelect.addEventListener("change", () => {
+      writeStorage(PREF_STORAGE_KEYS.exportFormat, els.exportFormatSelect.value);
+    });
+    const saveLlmModelPrefs = () => {
+      writeStorage(PREF_STORAGE_KEYS.llmModel, els.modelInput.value.trim());
+    };
+    const saveCastModelPrefs = () => {
+      writeStorage(PREF_STORAGE_KEYS.castModel, els.castModelInput.value.trim());
+    };
+    const saveScriptModelPrefs = () => {
+      writeStorage(PREF_STORAGE_KEYS.scriptModel, els.scriptModelInput.value.trim());
+    };
+    els.modelInput.addEventListener("change", saveLlmModelPrefs);
+    els.modelInput.addEventListener("input", saveLlmModelPrefs);
+    els.castModelInput.addEventListener("change", saveCastModelPrefs);
+    els.castModelInput.addEventListener("input", saveCastModelPrefs);
+    els.scriptModelInput.addEventListener("change", saveScriptModelPrefs);
+    els.scriptModelInput.addEventListener("input", saveScriptModelPrefs);
 
     els.workSelect.addEventListener("change", async () => {
       stopPlayback();
@@ -4292,7 +4443,8 @@
       }
       state.episodeFetchStatus = null;
       state.workKey = els.workSelect.value;
-      state.episodeId = "ep_001";
+      const bookmark = getBookmark(state.workKey);
+      state.episodeId = bookmark?.episodeId || "ep_001";
       state.currentIndex = -1;
       state.editingSegmentId = null;
       state.editingSpeakerId = null;
@@ -4300,6 +4452,9 @@
       state.editingVariantId = null;
       state.expandedSpeakerIds.clear();
       await loadEpisode();
+      if (bookmark && bookmark.episodeId && bookmark.episodeId !== "ep_001") {
+        showToast(`しおりから再開: ${bookmark.episodeTitle || bookmark.episodeId}`);
+      }
     });
 
     els.epSelect.addEventListener("change", async () => {
@@ -4541,7 +4696,8 @@
           body: JSON.stringify({ input }),
         });
         state.workKey = res.workKey;
-        state.episodeId = res.episodeId || "ep_001";
+        const existingBm = getBookmark(res.workKey);
+        state.episodeId = existingBm?.episodeId || res.episodeId || "ep_001";
         await loadWorks(true);
         await loadEpisode();
         showToast(`「${res.title}」を取得しました`);
@@ -5122,15 +5278,9 @@
     }
 
     (async function init() {
-      try {
-        const savedAutoNext = localStorage.getItem(AUTO_NEXT_STORAGE_KEY);
-        if (savedAutoNext === "0") {
-          els.autoNextEpChk.checked = false;
-        }
-      } catch {
-        // ignore
-      }
+      restoreSavedPreferences();
       const params = new URLSearchParams(window.location.search);
+      const hasExplicitEpParam = Boolean(params.get("ep"));
       if (params.get("work")) state.workKey = params.get("work");
       if (params.get("ep")) state.episodeId = params.get("ep");
 
@@ -5142,6 +5292,12 @@
         loadStorageUsage(false),
       ]);
       if (state.workKey) {
+        if (!hasExplicitEpParam) {
+          const bookmark = getBookmark(state.workKey);
+          if (bookmark?.episodeId) {
+            state.episodeId = bookmark.episodeId;
+          }
+        }
         await loadEpisode();
       } else {
         const j = await apiJson("/api/jobs/current").catch(() => ({ job: null, queue: [] }));
