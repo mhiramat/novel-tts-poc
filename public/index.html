@@ -799,6 +799,55 @@
       gap: 4px;
       align-items: center;
     }
+    .modal-footer {
+      padding: 10px 16px;
+      border-top: 1px solid var(--border);
+      background: #faf9f6;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .multi-ep-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      max-height: 46vh;
+      overflow-y: auto;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px;
+      background: #fcfbf9;
+    }
+    .multi-ep-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 5px 8px;
+      border-radius: 6px;
+      font-size: 12.5px;
+      cursor: pointer;
+    }
+    .multi-ep-row:hover {
+      background: #f1f5f5;
+    }
+    .multi-ep-row.no-audio {
+      opacity: 0.55;
+    }
+    .multi-ep-label {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      flex: 1;
+    }
+    .multi-ep-title {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
   </style>
 </head>
 <body>
@@ -1099,6 +1148,7 @@
               <option value="flac">FLAC</option>
             </select>
             <button id="exportAudioBtn" type="button" style="padding:5px 10px; font-size:12px;">連結DL</button>
+            <button id="openMultiExportBtn" type="button" style="padding:5px 10px; font-size:12px;" title="複数のエピソードを選んで1本の音声ファイルに連結ダウンロード">複数話DL</button>
           </span>
           <span id="progressText" class="progress-text">0 / 0 生成済み</span>
         </div>
@@ -1198,6 +1248,60 @@
     </div>
   </div>
 
+  <div id="multiExportModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="multiExportModalTitle">
+    <div class="modal-dialog" style="width:min(680px, 100%);">
+      <div class="modal-header">
+        <h2 id="multiExportModalTitle">
+          <span>複数エピソード連結ダウンロード</span>
+          <span id="multiExportCountBadge" class="badge">0話選択</span>
+        </h2>
+        <button id="closeMultiExportBtn" class="small" type="button">閉じる</button>
+      </div>
+      <div class="modal-body">
+        <div class="row" style="justify-content:space-between;">
+          <div class="row" style="gap:4px;">
+            <button id="multiExpSelectReadyBtn" class="small" type="button">音声あり全選択</button>
+            <button id="multiExpSelectCompleteBtn" class="small" type="button">完了話のみ</button>
+            <button id="multiExpClearBtn" class="small" type="button">全解除</button>
+          </div>
+          <div class="row" style="gap:4px;">
+            <select id="multiExpRangeFrom" style="max-width:140px; font-size:11px; padding:3px 6px;"></select>
+            <span style="font-size:11px; color:var(--muted);">〜</span>
+            <select id="multiExpRangeTo" style="max-width:140px; font-size:11px; padding:3px 6px;"></select>
+            <button id="multiExpSelectRangeBtn" class="small" type="button">範囲選択</button>
+          </div>
+        </div>
+
+        <div id="multiExportEpisodeList" class="multi-ep-list">
+          <div class="empty">エピソードがありません</div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <span id="multiExportSummary" style="font-size:12px; color:var(--muted);">0 話選択中</span>
+        <div class="row" style="gap:6px;">
+          <label style="font-size:11px; color:var(--muted); display:inline-flex; align-items:center; gap:4px;">
+            話間ポーズ:
+            <select id="multiExportPauseSelect" style="width:auto; padding:3px 6px; font-size:11px;">
+              <option value="500">0.5秒</option>
+              <option value="1000">1.0秒</option>
+              <option value="1500" selected>1.5秒</option>
+              <option value="2000">2.0秒</option>
+              <option value="3000">3.0秒</option>
+            </select>
+          </label>
+          <select id="multiExportFormatSelect" style="width:auto; padding:4px 6px; font-size:12px;">
+            <option value="mp3" selected>MP3</option>
+            <option value="opus">Opus</option>
+            <option value="wav">WAV</option>
+            <option value="ogg">Ogg</option>
+            <option value="flac">FLAC</option>
+          </select>
+          <button id="runMultiExportBtn" class="primary" type="button">連結してダウンロード</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast"></div>
   <audio id="mainAudio" preload="auto"></audio>
   <audio id="previewAudio" preload="none"></audio>
@@ -1292,6 +1396,7 @@
         [...els.exportFormatSelect.options].some((o) => o.value === savedExportFmt)
       ) {
         els.exportFormatSelect.value = savedExportFmt;
+        if (els.multiExportFormatSelect) els.multiExportFormatSelect.value = savedExportFmt;
       }
 
       const savedModel = readStorage(PREF_STORAGE_KEYS.llmModel);
@@ -1320,6 +1425,7 @@
       castLibraryTagFilter: "",
       editingLibraryCastId: null,
       editingLibraryCastTab: null,
+      multiExportSelectedIds: new Set(),
       episodeCast: { episodeId: "ep_001", speakers: [], updatedAt: "" },
       directionCatalog: { maxStates: 2, emotions: [], intensities: [], states: [] },
       voiceBuilderCatalog: { maxTextures: 2, genders: [], ages: [], pitches: [], resonances: [], textures: [] },
@@ -1463,6 +1569,21 @@
       autoNextEpChk: document.getElementById("autoNextEpChk"),
       exportFormatSelect: document.getElementById("exportFormatSelect"),
       exportAudioBtn: document.getElementById("exportAudioBtn"),
+      openMultiExportBtn: document.getElementById("openMultiExportBtn"),
+      multiExportModal: document.getElementById("multiExportModal"),
+      multiExportCountBadge: document.getElementById("multiExportCountBadge"),
+      closeMultiExportBtn: document.getElementById("closeMultiExportBtn"),
+      multiExpSelectReadyBtn: document.getElementById("multiExpSelectReadyBtn"),
+      multiExpSelectCompleteBtn: document.getElementById("multiExpSelectCompleteBtn"),
+      multiExpClearBtn: document.getElementById("multiExpClearBtn"),
+      multiExpRangeFrom: document.getElementById("multiExpRangeFrom"),
+      multiExpRangeTo: document.getElementById("multiExpRangeTo"),
+      multiExpSelectRangeBtn: document.getElementById("multiExpSelectRangeBtn"),
+      multiExportEpisodeList: document.getElementById("multiExportEpisodeList"),
+      multiExportSummary: document.getElementById("multiExportSummary"),
+      multiExportPauseSelect: document.getElementById("multiExportPauseSelect"),
+      multiExportFormatSelect: document.getElementById("multiExportFormatSelect"),
+      runMultiExportBtn: document.getElementById("runMultiExportBtn"),
       mainAudio: document.getElementById("mainAudio"),
       previewAudio: document.getElementById("previewAudio"),
       toast: document.getElementById("toast"),
@@ -4418,6 +4539,13 @@
     });
     els.exportFormatSelect.addEventListener("change", () => {
       writeStorage(PREF_STORAGE_KEYS.exportFormat, els.exportFormatSelect.value);
+      if (els.multiExportFormatSelect) {
+        els.multiExportFormatSelect.value = els.exportFormatSelect.value;
+      }
+    });
+    els.multiExportFormatSelect.addEventListener("change", () => {
+      els.exportFormatSelect.value = els.multiExportFormatSelect.value;
+      writeStorage(PREF_STORAGE_KEYS.exportFormat, els.multiExportFormatSelect.value);
     });
     const saveLlmModelPrefs = () => {
       writeStorage(PREF_STORAGE_KEYS.llmModel, els.modelInput.value.trim());
@@ -4451,6 +4579,7 @@
       state.editingSpeakerTab = null;
       state.editingVariantId = null;
       state.expandedSpeakerIds.clear();
+      state.multiExportSelectedIds.clear();
       await loadEpisode();
       if (bookmark && bookmark.episodeId && bookmark.episodeId !== "ep_001") {
         showToast(`しおりから再開: ${bookmark.episodeTitle || bookmark.episodeId}`);
@@ -4862,8 +4991,9 @@
       if (e.target === els.castLibraryModal) closeCastLibraryModal();
     });
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && els.castLibraryModal.classList.contains("open")) {
-        closeCastLibraryModal();
+      if (e.key === "Escape") {
+        if (els.castLibraryModal.classList.contains("open")) closeCastLibraryModal();
+        if (els.multiExportModal.classList.contains("open")) closeMultiExportModal();
       }
     });
     els.castLibrarySearchInput.addEventListener("input", () => {
@@ -5146,6 +5276,209 @@
       } finally {
         els.exportAudioBtn.disabled = false;
         els.exportAudioBtn.textContent = origLabel;
+      }
+    });
+
+    function renderMultiExportModal() {
+      const eps = state.episodes || [];
+      const validSet = new Set(eps.map((e) => e.episodeId));
+      for (const id of Array.from(state.multiExportSelectedIds)) {
+        if (!validSet.has(id)) state.multiExportSelectedIds.delete(id);
+      }
+
+      const rangeOpts = eps
+        .map(
+          (e) =>
+            `<option value="${escapeHtml(e.episodeId)}">${escapeHtml(e.title)}</option>`,
+        )
+        .join("");
+      const prevFrom = els.multiExpRangeFrom.value;
+      const prevTo = els.multiExpRangeTo.value;
+      els.multiExpRangeFrom.innerHTML = rangeOpts;
+      els.multiExpRangeTo.innerHTML = rangeOpts;
+      if (prevFrom && validSet.has(prevFrom)) {
+        els.multiExpRangeFrom.value = prevFrom;
+      } else if (eps.length > 0) {
+        els.multiExpRangeFrom.value = eps[0].episodeId;
+      }
+      if (prevTo && validSet.has(prevTo)) {
+        els.multiExpRangeTo.value = prevTo;
+      } else if (eps.length > 0) {
+        els.multiExpRangeTo.value = eps[eps.length - 1].episodeId;
+      }
+
+      if (eps.length === 0) {
+        els.multiExportEpisodeList.innerHTML =
+          '<div class="empty">エピソードがありません</div>';
+      } else {
+        els.multiExportEpisodeList.innerHTML = eps
+          .map((e) => {
+            const ready = Number(e.readySegments ?? 0);
+            const total = Number(e.totalSegments ?? 0);
+            const checked = state.multiExportSelectedIds.has(e.episodeId);
+            const isComplete = total > 0 && ready >= total;
+            const hasAudio = ready > 0;
+            const badgeClass = isComplete ? "live" : hasAudio ? "warn" : "";
+            const badgeText =
+              total > 0
+                ? `${ready}/${total}${isComplete ? " 完了" : " 一部"}`
+                : "未生成";
+            return `
+              <label class="multi-ep-row ${hasAudio ? "" : "no-audio"}">
+                <span class="multi-ep-label">
+                  <input
+                    type="checkbox"
+                    ${checked ? "checked" : ""}
+                    onchange="toggleMultiExportEpisode('${escapeHtml(e.episodeId)}', this.checked)"
+                  />
+                  <span class="multi-ep-title" title="${escapeHtml(e.title)}">${escapeHtml(e.title)}</span>
+                  <span class="speaker-id">${escapeHtml(e.episodeId)}</span>
+                </span>
+                <span class="badge ${badgeClass}">${badgeText}</span>
+              </label>
+            `;
+          })
+          .join("");
+      }
+
+      updateMultiExportSummary();
+    }
+
+    function updateMultiExportSummary() {
+      const eps = state.episodes || [];
+      let selectedCount = 0;
+      let readySegSum = 0;
+      let readyEpCount = 0;
+      for (const e of eps) {
+        if (!state.multiExportSelectedIds.has(e.episodeId)) continue;
+        selectedCount++;
+        const r = Number(e.readySegments ?? 0);
+        readySegSum += r;
+        if (r > 0) readyEpCount++;
+      }
+      els.multiExportCountBadge.textContent = `${selectedCount}話選択`;
+      els.multiExportSummary.textContent =
+        selectedCount > 0
+          ? `${selectedCount} 話選択中（音声あり ${readyEpCount} 話 / 計 ${readySegSum} セグメント）`
+          : "連結するエピソードを選択してください";
+      els.runMultiExportBtn.disabled = readySegSum === 0;
+    }
+
+    window.toggleMultiExportEpisode = function (episodeId, checked) {
+      if (checked) state.multiExportSelectedIds.add(episodeId);
+      else state.multiExportSelectedIds.delete(episodeId);
+      updateMultiExportSummary();
+    };
+
+    function openMultiExportModal() {
+      if (!state.workKey) {
+        showToast("先に作品を選択してください");
+        return;
+      }
+      els.multiExportFormatSelect.value = els.exportFormatSelect.value || "mp3";
+      // 初期状態が空なら、現在表示中の話（音声あり）または音声あり全話を選択状態にしておく
+      if (state.multiExportSelectedIds.size === 0) {
+        for (const e of state.episodes || []) {
+          if (Number(e.readySegments ?? 0) > 0) {
+            state.multiExportSelectedIds.add(e.episodeId);
+          }
+        }
+      }
+      renderMultiExportModal();
+      els.multiExportModal.classList.add("open");
+    }
+
+    function closeMultiExportModal() {
+      els.multiExportModal.classList.remove("open");
+    }
+
+    els.openMultiExportBtn.addEventListener("click", openMultiExportModal);
+    els.closeMultiExportBtn.addEventListener("click", closeMultiExportModal);
+    els.multiExportModal.addEventListener("click", (e) => {
+      if (e.target === els.multiExportModal) closeMultiExportModal();
+    });
+    els.multiExpSelectReadyBtn.addEventListener("click", () => {
+      state.multiExportSelectedIds.clear();
+      for (const e of state.episodes || []) {
+        if (Number(e.readySegments ?? 0) > 0) state.multiExportSelectedIds.add(e.episodeId);
+      }
+      renderMultiExportModal();
+    });
+    els.multiExpSelectCompleteBtn.addEventListener("click", () => {
+      state.multiExportSelectedIds.clear();
+      for (const e of state.episodes || []) {
+        const total = Number(e.totalSegments ?? 0);
+        const ready = Number(e.readySegments ?? 0);
+        if (total > 0 && ready >= total) state.multiExportSelectedIds.add(e.episodeId);
+      }
+      renderMultiExportModal();
+    });
+    els.multiExpClearBtn.addEventListener("click", () => {
+      state.multiExportSelectedIds.clear();
+      renderMultiExportModal();
+    });
+    els.multiExpSelectRangeBtn.addEventListener("click", () => {
+      const eps = state.episodes || [];
+      const fromIdx = eps.findIndex((e) => e.episodeId === els.multiExpRangeFrom.value);
+      const toIdx = eps.findIndex((e) => e.episodeId === els.multiExpRangeTo.value);
+      if (fromIdx < 0 || toIdx < 0) return;
+      const lo = Math.min(fromIdx, toIdx);
+      const hi = Math.max(fromIdx, toIdx);
+      state.multiExportSelectedIds.clear();
+      for (let i = lo; i <= hi; i++) {
+        state.multiExportSelectedIds.add(eps[i].episodeId);
+      }
+      renderMultiExportModal();
+    });
+
+    els.runMultiExportBtn.addEventListener("click", async () => {
+      if (!state.workKey) return;
+      // 作品のエピソード順に並べて送信
+      const orderedIds = (state.episodes || [])
+        .filter((e) => state.multiExportSelectedIds.has(e.episodeId))
+        .map((e) => e.episodeId);
+      if (orderedIds.length === 0) {
+        showToast("連結するエピソードを1つ以上選択してください");
+        return;
+      }
+      const format = els.multiExportFormatSelect.value || "mp3";
+      const episodePauseMs = Number(els.multiExportPauseSelect.value || "1500");
+
+      els.runMultiExportBtn.disabled = true;
+      const origLabel = els.runMultiExportBtn.textContent;
+      els.runMultiExportBtn.textContent = "連結・変換中...";
+      try {
+        const res = await apiJson(
+          `/api/works/${encodeURIComponent(state.workKey)}/export`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              episodeIds: orderedIds,
+              format,
+              episodePauseMs,
+            }),
+          },
+        );
+        const skippedNote =
+          res.skippedEpisodeIds && res.skippedEpisodeIds.length > 0
+            ? `（未生成 ${res.skippedEpisodeIds.length}話スキップ）`
+            : "";
+        showToast(
+          `${res.includedEpisodeIds.length}話連結 ${res.format.toUpperCase()} を作成しました (${res.segmentCount}件, ${res.totalDurationSec}秒)${skippedNote}`,
+        );
+        const a = document.createElement("a");
+        a.href = res.downloadUrl;
+        a.download = res.fileName;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        loadStorageUsage(true);
+        closeMultiExportModal();
+      } catch (err) {
+        showToast(`複数話書き出しエラー: ${err.message}`);
+      } finally {
+        els.runMultiExportBtn.disabled = false;
+        els.runMultiExportBtn.textContent = origLabel;
       }
     });
 

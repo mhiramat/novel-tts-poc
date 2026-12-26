@@ -3,7 +3,11 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { exportEpisodeAudio, finalizeSegmentAudioAsOpus } from "../audio/export.js";
+import {
+  exportEpisodeAudio,
+  exportEpisodesAudio,
+  finalizeSegmentAudioAsOpus,
+} from "../audio/export.js";
 import {
   DELIVERY_STATES,
   EMOTION_INTENSITIES,
@@ -1264,6 +1268,68 @@ export function createNovelMcpServer(deps: {
         format,
         fromId,
         toId,
+        playerBaseUrl: deps.playerBaseUrl,
+      });
+      return jsonResult(exported);
+    },
+  );
+
+  // 15.5.5. 複数エピソード音声の連結＆形式変換エクスポート
+  server.tool(
+    "export_episodes_audio",
+    "複数のエピソードを選んで（episodeIds または fromEpisodeId〜toEpisodeId）話間ポーズ付きで1本の音声ファイルへ連結・変換して出力する",
+    {
+      workKey: z.string().min(1),
+      episodeIds: z
+        .array(z.string().min(1))
+        .optional()
+        .describe("連結するエピソードIDの配列（例: [\"ep_001\", \"ep_002\", \"ep_003\"]）。省略時は fromEpisodeId〜toEpisodeId を使用"),
+      fromEpisodeId: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("範囲指定の開始エピソードID（episodeIds 省略時）"),
+      toEpisodeId: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("範囲指定の終了エピソードID（episodeIds 省略時）"),
+      format: z
+        .enum(["mp3", "opus", "wav", "ogg", "flac"])
+        .default("mp3")
+        .describe("出力フォーマット (mp3 / opus / wav / ogg / flac)"),
+      episodePauseMs: z
+        .number()
+        .int()
+        .min(0)
+        .max(10000)
+        .default(1500)
+        .describe("エピソード間に挿入する無音間隔 (ms・既定1500)"),
+    },
+    async ({ workKey, episodeIds, fromEpisodeId, toEpisodeId, format, episodePauseMs }) => {
+      let targetIds = episodeIds ?? [];
+      if (targetIds.length === 0) {
+        const work = await deps.store.loadWork(workKey);
+        const allIds = work.episodes.map((e) => e.episodeId);
+        const startIdx = fromEpisodeId ? allIds.indexOf(fromEpisodeId) : 0;
+        const endIdx = toEpisodeId ? allIds.indexOf(toEpisodeId) : allIds.length - 1;
+        if (startIdx < 0) {
+          throw new Error(`開始エピソード "${fromEpisodeId}" が見つかりません。`);
+        }
+        if (endIdx < 0) {
+          throw new Error(`終了エピソード "${toEpisodeId}" が見つかりません。`);
+        }
+        const lo = Math.min(startIdx, endIdx);
+        const hi = Math.max(startIdx, endIdx);
+        targetIds = allIds.slice(lo, hi + 1);
+      }
+
+      const exported = await exportEpisodesAudio({
+        store: deps.store,
+        workKey,
+        episodeIds: targetIds,
+        format,
+        episodePauseMs,
         playerBaseUrl: deps.playerBaseUrl,
       });
       return jsonResult(exported);

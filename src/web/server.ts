@@ -9,6 +9,7 @@ import {
   AUDIO_EXPORT_FORMATS,
   compressExistingDataToOpus,
   exportEpisodeAudio,
+  exportEpisodesAudio,
   mimeTypeForAudioExt,
   type AudioExportFormat,
 } from "../audio/export.js";
@@ -312,6 +313,12 @@ const ApproveSuggestionBodySchema = z.object({
 
 const DismissSuggestionBodySchema = z.object({
   surface: z.string().min(1),
+});
+
+const MultiEpisodeExportBodySchema = z.object({
+  episodeIds: z.array(z.string().min(1)).min(1),
+  format: z.enum(["wav", "mp3", "opus", "ogg", "flac"]).default("mp3"),
+  episodePauseMs: z.number().int().min(0).max(10000).default(1500),
 });
 
 function errorStatusFor(err: unknown): 400 | 404 | 409 | 500 {
@@ -1974,6 +1981,51 @@ export function createWebApp(deps: {
       return c.json(exported);
     } catch (err) {
       return c.json({ error: errorMessageFor(err) }, errorStatusFor(err));
+    }
+  });
+
+  // 複数エピソード連結＆形式変換エクスポートAPI
+  app.post("/api/works/:workKey/export", async (c) => {
+    const { workKey } = c.req.param();
+    try {
+      const body = MultiEpisodeExportBodySchema.parse(await c.req.json());
+      const exported = await exportEpisodesAudio({
+        store,
+        workKey,
+        episodeIds: body.episodeIds,
+        format: body.format as AudioExportFormat,
+        episodePauseMs: body.episodePauseMs,
+      });
+      return c.json(exported);
+    } catch (err) {
+      return c.json({ error: errorMessageFor(err) }, errorStatusFor(err));
+    }
+  });
+
+  // 作品単位の複数話連結エクスポート済みファイルダウンロードAPI
+  app.get("/api/works/:workKey/exports/:fileName", async (c) => {
+    const { workKey, fileName } = c.req.param();
+    if (!/^[a-zA-Z0-9._-]+$/.test(fileName)) {
+      return c.json({ error: "Invalid fileName" }, 400);
+    }
+    try {
+      const exportDir = path.resolve(store.getWorkDir(workKey), "exports");
+      const absPath = path.resolve(exportDir, fileName);
+      if (!absPath.startsWith(`${exportDir}${path.sep}`)) {
+        return c.text("Forbidden", 403);
+      }
+      const buf = await fs.readFile(absPath);
+      const mime = mimeTypeForAudioExt(path.extname(fileName));
+      return new Response(buf, {
+        status: 200,
+        headers: {
+          "Content-Type": mime,
+          "Content-Disposition": `attachment; filename="${fileName}"`,
+          "Cache-Control": "no-store",
+        },
+      });
+    } catch {
+      return c.text("Not Found", 404);
     }
   });
 

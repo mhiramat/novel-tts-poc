@@ -1396,7 +1396,7 @@ export class WorkStore {
 
         let bucket: keyof typeof categories = "other";
         if (isValidWork) {
-          if (/^episodes\/[^/]+\/exports\//.test(rel)) {
+          if (/^(?:episodes\/[^/]+\/)?exports\//.test(rel)) {
             bucket = "exports";
             if (/\.wav$/i.test(rel)) {
               uncompressedWav.bytes += bytes;

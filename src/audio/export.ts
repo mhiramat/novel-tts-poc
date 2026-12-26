@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -438,6 +439,252 @@ export async function exportEpisodeAudio(params: {
     bytes: stat.size,
     segmentCount: includedCount,
     missingSegmentIds,
+    totalDurationSec,
+  };
+}
+
+export interface ExportEpisodesAudioResult {
+  workKey: string;
+  episodeIds: string[];
+  includedEpisodeIds: string[];
+  skippedEpisodeIds: string[];
+  format: AudioExportFormat;
+  mimeType: string;
+  fileName: string;
+  filePath: string;
+  relativePath: string;
+  mediaUrl: string;
+  downloadUrl: string;
+  bytes: number;
+  segmentCount: number;
+  missingSegmentsByEpisode: Record<string, number[]>;
+  totalDurationSec: number;
+}
+
+export async function exportEpisodesAudio(params: {
+  store: WorkStore;
+  workKey: string;
+  episodeIds: string[];
+  format?: AudioExportFormat;
+  episodePauseMs?: number;
+  playerBaseUrl?: string;
+}): Promise<ExportEpisodesAudioResult> {
+  const { store, workKey, playerBaseUrl } = params;
+  const format: AudioExportFormat = params.format ?? "mp3";
+  const episodePauseMs = Math.max(
+    0,
+    Math.min(10000, Math.trunc(params.episodePauseMs ?? 1500)),
+  );
+
+  // 重複除去しつつ指定順を保持
+  const seenEp = new Set<string>();
+  const uniqueEpisodeIds: string[] = [];
+  for (const rawId of params.episodeIds) {
+    const id = String(rawId ?? "").trim();
+    if (!id || seenEp.has(id)) continue;
+    seenEp.add(id);
+    uniqueEpisodeIds.push(id);
+  }
+  if (uniqueEpisodeIds.length === 0) {
+    throw new Error("連結するエピソードを1つ以上指定してください。");
+  }
+
+  const work = await store.loadWork(workKey);
+  const workEpOrder = work.episodes.map((e) => e.episodeId);
+  const workEpSet = new Set(workEpOrder);
+  for (const epId of uniqueEpisodeIds) {
+    if (!workEpSet.has(epId)) {
+      throw new Error(`エピソード "${epId}" は作品 "${workKey}" に存在しません。`);
+    }
+  }
+
+  const pcmChunks: Buffer[] = [];
+  let baseFmt: {
+    audioFormat: number;
+    numChannels: number;
+    sampleRate: number;
+    bitsPerSample: number;
+    blockAlign: number;
+  } | null = null;
+
+  const includedEpisodeIds: string[] = [];
+  const skippedEpisodeIds: string[] = [];
+  const missingSegmentsByEpisode: Record<string, number[]> = {};
+  let totalSegmentCount = 0;
+
+  for (const epId of uniqueEpisodeIds) {
+    let segments;
+    try {
+      segments = await store.loadScript(workKey, epId);
+    } catch {
+      skippedEpisodeIds.push(epId);
+      continue;
+    }
+
+    const sorted = [...segments].sort((a, b) => a.id - b.id);
+    if (sorted.length === 0) {
+      skippedEpisodeIds.push(epId);
+      continue;
+    }
+
+    const epDir = store.getEpisodeDir(workKey, epId);
+    const epChunks: Buffer[] = [];
+    const missingIds: number[] = [];
+    let epIncluded = 0;
+
+    for (let i = 0; i < sorted.length; i++) {
+      const seg = sorted[i];
+      const baseName = `seg_${String(seg.id).padStart(4, "0")}`;
+      const opusPath = path.join(epDir, `${baseName}.opus`);
+      const wavPath = path.join(epDir, `${baseName}.wav`);
+      let buf: Buffer | null = null;
+      try {
+        buf = await decodeAudioFileToWavBuffer(opusPath);
+      } catch {
+        try {
+          buf = await fs.readFile(wavPath);
+        } catch {
+          missingIds.push(seg.id);
+          continue;
+        }
+      }
+
+      const parsed = parseWavBuffer(buf);
+      if (!baseFmt) {
+        baseFmt = {
+          audioFormat: parsed.audioFormat,
+          numChannels: parsed.numChannels,
+          sampleRate: parsed.sampleRate,
+          bitsPerSample: parsed.bitsPerSample,
+          blockAlign: parsed.blockAlign,
+        };
+      } else if (
+        parsed.sampleRate !== baseFmt.sampleRate ||
+        parsed.numChannels !== baseFmt.numChannels ||
+        parsed.bitsPerSample !== baseFmt.bitsPerSample
+      ) {
+        throw new Error(
+          `WAV format mismatch at ${epId} segment ${seg.id}: expected ${baseFmt.sampleRate}Hz/${baseFmt.numChannels}ch/${baseFmt.bitsPerSample}bit, got ${parsed.sampleRate}Hz/${parsed.numChannels}ch/${parsed.bitsPerSample}bit`,
+        );
+      }
+
+      epChunks.push(parsed.pcmData);
+      epIncluded++;
+
+      const pauseMs = Math.max(0, Math.min(5000, seg.pauseAfterMs ?? 300));
+      if (pauseMs > 0 && i < sorted.length - 1) {
+        const silenceFrames = Math.round((baseFmt.sampleRate * pauseMs) / 1000);
+        const silenceBytes = silenceFrames * baseFmt.blockAlign;
+        if (silenceBytes > 0) {
+          epChunks.push(Buffer.alloc(silenceBytes));
+        }
+      }
+    }
+
+    if (missingIds.length > 0) {
+      missingSegmentsByEpisode[epId] = missingIds;
+    }
+
+    if (epIncluded === 0) {
+      skippedEpisodeIds.push(epId);
+      continue;
+    }
+
+    // 前のエピソードとの間に話間ポーズを挿入
+    if (includedEpisodeIds.length > 0 && episodePauseMs > 0 && baseFmt) {
+      const silenceFrames = Math.round((baseFmt.sampleRate * episodePauseMs) / 1000);
+      const silenceBytes = silenceFrames * baseFmt.blockAlign;
+      if (silenceBytes > 0) {
+        pcmChunks.push(Buffer.alloc(silenceBytes));
+      }
+    }
+
+    pcmChunks.push(...epChunks);
+    includedEpisodeIds.push(epId);
+    totalSegmentCount += epIncluded;
+  }
+
+  if (!baseFmt || totalSegmentCount === 0 || includedEpisodeIds.length === 0) {
+    throw new Error(
+      `選択されたエピソード (${uniqueEpisodeIds.join(", ")}) に生成済み音声ファイルが見つかりません。先に音声合成を実行してください。`,
+    );
+  }
+
+  const totalPcmBytes = pcmChunks.reduce((acc, c) => acc + c.length, 0);
+  const totalDurationSec = Number(
+    (totalPcmBytes / (baseFmt.sampleRate * baseFmt.blockAlign)).toFixed(2),
+  );
+
+  // ファイル名組み立て（連続範囲なら ep_001-ep_005、非連続なら先頭_末尾_件数_短縮ハッシュ）
+  let rangeTag: string;
+  if (includedEpisodeIds.length === 1) {
+    rangeTag = includedEpisodeIds[0];
+  } else {
+    const indices = includedEpisodeIds.map((id) => workEpOrder.indexOf(id));
+    const isContiguous =
+      indices[0] >= 0 &&
+      indices.every((idx, i) => i === 0 || idx === indices[i - 1] + 1);
+    const first = includedEpisodeIds[0];
+    const last = includedEpisodeIds[includedEpisodeIds.length - 1];
+    if (isContiguous) {
+      rangeTag = `${first}-${last}`;
+    } else {
+      const hash = crypto
+        .createHash("sha1")
+        .update(includedEpisodeIds.join(","))
+        .digest("hex")
+        .slice(0, 6);
+      rangeTag = `${first}_to_${last}_${includedEpisodeIds.length}eps_${hash}`;
+    }
+  }
+
+  const exportDir = path.join(store.getWorkDir(workKey), "exports");
+  await fs.mkdir(exportDir, { recursive: true });
+
+  const fileName = `${workKey}_${rangeTag}.${format}`;
+  const finalPath = path.join(exportDir, fileName);
+  const wavBuf = buildWavBuffer({ ...baseFmt, pcmChunks });
+
+  if (format === "wav") {
+    await fs.writeFile(finalPath, wavBuf);
+  } else {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "novel-tts-multiexp-"));
+    const tmpWavPath = path.join(tmpDir, `${rangeTag}.wav`);
+    try {
+      await fs.writeFile(tmpWavPath, wavBuf);
+      await transcodeWithGstreamer({
+        inputWavPath: tmpWavPath,
+        outputPath: finalPath,
+        format,
+        title: `${work.title} (${rangeTag})`,
+        artist: work.author,
+      });
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  store.invalidateStorageCache();
+  const stat = await fs.stat(finalPath);
+  const relativePath = path.relative(store.dataRoot, finalPath).split(path.sep).join("/");
+  const mediaPath = `/media/${relativePath}`;
+  const downloadPath = `/api/works/${encodeURIComponent(workKey)}/exports/${encodeURIComponent(fileName)}?download=1`;
+
+  return {
+    workKey,
+    episodeIds: uniqueEpisodeIds,
+    includedEpisodeIds,
+    skippedEpisodeIds,
+    format,
+    mimeType: mimeTypeForAudioExt(format),
+    fileName,
+    filePath: finalPath,
+    relativePath,
+    mediaUrl: playerBaseUrl ? `${playerBaseUrl}${mediaPath}` : mediaPath,
+    downloadUrl: playerBaseUrl ? `${playerBaseUrl}${downloadPath}` : downloadPath,
+    bytes: stat.size,
+    segmentCount: totalSegmentCount,
+    missingSegmentsByEpisode,
     totalDurationSec,
   };
 }
