@@ -1,3 +1,5 @@
+import crypto from "node:crypto";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -29,6 +31,31 @@ const DATA_DIR = process.env.NOVEL_DATA_DIR
   ? path.resolve(process.env.NOVEL_DATA_DIR)
   : path.join(PACKAGE_ROOT, "data");
 const PUBLIC_DIR = path.join(PACKAGE_ROOT, "public");
+
+function resolveAuthToken(): { token?: string; isGenerated: boolean } {
+  const raw = process.env.PLAYER_AUTH_TOKEN?.trim() || "";
+  if (!raw) return { token: undefined, isGenerated: false };
+  if (/^(auto|1|true)$/i.test(raw)) {
+    return {
+      token: crypto.randomBytes(18).toString("base64url"),
+      isGenerated: true,
+    };
+  }
+  return { token: raw, isGenerated: false };
+}
+
+function listLanIpv4Addresses(): string[] {
+  const ifaces = os.networkInterfaces();
+  const addrs: string[] = [];
+  for (const entries of Object.values(ifaces)) {
+    for (const info of entries ?? []) {
+      if (info.family === "IPv4" && !info.internal) {
+        addrs.push(info.address);
+      }
+    }
+  }
+  return addrs;
+}
 
 type WebServer = ReturnType<typeof serve>;
 
@@ -114,11 +141,36 @@ async function main() {
   const jobs = new JobManager(store);
 
   // 1. ローカルWebプレイヤー起動（MCP stdio通信を壊さないようログは必ず stderr へ）
-  const webApp = createWebApp({ store, publicDir: PUBLIC_DIR, llm, pipeline, jobs });
-  const { server: webServer, baseUrl: playerBaseUrl } =
+  const { token: authToken, isGenerated: authTokenGenerated } = resolveAuthToken();
+  const webApp = createWebApp({
+    store,
+    publicDir: PUBLIC_DIR,
+    llm,
+    pipeline,
+    jobs,
+    authToken,
+  });
+  const { server: webServer, port: activePort, baseUrl: playerBaseUrl } =
     await startWebServerWithFallback(webApp, HOST, PREFERRED_PORT, STRICT_PORT);
 
   console.error(`[novel-tts-mcp] Web Player running at ${playerBaseUrl}`);
+  if (authToken) {
+    console.error(
+      `[novel-tts-mcp] Auth token (${authTokenGenerated ? "temporary" : "configured"}): ${authToken}`,
+    );
+    if (HOST === "0.0.0.0" || HOST === "::") {
+      const lanIps = listLanIpv4Addresses();
+      for (const ip of lanIps) {
+        console.error(
+          `[novel-tts-mcp] LAN URL: http://${ip}:${activePort}/?token=${encodeURIComponent(authToken)}`,
+        );
+      }
+    } else {
+      console.error(
+        `[novel-tts-mcp] Access URL: ${playerBaseUrl}/?token=${encodeURIComponent(authToken)}`,
+      );
+    }
+  }
   console.error(`[novel-tts-mcp] Data directory: ${DATA_DIR}`);
 
   const cleanup = () => {

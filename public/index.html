@@ -862,6 +862,7 @@
       <select id="epSelect"><option value="">エピソード</option></select>
       <button id="openCastLibraryBtn" type="button" title="作品横断で再利用するキャストの管理・試聴・書き出し／読み込み">キャストライブラリ <span id="castLibraryCountBadge" class="badge" style="margin-left:4px;">0</span></button>
       <button id="reloadBtn" type="button">再読込</button>
+      <button id="logoutBtn" type="button" style="display:none;" title="一時トークン認証のCookieを破棄してログアウト">🔒 ログアウト</button>
     </div>
   </header>
 
@@ -1474,6 +1475,7 @@
       workSelect: document.getElementById("workSelect"),
       epSelect: document.getElementById("epSelect"),
       reloadBtn: document.getElementById("reloadBtn"),
+      logoutBtn: document.getElementById("logoutBtn"),
       openCastLibraryBtn: document.getElementById("openCastLibraryBtn"),
       castLibraryCountBadge: document.getElementById("castLibraryCountBadge"),
       castLibraryModal: document.getElementById("castLibraryModal"),
@@ -4577,6 +4579,15 @@
       await loadEpisode();
     });
 
+    els.logoutBtn.addEventListener("click", async () => {
+      try {
+        await apiJson("/api/auth/logout", { method: "POST" });
+        window.location.reload();
+      } catch (err) {
+        showToast(`ログアウトエラー: ${err.message}`);
+      }
+    });
+
     function formatBytes(bytes) {
       const b = Number(bytes || 0);
       if (b < 1024) return `${b} B`;
@@ -5620,6 +5631,13 @@
         loadWorks(true),
         loadCastLibrary(),
         loadStorageUsage(false),
+        apiJson("/api/auth/status")
+          .then((st) => {
+            if (st && st.authEnabled && els.logoutBtn) {
+              els.logoutBtn.style.display = "inline-block";
+            }
+          })
+          .catch(() => {}),
       ]);
       if (state.workKey) {
         if (!hasExplicitEpParam) {

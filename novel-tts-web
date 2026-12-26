@@ -23,6 +23,8 @@ LOG_FILE="${NOVEL_WEB_LOG_FILE:-$DATA_DIR/web-player.log}"
 
 ACTION="start"
 DO_BUILD=0
+OPT_LAN=0
+OPT_TOKEN=0
 
 usage() {
   cat <<'EOF'
@@ -32,13 +34,15 @@ usage() {
   (指定なし)      Webプレイヤーをバックグラウンド起動（起動中なら警告して終了）
   --quit, -q      起動中のWebプレイヤーを終了
   --restart, -r   Webプレイヤーを再起動（停止していればそのまま起動）
-  --status, -s    稼働状態とPID・URLを表示
+  --status, -s    稼働状態とPID・URL・トークン認証情報を表示
   --logs, -l      ログの末尾50行を表示
   --build, -b     起動／再起動前に npm run build を実行
+  --token, -t     一時トークン認証を有効化して起動（PLAYER_AUTH_TOKEN=auto）
+  --lan           LAN公開 (0.0.0.0) ＋一時トークン認証で起動（スマホ接続用）
   --help, -h      このヘルプを表示
 
 環境変数 (.env があれば自動読み込み):
-  PLAYER_PORT / PLAYER_HOST / LOCAL_LLM_MODEL / LOCAL_LLM_NUM_GPU など
+  PLAYER_PORT / PLAYER_HOST / PLAYER_AUTH_TOKEN / LOCAL_LLM_MODEL / LOCAL_LLM_NUM_GPU など
 EOF
 }
 
@@ -62,6 +66,15 @@ while [[ $# -gt 0 ]]; do
       ;;
     --build|-b)
       DO_BUILD=1
+      shift
+      ;;
+    --token|-t)
+      OPT_TOKEN=1
+      shift
+      ;;
+    --lan)
+      OPT_LAN=1
+      OPT_TOKEN=1
       shift
       ;;
     --help|-h)
@@ -229,6 +242,12 @@ start_server() {
   fi
 
   load_dotenv
+  if [[ "$OPT_LAN" -eq 1 ]]; then
+    export PLAYER_HOST="0.0.0.0"
+  fi
+  if [[ "$OPT_TOKEN" -eq 1 && -z "${PLAYER_AUTH_TOKEN:-}" ]]; then
+    export PLAYER_AUTH_TOKEN="auto"
+  fi
   mkdir -p "$DATA_DIR"
 
   if [[ "$DO_BUILD" -eq 1 || ! -f "$ROOT_DIR/dist/index.js" ]]; then
@@ -245,6 +264,9 @@ start_server() {
     echo ""
     echo "=== [$(date '+%Y-%m-%d %H:%M:%S')] Starting novel-tts-mcp Web Player ==="
   } >> "$LOG_FILE"
+  if [[ -n "${PLAYER_AUTH_TOKEN:-}" ]]; then
+    chmod 600 "$LOG_FILE" 2>/dev/null || true
+  fi
 
   local pid
   (
@@ -281,6 +303,13 @@ start_server() {
   fi
 
   echo "Webプレイヤーを起動しました (PID: $pid, URL: $url)"
+  if [[ -f "$LOG_FILE" ]]; then
+    local auth_lines
+    auth_lines="$(tail -n +$start_line "$LOG_FILE" | grep -E 'Auth token|LAN URL:|Access URL:' || true)"
+    if [[ -n "$auth_lines" ]]; then
+      echo "$auth_lines" | sed 's/^\[novel-tts-mcp\] /  /'
+    fi
+  fi
   echo "ログ: $LOG_FILE"
 }
 
@@ -298,6 +327,17 @@ show_status() {
   url="$(detect_url_for_pid "${pids[0]}")"
   echo "状態: 起動中 (PID: ${pids[*]})"
   echo "URL : $url"
+  if [[ -f "$LOG_FILE" ]]; then
+    local last_boot_line
+    last_boot_line="$(grep -n '=== .* Starting novel-tts-mcp Web Player ===' "$LOG_FILE" | tail -n 1 | cut -d: -f1 || true)"
+    if [[ -n "$last_boot_line" ]]; then
+      local auth_lines
+      auth_lines="$(tail -n +$last_boot_line "$LOG_FILE" | grep -E 'Auth token|LAN URL:|Access URL:' || true)"
+      if [[ -n "$auth_lines" ]]; then
+        echo "$auth_lines" | sed 's/^\[novel-tts-mcp\] /  /'
+      fi
+    fi
+  fi
   echo "ログ: $LOG_FILE"
 }
 

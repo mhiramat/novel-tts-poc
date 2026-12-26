@@ -59,7 +59,8 @@ npm run build
 | 環境変数 | 既定値 | 説明 |
 | --- | --- | --- |
 | `PLAYER_PORT` | `3456` | ローカルWebプレイヤーのポート番号 |
-| `PLAYER_HOST` | `127.0.0.1` | バインド先ホスト |
+| `PLAYER_HOST` | `127.0.0.1` | バインド先ホスト（LAN公開時は `0.0.0.0`） |
+| `PLAYER_AUTH_TOKEN` | （未指定＝認証なし） | WebUI・API・音声配信のトークン認証。`auto` で起動ごとに一時ランダムトークンを自動生成、任意文字列で固定トークン |
 | `NOVEL_DATA_DIR` | `./data` | 作品データ・`.voice.gguf`・WAVの保存先 |
 | `IRODORI_BIN` | `irodori-cpu` | `irodori-cpu` バイナリのパス |
 | `IRODORI_MODEL` | `irodori-tts-v5-pdd4` | 使用モデル名 |
@@ -110,8 +111,10 @@ ollama pull qwen3:8b
   ```bash
   ./novel-tts-web            # 起動（すでに起動中なら警告を出して終了）
   ./novel-tts-web --restart  # 再起動（--build 併用でビルド後に再起動）
+  ./novel-tts-web --lan      # LAN公開 (0.0.0.0) ＋一時トークン自動生成で起動（スマホ接続用URLを表示）
+  ./novel-tts-web --token    # 一時トークン認証を有効化して起動
   ./novel-tts-web --quit     # 終了
-  ./novel-tts-web --status   # 稼働状態・URL確認
+  ./novel-tts-web --status   # 稼働状態・URL・発行済みトークンURL確認
   ./novel-tts-web --logs     # ログ末尾表示
   ```
   フォアグラウンド起動したい場合は `npm run dev:web`（または `npm run start:web`）も利用できます。

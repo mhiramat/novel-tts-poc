@@ -336,15 +336,216 @@ function errorMessageFor(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+const AUTH_COOKIE_NAME = "novel_tts_token";
+
+function timingSafeTokenEquals(candidate: string, expected: string): boolean {
+  const a = crypto.createHash("sha256").update(candidate, "utf-8").digest();
+  const b = crypto.createHash("sha256").update(expected, "utf-8").digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function parseCookieHeader(cookieHeader: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).trim();
+    const rawVal = part.slice(eq + 1).trim();
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(rawVal);
+    } catch {
+      out[key] = rawVal;
+    }
+  }
+  return out;
+}
+
+function buildAuthCookieHeader(token: string, clear = false): string {
+  if (clear) {
+    return `${AUTH_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
+  }
+  return `${AUTH_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax`;
+}
+
+function renderTokenLoginHtml(): string {
+  return `<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Novel TTS Player - トークン認証</title>
+  <style>
+    :root { --bg:#f7f6f2; --surface:#fff; --border:#e2dfd7; --text:#1f2328; --muted:#656d76; --accent:#2f6f6d; --danger:#b42318; }
+    * { box-sizing: border-box; }
+    body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:16px; background:var(--bg); color:var(--text); font-family:"Hiragino Kaku Gothic ProN","Yu Gothic UI","Noto Sans JP",sans-serif; }
+    .card { width:min(420px,100%); background:var(--surface); border:1px solid var(--border); border-radius:12px; padding:22px 20px; box-shadow:0 8px 28px rgba(0,0,0,0.06); }
+    h1 { margin:0 0 6px; font-size:18px; color:var(--accent); }
+    p { margin:0 0 14px; font-size:13px; color:var(--muted); line-height:1.6; }
+    input { width:100%; padding:10px 12px; font-size:15px; border:1px solid var(--border); border-radius:8px; margin-bottom:10px; font-family:monospace; }
+    button { width:100%; padding:10px 14px; font-size:14px; font-weight:600; background:var(--accent); color:#fff; border:none; border-radius:8px; cursor:pointer; }
+    button:disabled { opacity:0.5; }
+    .err { margin-top:10px; font-size:12px; color:var(--danger); min-height:18px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Novel TTS Player</h1>
+    <p>このプレイヤーは一時トークンで保護されています。サーバー起動時に表示されたトークンを入力してください。</p>
+    <form id="loginForm">
+      <input id="tokenInput" type="password" autocomplete="current-password" placeholder="アクセストークン" required autofocus />
+      <button id="submitBtn" type="submit">ログイン</button>
+      <div id="errMsg" class="err"></div>
+    </form>
+  </div>
+  <script>
+    const form = document.getElementById("loginForm");
+    const input = document.getElementById("tokenInput");
+    const btn = document.getElementById("submitBtn");
+    const err = document.getElementById("errMsg");
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      err.textContent = "";
+      btn.disabled = true;
+      try {
+        const res = await fetch("/api/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token: input.value.trim() }),
+        });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          err.textContent = data.error || "トークンが一致しません。";
+          btn.disabled = false;
+          input.select();
+          return;
+        }
+        window.location.reload();
+      } catch (ex) {
+        err.textContent = "通信エラーが発生しました。";
+        btn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>`;
+}
+
 export function createWebApp(deps: {
   store: WorkStore;
   publicDir: string;
   llm?: LocalLlmClient;
   pipeline?: NovelPreprocessPipeline;
   jobs?: JobManager;
+  authToken?: string;
 }) {
   const { store, publicDir, llm, pipeline, jobs } = deps;
+  const authToken = deps.authToken?.trim() || undefined;
   const app = new Hono();
+
+  const extractRequestToken = (c: {
+    req: {
+      query: (k: string) => string | undefined;
+      header: (k: string) => string | undefined;
+    };
+  }): { token: string | null; fromQuery: boolean } => {
+    const queryToken = c.req.query("token")?.trim();
+    if (queryToken) return { token: queryToken, fromQuery: true };
+    const authHeader = c.req.header("authorization")?.trim();
+    if (authHeader && /^Bearer\s+/i.test(authHeader)) {
+      return { token: authHeader.replace(/^Bearer\s+/i, "").trim(), fromQuery: false };
+    }
+    const xToken = c.req.header("x-auth-token")?.trim();
+    if (xToken) return { token: xToken, fromQuery: false };
+    const cookies = parseCookieHeader(c.req.header("cookie"));
+    if (cookies[AUTH_COOKIE_NAME]) {
+      return { token: cookies[AUTH_COOKIE_NAME], fromQuery: false };
+    }
+    return { token: null, fromQuery: false };
+  };
+
+  // 認証状態確認API
+  app.get("/api/auth/status", (c) => {
+    if (!authToken) {
+      return c.json({ authEnabled: false, authenticated: true });
+    }
+    const { token } = extractRequestToken(c);
+    const authenticated = Boolean(token && timingSafeTokenEquals(token, authToken));
+    return c.json({ authEnabled: true, authenticated });
+  });
+
+  // トークンログインAPI（検証OKで HttpOnly Cookie を発行）
+  app.post("/api/auth/login", async (c) => {
+    if (!authToken) {
+      return c.json({ authEnabled: false, authenticated: true });
+    }
+    const body = (await c.req.json().catch(() => ({}))) as { token?: unknown };
+    const candidate = typeof body.token === "string" ? body.token.trim() : "";
+    if (!candidate || !timingSafeTokenEquals(candidate, authToken)) {
+      return c.json({ error: "トークンが正しくありません。" }, 401);
+    }
+    c.header("Set-Cookie", buildAuthCookieHeader(authToken));
+    return c.json({ authEnabled: true, authenticated: true });
+  });
+
+  // ログアウトAPI（Cookie 削除）
+  app.post("/api/auth/logout", (c) => {
+    c.header("Set-Cookie", buildAuthCookieHeader("", true));
+    return c.json({ authEnabled: Boolean(authToken), authenticated: !authToken });
+  });
+
+  // テンポラリトークン認証ミドルウェア（authToken 設定時のみ有効）
+  if (authToken) {
+    app.use("*", async (c, next) => {
+      const reqPath = c.req.path;
+      if (
+        reqPath === "/api/auth/login" ||
+        reqPath === "/api/auth/logout" ||
+        reqPath === "/api/auth/status"
+      ) {
+        return next();
+      }
+
+      const { token, fromQuery } = extractRequestToken(c);
+      if (token && timingSafeTokenEquals(token, authToken)) {
+        // ブラウザで /?token=... を開いた場合は Cookie をセットして URL から token を消去リダイレクト
+        if (fromQuery && c.req.method === "GET" && reqPath === "/") {
+          const url = new URL(c.req.url);
+          url.searchParams.delete("token");
+          const cleanTarget = `${url.pathname}${url.search}`;
+          return new Response(null, {
+            status: 302,
+            headers: {
+              Location: cleanTarget || "/",
+              "Set-Cookie": buildAuthCookieHeader(authToken),
+              "Cache-Control": "no-store",
+            },
+          });
+        }
+        return next();
+      }
+
+      if (c.req.method === "GET" && reqPath === "/") {
+        return new Response(renderTokenLoginHtml(), {
+          status: 401,
+          headers: {
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": "no-store",
+          },
+        });
+      }
+
+      return new Response(JSON.stringify({ error: "Authentication required" }), {
+        status: 401,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "WWW-Authenticate": "Bearer",
+          "Cache-Control": "no-store",
+        },
+      });
+    });
+  }
 
   /**
    * 最新のカスタム読み辞書を対象エピソードの台本へ再適用し、変更があったセグメントIDを返す。
