@@ -9,7 +9,7 @@ import {
   finalizeSegmentAudioAsOpus,
 } from "../audio/export.js";
 import {
-  DELIVERY_STATES,
+  ACTIVE_DELIVERY_STATES,
   EMOTION_INTENSITIES,
   EMOTION_TYPES,
   MAX_DELIVERY_STATES,
@@ -35,7 +35,7 @@ const McpDirectionSchema = z.object({
   emotion: z.enum(EMOTION_TYPES).optional().describe("基本感情 (neutral/joy/anger/sadness/fear/surprise/disgust/affection/shame/tension)"),
   intensity: z.enum(EMOTION_INTENSITIES).optional().describe("感情の強度 (weak/medium/strong)"),
   states: z
-    .array(z.enum(DELIVERY_STATES))
+    .array(z.enum(ACTIVE_DELIVERY_STATES))
     .max(MAX_DELIVERY_STATES)
     .optional()
     .describe("状態・態度表現（最大2個。例: calm, wry_smile, laughing, sullen, whisper, tearful）"),

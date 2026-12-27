@@ -57,6 +57,25 @@ export const DELIVERY_STATES = [
 
 export type DeliveryState = (typeof DELIVERY_STATES)[number];
 
+/**
+ * Irodori-TTS 側の既知バグ等により一時的に無効化（ブラックリスト化）している DeliveryState 一覧。
+ * 型定義・既存保存データとの後方互換は維持しつつ、UI候補・LLMスキーマ・API検証・正規化・合成から除外する。
+ */
+export const BLACKLISTED_DELIVERY_STATES: Readonly<Partial<Record<DeliveryState, string>>> = {
+  shout: "Irodori-TTS のバグにより現在男性の声にしか正常動作しないため一時無効化",
+};
+
+const BLACKLISTED_STATE_SET = new Set<string>(Object.keys(BLACKLISTED_DELIVERY_STATES));
+
+export function isDeliveryStateBlacklisted(state: string): boolean {
+  return BLACKLISTED_STATE_SET.has(state);
+}
+
+/** ブラックリストを除外した現在有効な DeliveryState 一覧（UI / LLM / API スキーマ用） */
+export const ACTIVE_DELIVERY_STATES = DELIVERY_STATES.filter(
+  (st) => !BLACKLISTED_STATE_SET.has(st),
+) as [DeliveryState, ...DeliveryState[]];
+
 export const MAX_DELIVERY_STATES = 2;
 
 export interface SpeechDirection {
@@ -467,7 +486,9 @@ export function normalizeSpeechDirection(
   const states: DeliveryState[] = [];
   if (Array.isArray(raw.states)) {
     for (const st of raw.states) {
-      if (!VALID_STATE_SET.has(st) || states.includes(st)) continue;
+      if (!VALID_STATE_SET.has(st) || BLACKLISTED_STATE_SET.has(st) || states.includes(st)) {
+        continue;
+      }
       const conflicts = EXCLUSIVE_STATE_GROUPS.some(
         (group) => group.has(st) && states.some((existing) => group.has(existing)),
       );
@@ -676,10 +697,15 @@ export function getDirectionPresetsCatalog() {
       id,
       label: INTENSITY_LABELS[id],
     })),
-    states: DELIVERY_STATES.map((id) => ({
+    states: ACTIVE_DELIVERY_STATES.map((id) => ({
       id,
       category: DELIVERY_STATE_PRESETS[id].category,
       label: DELIVERY_STATE_PRESETS[id].label,
+    })),
+    blacklistedStates: Object.entries(BLACKLISTED_DELIVERY_STATES).map(([id, reason]) => ({
+      id,
+      label: DELIVERY_STATE_PRESETS[id as DeliveryState]?.label ?? id,
+      reason,
     })),
   };
 }

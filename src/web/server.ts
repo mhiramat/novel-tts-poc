@@ -14,7 +14,7 @@ import {
   type AudioExportFormat,
 } from "../audio/export.js";
 import {
-  DELIVERY_STATES,
+  ACTIVE_DELIVERY_STATES,
   EMOTION_INTENSITIES,
   EMOTION_TYPES,
   MAX_DELIVERY_STATES,
@@ -47,7 +47,7 @@ const FetchMoreBodySchema = z.object({
 const DirectionSchema = z.object({
   emotion: z.enum(EMOTION_TYPES).optional(),
   intensity: z.enum(EMOTION_INTENSITIES).optional(),
-  states: z.array(z.enum(DELIVERY_STATES)).max(MAX_DELIVERY_STATES).optional(),
+  states: z.array(z.enum(ACTIVE_DELIVERY_STATES)).max(MAX_DELIVERY_STATES).optional(),
 });
 
 const PreprocessBodySchema = z.object({

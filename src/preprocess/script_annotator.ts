@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  ACTIVE_DELIVERY_STATES,
   DELIVERY_STATES,
   EMOTION_INTENSITIES,
   EMOTION_TYPES,
@@ -126,7 +127,7 @@ function buildExpressiveJsonSchema(speakerIds: string[]): Record<string, unknown
                 states: {
                   type: "array",
                   maxItems: MAX_DELIVERY_STATES,
-                  items: { type: "string", enum: [...DELIVERY_STATES] },
+                  items: { type: "string", enum: [...ACTIVE_DELIVERY_STATES] },
                 },
               },
             },
