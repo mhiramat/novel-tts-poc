@@ -107,7 +107,7 @@ data/
 ├── _dictionaries/
 │   ├── global.json                       # 全作品共通カスタム読み辞書
 │   └── authors.json                      # 作者別カスタム読み辞書
-└── <workKey>/                            # 例: aozora_1567_14913 / kakuyomu_16818... / narou_n5966bh / local_<sha1>
+└── <workKey>/                            # 例: aozora_0000_00000 / kakuyomu_12345... / narou_n0000aa / local_<sha1>
     ├── work.json                         # 作品メタデータ・作品ルビ辞書・全エピソード原文
     ├── characters.json                   # 話者台帳（声質・エイリアス・バリアント）
     ├── reading_dict.json                 # 作品専用カスタム読み辞書
@@ -141,24 +141,24 @@ data/
 作品取得プラグインが正規化した原文とメタデータを保持します。
 ```json
 {
-  "workKey": "narou_n5966bh",
+  "workKey": "narou_n0000aa",
   "sourceId": "narou",
-  "sourceUrl": "https://ncode.syosetu.com/n5966bh/",
-  "title": "詰みかけ転生領主の改革（旧：詰みかけ転生領主の奮闘記）",
-  "author": "氷純",
+  "sourceUrl": "https://ncode.syosetu.com/n0000aa/",
+  "title": "サンプル小説タイトル",
+  "author": "サンプル作者",
   "fetchedAt": "2026-12-21T12:00:00.000Z",
-  "totalRemoteEpisodes": 243,
+  "totalRemoteEpisodes": 120,
   "rubyDict": [
     { "surface": "漢字", "reading": "かんじ" }
   ],
   "episodes": [
     {
       "episodeId": "ep_001",
-      "title": "第一話　　腐ってやがる。",
+      "title": "第一話　旅立ちの朝",
       "rawHtml": "<p>...</p>",
       "plainText": "インラインルビ付き本文...",
       "sourceEpisodeId": "1",
-      "sourceUrl": "https://ncode.syosetu.com/n5966bh/1/"
+      "sourceUrl": "https://ncode.syosetu.com/n0000aa/1/"
     }
   ]
 }
@@ -172,10 +172,10 @@ data/
 [
   {
     "id": "heroine",
-    "name": "大和葵",
-    "aliases": ["彼女", "大和さん"],
+    "name": "佐藤花子",
+    "aliases": ["彼女", "佐藤さん"],
     "aliasOf": null,
-    "attributes": "高校一年生の女子生徒。身長190cm超...",
+    "attributes": "高校一年生の女子生徒。落ち着いた性格で控えめ...",
     "voiceCaption": "10代後半の柔らかく繊細な若い女性の声...",
     "defaultInstructions": "少し自信なさげで控えめな、優しく丁寧な話し方。",
     "voiceFile": "/abs/path/to/data/.../voices/heroine.voice.gguf",
@@ -183,9 +183,9 @@ data/
     "variants": [
       {
         "id": "confident",
-        "label": "文芸部での真剣モード",
+        "label": "部活動での真剣モード",
         "kind": "persona",
-        "attributes": "小説の話になると凛として落ち着く",
+        "attributes": "好きな話題になると凛として落ち着く",
         "defaultDirection": { "emotion": "neutral", "intensity": "medium", "states": ["confident"] },
         "updatedAt": "2026-12-21T01:00:00.000Z"
       }
@@ -194,7 +194,7 @@ data/
   }
 ]
 ```
-- **`aliases`**: 同じ人物に対する別呼称（プロローグの「彼女」→ 第1話の「大和葵」など）を保持し、キャスト設計時の重複登録を防ぎます。
+- **`aliases`**: 同じ人物に対する別呼称（プロローグの「彼女」→ 第1話の「佐藤花子」など）を保持し、キャスト設計時の重複登録を防ぎます。
 - **`aliasOf`**: 誤って別々に作られた話者同士を非破壊リンクする場合に参照先 `speakerId` を指定します。音声合成時はリンク先（`canonicalSpeaker`）の `.voice.gguf` を使用します。
 - **`variants`**:
   - `kind: "persona"`: 基本形の `.voice.gguf` を共有し、場面に応じた既定の喋り方（`defaultDirection`）のみ切り替えます。
@@ -209,8 +209,8 @@ data/
     "type": "dialogue",
     "speakerId": "heroine",
     "variantId": "confident",
-    "displayText": "「私の身長は188cmです」",
-    "ttsText": "私の身長は188センチです",
+    "displayText": "「次の駅まであと500mです」",
+    "ttsText": "次の駅まであと500メートルです",
     "direction": {
       "emotion": "tension",
       "intensity": "weak",
@@ -272,7 +272,7 @@ data/
 ```mermaid
 flowchart TD
     Plain["エピソード原文 (plainText)"] --> Split["1. 決定論的分割\n(splitter.ts)"]
-    Split --> G2P["2. 決定論的よみがな変換\n(reading_converter.ts / 数十ms)\n・単位/数値正規化 (188cm→188センチ)\n・カスタム辞書 (work > author > global)\n・インラインルビ / 作品ルビ\n・MeCab+UniDic 選択的カタカナ化\n・人名/多読語の候補抽出"]
+    Split --> G2P["2. 決定論的よみがな変換\n(reading_converter.ts / 数十ms)\n・単位/数値正規化 (500m→500メートル)\n・カスタム辞書 (work > author > global)\n・インラインルビ / 作品ルビ\n・MeCab+UniDic 選択的カタカナ化\n・人名/多読語の候補抽出"]
     G2P --> LLM["3. LLM による文脈分析\n(script_annotator.ts / MCP apply_script_annotations)\n・会話文の発話者特定 (speakerId)\n・expressive時のみ要所の構造化演出"]
     LLM --> Merge["4. スパースパッチ統合\n(mergeAnnotationsIntoConvertedSegments)"]
     Merge --> Script[("script.json")]
