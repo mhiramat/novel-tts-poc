@@ -433,6 +433,8 @@ export function buildStandaloneHtmlPlayer(data: StandalonePlayerData): string {
         sleepTimer: null,
         toastTimer: null,
         lastSavedAt: 0,
+        onReadyHandler: null,
+        pendingSeekSec: null,
       };
 
       function showToast(msg) {
@@ -469,17 +471,21 @@ export function buildStandaloneHtmlPlayer(data: StandalonePlayerData): string {
         }
       }
 
-      function saveState(force) {
+      function saveState(force, explicitTimeSec) {
         const now = Date.now();
         if (!force && now - st.lastSavedAt < 1500) return;
         st.lastSavedAt = now;
         const ep = BOOK.episodes[st.epIndex];
+        const rawSec =
+          typeof explicitTimeSec === "number" && Number.isFinite(explicitTimeSec) && explicitTimeSec >= 0
+            ? explicitTimeSec
+            : (els.audio.currentTime || 0);
         try {
           localStorage.setItem(
             STORAGE_KEY,
             JSON.stringify({
               episodeId: ep ? ep.episodeId : "",
-              timeSec: Number((els.audio.currentTime || 0).toFixed(2)),
+              timeSec: Number(rawSec.toFixed(2)),
               theme: els.themeSelect.value,
               font: els.fontSelect.value,
               rate: els.rateSelect.value,
@@ -518,8 +524,12 @@ export function buildStandaloneHtmlPlayer(data: StandalonePlayerData): string {
             if (st.epIndex < BOOK.episodes.length - 1) loadEpisode(st.epIndex + 1, true, 0);
           });
           navigator.mediaSession.setActionHandler("seekto", (details) => {
-            if (typeof details.seekTime === "number") {
-              els.audio.currentTime = details.seekTime;
+            if (typeof details.seekTime === "number" && Number.isFinite(details.seekTime) && details.seekTime >= 0) {
+              const maxDur = Number.isFinite(els.audio.duration) ? els.audio.duration : Infinity;
+              const clamped = Math.min(details.seekTime, maxDur);
+              els.audio.currentTime = clamped;
+              highlightSegmentByTimeMs(clamped * 1000);
+              saveState(true, clamped);
             }
           });
         } catch {
@@ -580,32 +590,45 @@ export function buildStandaloneHtmlPlayer(data: StandalonePlayerData): string {
         els.durTime.textContent = fmtTime(ep.durationSec);
         els.seekBar.max = String(ep.durationSec || 100);
 
-        const targetSec = typeof seekSec === "number" && seekSec > 0 ? seekSec : 0;
+        const targetSec = typeof seekSec === "number" && Number.isFinite(seekSec) && seekSec > 0 ? seekSec : 0;
+        if (st.onReadyHandler) {
+          els.audio.removeEventListener("loadedmetadata", st.onReadyHandler);
+          st.onReadyHandler = null;
+        }
+        st.pendingSeekSec = null;
         const onReady = () => {
+          if (st.onReadyHandler === onReady) {
+            st.onReadyHandler = null;
+          }
           els.audio.removeEventListener("loadedmetadata", onReady);
           if (Number.isFinite(els.audio.duration) && els.audio.duration > 0) {
             els.seekBar.max = String(els.audio.duration);
             els.durTime.textContent = fmtTime(els.audio.duration);
           }
-          if (targetSec > 0 && targetSec < (els.audio.duration || ep.durationSec)) {
-            els.audio.currentTime = targetSec;
-            els.seekBar.value = String(targetSec);
-            els.curTime.textContent = fmtTime(targetSec);
-            highlightSegmentByTimeMs(targetSec * 1000);
+          const desiredSec = st.pendingSeekSec !== null ? st.pendingSeekSec : targetSec;
+          st.pendingSeekSec = null;
+          if (desiredSec > 0 && desiredSec < (els.audio.duration || ep.durationSec)) {
+            els.audio.currentTime = desiredSec;
+            els.seekBar.value = String(desiredSec);
+            els.curTime.textContent = fmtTime(desiredSec);
+            highlightSegmentByTimeMs(desiredSec * 1000);
+            saveState(true, desiredSec);
           } else {
             els.seekBar.value = "0";
             els.curTime.textContent = "00:00";
             highlightSegmentByTimeMs(0);
+            saveState(true, 0);
           }
           if (autoPlay) {
             els.audio.playbackRate = Number(els.rateSelect.value || "1");
             els.audio.play().catch(() => {});
           }
         };
+        st.onReadyHandler = onReady;
         els.audio.addEventListener("loadedmetadata", onReady);
         els.audio.load();
         updateMediaSession();
-        saveState(true);
+        saveState(true, targetSec);
       }
 
       function clearSleepTimer() {
@@ -649,13 +672,13 @@ export function buildStandaloneHtmlPlayer(data: StandalonePlayerData): string {
         .join("");
 
       const saved = loadState();
-      if (saved.theme) {
-        els.themeSelect.value = saved.theme;
-        document.documentElement.setAttribute("data-theme", saved.theme);
+      if (saved.theme && [...els.themeSelect.options].some((o) => o.value === String(saved.theme))) {
+        els.themeSelect.value = String(saved.theme);
+        document.documentElement.setAttribute("data-theme", String(saved.theme));
       }
-      if (saved.font) {
-        els.fontSelect.value = saved.font;
-        document.documentElement.setAttribute("data-font", saved.font);
+      if (saved.font && [...els.fontSelect.options].some((o) => o.value === String(saved.font))) {
+        els.fontSelect.value = String(saved.font);
+        document.documentElement.setAttribute("data-font", String(saved.font));
       }
       if (saved.rate && [...els.rateSelect.options].some((o) => o.value === String(saved.rate))) {
         els.rateSelect.value = String(saved.rate);
@@ -703,11 +726,16 @@ export function buildStandaloneHtmlPlayer(data: StandalonePlayerData): string {
         const ep = BOOK.episodes[st.epIndex];
         const seg = ep && ep.segments[idx];
         if (!seg) return;
-        els.audio.currentTime = seg.startMs / 1000;
+        const sec = seg.startMs / 1000;
+        if (els.audio.readyState === 0) {
+          st.pendingSeekSec = sec;
+        } else {
+          els.audio.currentTime = sec;
+        }
         els.audio.playbackRate = Number(els.rateSelect.value || "1");
         els.audio.play().catch(() => {});
         highlightSegmentByTimeMs(seg.startMs);
-        saveState(true);
+        saveState(true, sec);
       });
 
       els.playPauseBtn.addEventListener("click", () => {
@@ -731,13 +759,20 @@ export function buildStandaloneHtmlPlayer(data: StandalonePlayerData): string {
         st.isSeeking = true;
         els.curTime.textContent = fmtTime(Number(els.seekBar.value));
       });
-      els.seekBar.addEventListener("change", () => {
+      const finishSeek = () => {
+        if (!st.isSeeking) return;
         st.isSeeking = false;
         const t = Number(els.seekBar.value);
-        els.audio.currentTime = t;
-        highlightSegmentByTimeMs(t * 1000);
-        saveState(true);
-      });
+        if (Number.isFinite(t) && t >= 0) {
+          els.audio.currentTime = t;
+          highlightSegmentByTimeMs(t * 1000);
+          saveState(true, t);
+        }
+      };
+      els.seekBar.addEventListener("change", finishSeek);
+      els.seekBar.addEventListener("pointerup", finishSeek);
+      els.seekBar.addEventListener("touchend", finishSeek);
+      els.seekBar.addEventListener("blur", finishSeek);
 
       els.audio.addEventListener("play", () => {
         els.playPauseBtn.textContent = "一時停止";

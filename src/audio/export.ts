@@ -89,6 +89,33 @@ function toDosTimeDate(date: Date): { dosTime: number; dosDate: number } {
   return { dosTime, dosDate };
 }
 
+const MAX_ZIP_ENTRIES = 0xffff;
+const MAX_UINT32 = 0xffffffff;
+
+function formatGstLocation(filePath: string): string {
+  if (!filePath || /[\0\r\n]/.test(filePath)) {
+    throw new Error("GStreamer file path contains invalid control characters");
+  }
+  const escaped = filePath.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  return `location="${escaped}"`;
+}
+
+async function writeFileAtomic(filePath: string, data: Buffer | string): Promise<void> {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+  try {
+    if (typeof data === "string") {
+      await fs.writeFile(tmpPath, data, "utf-8");
+    } else {
+      await fs.writeFile(tmpPath, data);
+    }
+    await fs.rename(tmpPath, filePath);
+  } catch (err) {
+    await fs.rm(tmpPath, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
 /**
  * 依存ゼロの標準 ZIP アーカイブビルダー（UTF-8 ファイル名対応）。
  * 既に圧縮済みの音声形式 (mp3/opus/ogg/flac) は STORE(無圧縮) で高速に格納し、
@@ -97,6 +124,9 @@ function toDosTimeDate(date: Date): { dosTime: number; dosDate: number } {
 function buildZipBuffer(
   entries: Array<{ name: string; data: Buffer; compress?: boolean; forceRawName?: boolean }>,
 ): Buffer {
+  if (entries.length > MAX_ZIP_ENTRIES) {
+    throw new Error(`ZIP entry count exceeds 16-bit limit (${MAX_ZIP_ENTRIES})`);
+  }
   const { dosTime, dosDate } = toDosTimeDate(new Date());
   const localParts: Buffer[] = [];
   const centralParts: Buffer[] = [];
@@ -104,10 +134,20 @@ function buildZipBuffer(
 
   for (const entry of entries) {
     const nameBuf = Buffer.from(entry.name, "utf-8");
+    if (nameBuf.length > 0xffff) {
+      throw new Error(`ZIP entry name too long: ${entry.name.slice(0, 64)}`);
+    }
     const uncompressed = entry.data;
     const checksum = crc32(uncompressed);
     const useDeflate = Boolean(entry.compress);
     const payload = useDeflate ? zlib.deflateRawSync(uncompressed, { level: 6 }) : uncompressed;
+    if (
+      uncompressed.length > MAX_UINT32 ||
+      payload.length > MAX_UINT32 ||
+      offset > MAX_UINT32
+    ) {
+      throw new Error("ZIP archive exceeds 4GiB standard ZIP limit (ZIP64 is not supported)");
+    }
     const method = useDeflate ? 8 : 0;
     const flags = entry.forceRawName ? 0x0000 : 0x0800; // UTF-8 filename encoding (EPUB mimetype uses 0x0000)
 
@@ -150,6 +190,9 @@ function buildZipBuffer(
   }
 
   const centralDirBuf = Buffer.concat(centralParts);
+  if (centralDirBuf.length > MAX_UINT32 || offset > MAX_UINT32) {
+    throw new Error("ZIP archive exceeds 4GiB standard ZIP limit (ZIP64 is not supported)");
+  }
   const eocd = Buffer.alloc(22);
   eocd.writeUInt32LE(0x06054b50, 0); // end of central dir signature
   eocd.writeUInt16LE(0, 4); // disk number
@@ -165,7 +208,7 @@ function buildZipBuffer(
 
 function sanitizeZipEntryTitle(title: string): string {
   return title
-    .replace(/[\\/:*?"<>|\r\n\t]+/g, "_")
+    .replace(/[\x00-\x1f\x7f\\/:*?"<>|]+/g, "_")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 50);
@@ -201,6 +244,9 @@ function parseWavBuffer(buf: Buffer): ParsedWav {
     const dataEnd = Math.min(dataStart + chunkSize, buf.length);
 
     if (chunkId === "fmt " && chunkSize >= 16) {
+      if (dataStart + 16 > buf.length) {
+        throw new Error("Truncated WAV fmt chunk");
+      }
       audioFormat = buf.readUInt16LE(dataStart);
       numChannels = buf.readUInt16LE(dataStart + 2);
       sampleRate = buf.readUInt32LE(dataStart + 4);
@@ -216,6 +262,18 @@ function parseWavBuffer(buf: Buffer): ParsedWav {
 
   if (!foundFmt || !pcmData) {
     throw new Error("WAV file missing fmt or data chunk");
+  }
+  if (
+    audioFormat !== 1 ||
+    numChannels <= 0 ||
+    sampleRate <= 0 ||
+    bitsPerSample <= 0 ||
+    bitsPerSample % 8 !== 0 ||
+    blockAlign !== (numChannels * bitsPerSample) / 8
+  ) {
+    throw new Error(
+      `Unsupported or invalid WAV fmt parameters (format=${audioFormat}, ch=${numChannels}, rate=${sampleRate}, bits=${bitsPerSample}, blockAlign=${blockAlign})`,
+    );
   }
 
   return {
@@ -239,6 +297,9 @@ function buildWavBuffer(params: {
   const blockAlign = (numChannels * bitsPerSample) / 8;
   const byteRate = sampleRate * blockAlign;
   const dataSize = pcmChunks.reduce((acc, c) => acc + c.length, 0);
+  if (dataSize > MAX_UINT32 - 36) {
+    throw new Error("WAV output exceeds 4GiB RIFF size limit. Please export in MP3/Opus or split episodes.");
+  }
 
   const header = Buffer.alloc(44);
   header.write("RIFF", 0, "ascii");
@@ -265,12 +326,17 @@ export async function transcodeWavToOpus(
   inputWavPath: string,
   outputOpusPath: string,
   bitrate = DEFAULT_SEGMENT_OPUS_BITRATE,
+  signal?: AbortSignal,
 ): Promise<void> {
-  const tmpPath = `${outputOpusPath}.${process.pid}.${Date.now()}.tmp`;
+  const safeBitrate = Math.round(bitrate);
+  if (!Number.isFinite(safeBitrate) || safeBitrate < 6000 || safeBitrate > 512000) {
+    throw new Error(`Invalid Opus bitrate: ${bitrate}`);
+  }
+  const tmpPath = `${outputOpusPath}.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString("hex")}.tmp`;
   const args = [
     "-q",
     "filesrc",
-    `location=${inputWavPath}`,
+    formatGstLocation(inputWavPath),
     "!",
     "wavparse",
     "!",
@@ -279,17 +345,18 @@ export async function transcodeWavToOpus(
     "audioresample",
     "!",
     "opusenc",
-    `bitrate=${bitrate}`,
+    `bitrate=${safeBitrate}`,
     "!",
     "oggmux",
     "!",
     "filesink",
-    `location=${tmpPath}`,
+    formatGstLocation(tmpPath),
   ];
   try {
     await execFileAsync("gst-launch-1.0", args, {
       timeout: 5 * 60 * 1000,
       maxBuffer: 10 * 1024 * 1024,
+      signal,
     });
     await fs.rename(tmpPath, outputOpusPath);
   } catch (err) {
@@ -333,7 +400,7 @@ async function decodeAudioFileToWavBuffer(filePath: string): Promise<Buffer> {
   const args = [
     "-q",
     "filesrc",
-    `location=${filePath}`,
+    formatGstLocation(filePath),
     "!",
     "decodebin",
     "!",
@@ -346,7 +413,7 @@ async function decodeAudioFileToWavBuffer(filePath: string): Promise<Buffer> {
     "wavenc",
     "!",
     "filesink",
-    `location=${tmpWav}`,
+    formatGstLocation(tmpWav),
   ];
   try {
     await execFileAsync("gst-launch-1.0", args, {
@@ -371,7 +438,7 @@ async function transcodeWithGstreamer(params: {
   const args: string[] = [
     "-q",
     "filesrc",
-    `location=${inputWavPath}`,
+    formatGstLocation(inputWavPath),
     "!",
     "wavparse",
     "!",
@@ -391,7 +458,7 @@ async function transcodeWithGstreamer(params: {
     args.push("flacenc");
   }
 
-  args.push("!", "filesink", `location=${outputPath}`);
+  args.push("!", "filesink", formatGstLocation(outputPath));
 
   try {
     await execFileAsync("gst-launch-1.0", args, {
@@ -488,9 +555,11 @@ export async function exportEpisodeAudio(params: {
         blockAlign: parsed.blockAlign,
       };
     } else if (
+      parsed.audioFormat !== baseFmt.audioFormat ||
       parsed.sampleRate !== baseFmt.sampleRate ||
       parsed.numChannels !== baseFmt.numChannels ||
-      parsed.bitsPerSample !== baseFmt.bitsPerSample
+      parsed.bitsPerSample !== baseFmt.bitsPerSample ||
+      parsed.blockAlign !== baseFmt.blockAlign
     ) {
       throw new Error(
         `WAV format mismatch at segment ${seg.id}: expected ${baseFmt.sampleRate}Hz/${baseFmt.numChannels}ch/${baseFmt.bitsPerSample}bit, got ${parsed.sampleRate}Hz/${parsed.numChannels}ch/${parsed.bitsPerSample}bit`,
@@ -524,52 +593,58 @@ export async function exportEpisodeAudio(params: {
   const exportDir = path.join(epDir, "exports");
   await fs.mkdir(exportDir, { recursive: true });
 
+  const safeFromId =
+    fromId !== undefined && Number.isSafeInteger(fromId) && fromId > 0 ? fromId : undefined;
+  const safeToId =
+    toId !== undefined && Number.isSafeInteger(toId) && toId > 0 ? toId : undefined;
   const suffix =
-    fromId !== undefined || toId !== undefined
-      ? `_${fromId ?? 1}-${toId ?? filtered[filtered.length - 1].id}`
+    safeFromId !== undefined || safeToId !== undefined
+      ? `_${safeFromId ?? 1}-${safeToId ?? filtered[filtered.length - 1].id}`
       : "";
   const wavBuf = buildWavBuffer({ ...baseFmt, pcmChunks });
 
   let finalPath: string;
   if (format === "wav") {
     finalPath = path.join(exportDir, `${episodeId}${suffix}.wav`);
-    await fs.writeFile(finalPath, wavBuf);
+    await writeFileAtomic(finalPath, wavBuf);
   } else {
-    // 圧縮フォーマット出力時は中間結合 WAV を OS 一時領域に作成し、変換後に即削除する
+    // 圧縮フォーマット出力時は中間結合 WAV・変換出力とも OS 一時領域で完結させてから原子的に置換する
     finalPath = path.join(exportDir, `${episodeId}${suffix}.${format}`);
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "novel-tts-exp-"));
     const tmpWavPath = path.join(tmpDir, `${episodeId}${suffix}.wav`);
+    const tmpOutPath = path.join(tmpDir, `${episodeId}${suffix}.${format}`);
     try {
       await fs.writeFile(tmpWavPath, wavBuf);
       const ep = work.episodes.find((e) => e.episodeId === episodeId);
       const epTitle = ep ? ep.title : episodeId;
       await transcodeWithGstreamer({
         inputWavPath: tmpWavPath,
-        outputPath: finalPath,
+        outputPath: tmpOutPath,
         format,
         title: `${work.title} - ${epTitle}`,
         artist: work.author,
       });
+      let outBuf: Buffer = await fs.readFile(tmpOutPath);
       if (format === "mp3") {
-        const rawMp3 = await fs.readFile(finalPath);
-        const tagged = applyId3v23TagToMp3(rawMp3, {
+        outBuf = applyId3v23TagToMp3(outBuf, {
           title: epTitle,
           artist: work.author,
           album: work.title,
           genre: "Audiobook",
         });
-        await fs.writeFile(finalPath, tagged);
       }
+      await writeFileAtomic(finalPath, outBuf);
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
   }
 
+  store.invalidateStorageCache();
   const stat = await fs.stat(finalPath);
   const relativePath = path.relative(store.dataRoot, finalPath).split(path.sep).join("/");
   const fileName = `${workKey}_${episodeId}${suffix}.${format}`;
   const mediaPath = `/media/${relativePath}`;
-  const downloadPath = `/api/works/${encodeURIComponent(workKey)}/episodes/${encodeURIComponent(episodeId)}/export?format=${format}&download=1${fromId !== undefined ? `&fromId=${fromId}` : ""}${toId !== undefined ? `&toId=${toId}` : ""}`;
+  const downloadPath = `/api/works/${encodeURIComponent(workKey)}/episodes/${encodeURIComponent(episodeId)}/export?format=${format}&download=1${safeFromId !== undefined ? `&fromId=${safeFromId}` : ""}${safeToId !== undefined ? `&toId=${safeToId}` : ""}`;
 
   return {
     workKey,
@@ -684,9 +759,11 @@ async function collectEpisodeAudioWithTimings(params: {
         blockAlign: parsed.blockAlign,
       };
     } else if (
+      parsed.audioFormat !== baseFmt.audioFormat ||
       parsed.sampleRate !== baseFmt.sampleRate ||
       parsed.numChannels !== baseFmt.numChannels ||
-      parsed.bitsPerSample !== baseFmt.bitsPerSample
+      parsed.bitsPerSample !== baseFmt.bitsPerSample ||
+      parsed.blockAlign !== baseFmt.blockAlign
     ) {
       throw new Error(
         `WAV format mismatch at ${episodeId} segment ${seg.id}: expected ${baseFmt.sampleRate}Hz/${baseFmt.numChannels}ch/${baseFmt.bitsPerSample}bit, got ${parsed.sampleRate}Hz/${parsed.numChannels}ch/${parsed.bitsPerSample}bit`,
@@ -935,7 +1012,7 @@ export async function exportEpisodesAudio(params: {
 
     const fileName = `${workKey}_${rangeTag}_${format}.zip`;
     const finalPath = path.join(exportDir, fileName);
-    await fs.writeFile(finalPath, buildZipBuffer(zipEntries));
+    await writeFileAtomic(finalPath, buildZipBuffer(zipEntries));
     return finalizeResult({
       fileName,
       finalPath,
@@ -1006,7 +1083,7 @@ export async function exportEpisodesAudio(params: {
     if (mode === "html_single") {
       const fileName = `${workKey}_${rangeTag}_player.html`;
       const finalPath = path.join(exportDir, fileName);
-      await fs.writeFile(finalPath, htmlStr, "utf-8");
+      await writeFileAtomic(finalPath, htmlStr);
       return finalizeResult({
         fileName,
         finalPath,
@@ -1023,7 +1100,7 @@ export async function exportEpisodesAudio(params: {
     });
     const fileName = `${workKey}_${rangeTag}_player_${format}.zip`;
     const finalPath = path.join(exportDir, fileName);
-    await fs.writeFile(finalPath, buildZipBuffer(zipEntries));
+    await writeFileAtomic(finalPath, buildZipBuffer(zipEntries));
     return finalizeResult({
       fileName,
       finalPath,
@@ -1072,7 +1149,7 @@ export async function exportEpisodesAudio(params: {
 
     const fileName = `${workKey}_${rangeTag}.epub`;
     const finalPath = path.join(exportDir, fileName);
-    await fs.writeFile(finalPath, buildZipBuffer(epubEntries));
+    await writeFileAtomic(finalPath, buildZipBuffer(epubEntries));
     return finalizeResult({
       fileName,
       finalPath,
@@ -1092,9 +1169,11 @@ export async function exportEpisodesAudio(params: {
   for (let i = 0; i < collected.length; i++) {
     const ep = collected[i];
     if (
+      ep.baseFmt.audioFormat !== baseFmt.audioFormat ||
       ep.baseFmt.sampleRate !== baseFmt.sampleRate ||
       ep.baseFmt.numChannels !== baseFmt.numChannels ||
-      ep.baseFmt.bitsPerSample !== baseFmt.bitsPerSample
+      ep.baseFmt.bitsPerSample !== baseFmt.bitsPerSample ||
+      ep.baseFmt.blockAlign !== baseFmt.blockAlign
     ) {
       throw new Error(`WAV format mismatch at episode ${ep.episodeId}`);
     }
@@ -1136,7 +1215,7 @@ export async function exportEpisodesAudio(params: {
       chapters: chapters.length > 0 ? chapters : undefined,
     },
   });
-  await fs.writeFile(finalPath, outBuf);
+  await writeFileAtomic(finalPath, outBuf);
 
   return finalizeResult({
     fileName,
@@ -1216,14 +1295,15 @@ export async function compressExistingDataToOpus(params: {
         if (!f.isFile()) continue;
         const m = f.name.match(/^seg_(\d+)\.wav$/i);
         if (!m) continue;
+        const segId = Number(m[1]);
         const wavPath = path.join(epDir, f.name);
-        const opusPath = path.join(epDir, `seg_${m[1]}.opus`);
+        const opusPath = path.join(epDir, `seg_${String(segId).padStart(4, "0")}.opus`);
         const st = await fs.stat(wavPath).catch(() => null);
         if (!st) continue;
         segTasks.push({
           workKey: w.workKey,
           episodeId,
-          segId: Number(m[1]),
+          segId,
           wavPath,
           opusPath,
           wavBytes: st.size,
@@ -1304,7 +1384,7 @@ export async function compressExistingDataToOpus(params: {
       await fs.rm(task.wavPath, { force: true });
       removedRedundantExports++;
     } else {
-      await transcodeWavToOpus(task.wavPath, task.opusPath, DEFAULT_SEGMENT_OPUS_BITRATE);
+      await transcodeWavToOpus(task.wavPath, task.opusPath, DEFAULT_SEGMENT_OPUS_BITRATE, signal);
       const outStat = await fs.stat(task.opusPath);
       bytesAfter += outStat.size;
       await fs.rm(task.wavPath, { force: true });
@@ -1336,41 +1416,43 @@ export async function compressExistingDataToOpus(params: {
     }
     const updatedIds = new Set<number>();
 
-    for (const task of epTasks) {
-      if (signal?.aborted) {
-        cancelled = true;
-        break;
+    try {
+      for (const task of epTasks) {
+        if (signal?.aborted) {
+          cancelled = true;
+          break;
+        }
+        onProgress?.({
+          phase: "synthesize",
+          message: `WAV圧縮中 (${completed + 1}/${totalTasks}): ${workKey}/${episodeId} #${task.segId}`,
+          completed,
+          total: totalTasks,
+        });
+
+        bytesBefore += task.wavBytes;
+        await transcodeWavToOpus(task.wavPath, task.opusPath, DEFAULT_SEGMENT_OPUS_BITRATE, signal);
+        const outStat = await fs.stat(task.opusPath);
+        bytesAfter += outStat.size;
+        await fs.rm(task.wavPath, { force: true });
+        updatedIds.add(task.segId);
+        compressedSegments++;
+        completed++;
       }
-      onProgress?.({
-        phase: "synthesize",
-        message: `WAV圧縮中 (${completed + 1}/${totalTasks}): ${workKey}/${episodeId} #${task.segId}`,
-        completed,
-        total: totalTasks,
-      });
-
-      bytesBefore += task.wavBytes;
-      await transcodeWavToOpus(task.wavPath, task.opusPath, DEFAULT_SEGMENT_OPUS_BITRATE);
-      const outStat = await fs.stat(task.opusPath);
-      bytesAfter += outStat.size;
-      await fs.rm(task.wavPath, { force: true });
-      updatedIds.add(task.segId);
-      compressedSegments++;
-      completed++;
-    }
-
-    if (segments && updatedIds.size > 0) {
-      let changed = false;
-      for (const seg of segments) {
-        if (updatedIds.has(seg.id)) {
-          const expected = `/media/${workKey}/episodes/${episodeId}/seg_${String(seg.id).padStart(4, "0")}.opus`;
-          if (seg.audioUrl !== expected) {
-            seg.audioUrl = expected;
-            changed = true;
+    } finally {
+      if (segments && updatedIds.size > 0) {
+        let changed = false;
+        for (const seg of segments) {
+          if (updatedIds.has(seg.id)) {
+            const expected = `/media/${workKey}/episodes/${episodeId}/seg_${String(seg.id).padStart(4, "0")}.opus`;
+            if (seg.audioUrl !== expected) {
+              seg.audioUrl = expected;
+              changed = true;
+            }
           }
         }
-      }
-      if (changed) {
-        await store.saveScript(workKey, episodeId, segments, false);
+        if (changed) {
+          await store.saveScript(workKey, episodeId, segments, false);
+        }
       }
     }
   }

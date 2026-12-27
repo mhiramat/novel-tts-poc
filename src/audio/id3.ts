@@ -21,6 +21,9 @@ export interface Id3AudiobookTagOptions {
 }
 
 function encodeSynchsafe32(value: number): Buffer {
+  if (!Number.isInteger(value) || value < 0 || value > 0x0fffffff) {
+    throw new Error(`ID3v2 tag size out of 28-bit synchsafe range: ${value}`);
+  }
   const b = Buffer.alloc(4);
   b[0] = (value >>> 21) & 0x7f;
   b[1] = (value >>> 14) & 0x7f;
@@ -49,14 +52,31 @@ function encodeUtf16LeWithBom(text: string): Buffer {
 
 function buildTextFrame(frameId: string, text: string): Buffer {
   // Encoding byte 0x01 = UTF-16 with BOM (ID3v2.3 最大互換)
-  const payload = Buffer.concat([Buffer.from([0x01]), encodeUtf16LeWithBom(text)]);
+  const cleanText = String(text ?? "").replace(/\0/g, "");
+  const payload = Buffer.concat([Buffer.from([0x01]), encodeUtf16LeWithBom(cleanText)]);
   return buildId3v23Frame(frameId, payload);
 }
 
-function buildChapFrame(ch: Id3ChapterInput): Buffer {
-  const elemId = Buffer.from(ch.id.replace(/[^a-zA-Z0-9_-]/g, "_"), "latin1");
-  const startMs = Math.max(0, Math.round(ch.startTimeMs));
-  const endMs = Math.max(startMs, Math.round(ch.endTimeMs));
+function normalizeChapterElementIds(
+  chapters: Id3ChapterInput[],
+): Array<{ elemId: string; chapter: Id3ChapterInput }> {
+  const used = new Set<string>(["toc"]);
+  return chapters.map((ch, idx) => {
+    const base = ch.id.replace(/[^a-zA-Z0-9_-]/g, "_").replace(/^_+|_+$/g, "") || `ch_${idx + 1}`;
+    let elemId = base;
+    let suffix = 2;
+    while (used.has(elemId)) {
+      elemId = `${base}_${suffix++}`;
+    }
+    used.add(elemId);
+    return { elemId, chapter: ch };
+  });
+}
+
+function buildChapFrame(elemIdStr: string, ch: Id3ChapterInput): Buffer {
+  const elemId = Buffer.from(elemIdStr, "latin1");
+  const startMs = Number.isFinite(ch.startTimeMs) ? Math.max(0, Math.round(ch.startTimeMs)) : 0;
+  const endMs = Number.isFinite(ch.endTimeMs) ? Math.max(startMs, Math.round(ch.endTimeMs)) : startMs;
   const subTit2 = buildTextFrame("TIT2", ch.title);
   const payload = Buffer.concat([
     elemId,
@@ -70,18 +90,18 @@ function buildChapFrame(ch: Id3ChapterInput): Buffer {
   return buildId3v23Frame("CHAP", payload);
 }
 
-function buildCtocFrame(chapters: Id3ChapterInput[], tocTitle?: string): Buffer {
+function buildCtocFrame(
+  normalizedChapters: Array<{ elemId: string; chapter: Id3ChapterInput }>,
+  tocTitle?: string,
+): Buffer {
   const elemId = Buffer.from("toc", "latin1");
-  const childIds = chapters.map((ch) =>
-    Buffer.concat([
-      Buffer.from(ch.id.replace(/[^a-zA-Z0-9_-]/g, "_"), "latin1"),
-      Buffer.from([0x00]),
-    ]),
+  const childIds = normalizedChapters.map((item) =>
+    Buffer.concat([Buffer.from(item.elemId, "latin1"), Buffer.from([0x00])]),
   );
   // flags: bit0=ordered (0x01), bit1=top-level (0x02) -> 0x03
   const parts: Buffer[] = [
     elemId,
-    Buffer.from([0x00, 0x03, Math.min(255, chapters.length)]),
+    Buffer.from([0x00, 0x03, Math.min(255, normalizedChapters.length)]),
     ...childIds.slice(0, 255),
   ];
   if (tocTitle) {
@@ -103,10 +123,15 @@ export function buildId3v23Tag(options: Id3AudiobookTagOptions): Buffer {
 
   const chapters = options.chapters ?? [];
   if (chapters.length > 0) {
-    const safeChapters = chapters.slice(0, 255);
+    if (chapters.length > 255) {
+      console.error(
+        `[id3] チャプター数が ID3v2 CTOC 上限 (255) を超えているため先頭 255 件のみ埋め込みます (全 ${chapters.length} 件)`,
+      );
+    }
+    const safeChapters = normalizeChapterElementIds(chapters.slice(0, 255));
     frames.push(buildCtocFrame(safeChapters, options.title || options.album || "目次"));
-    for (const ch of safeChapters) {
-      frames.push(buildChapFrame(ch));
+    for (const item of safeChapters) {
+      frames.push(buildChapFrame(item.elemId, item.chapter));
     }
   }
 
@@ -124,19 +149,33 @@ export function buildId3v23Tag(options: Id3AudiobookTagOptions): Buffer {
  * 既存の MP3 バッファ先頭の ID3v2 タグ（もしあれば）を取り除いて生の MP3 フレームを返す。
  */
 export function stripLeadingId3v2(mp3Buf: Buffer): Buffer {
-  if (mp3Buf.length >= 10 && mp3Buf.toString("ascii", 0, 3) === "ID3") {
-    const size =
-      ((mp3Buf[6] & 0x7f) << 21) |
-      ((mp3Buf[7] & 0x7f) << 14) |
-      ((mp3Buf[8] & 0x7f) << 7) |
-      (mp3Buf[9] & 0x7f);
-    const hasFooter = (mp3Buf[5] & 0x10) !== 0;
-    const totalHeader = 10 + size + (hasFooter ? 10 : 0);
-    if (totalHeader < mp3Buf.length) {
-      return mp3Buf.subarray(totalHeader);
+  let cursor = mp3Buf;
+  while (cursor.length >= 10 && cursor.toString("ascii", 0, 3) === "ID3") {
+    const version = cursor[3];
+    const revision = cursor[4];
+    if (
+      version === 0xff ||
+      revision === 0xff ||
+      (cursor[6] & 0x80) !== 0 ||
+      (cursor[7] & 0x80) !== 0 ||
+      (cursor[8] & 0x80) !== 0 ||
+      (cursor[9] & 0x80) !== 0
+    ) {
+      break;
     }
+    const size =
+      ((cursor[6] & 0x7f) << 21) |
+      ((cursor[7] & 0x7f) << 14) |
+      ((cursor[8] & 0x7f) << 7) |
+      (cursor[9] & 0x7f);
+    const hasFooter = version >= 4 && (cursor[5] & 0x10) !== 0;
+    const totalHeader = 10 + size + (hasFooter ? 10 : 0);
+    if (totalHeader > cursor.length) {
+      break;
+    }
+    cursor = cursor.subarray(totalHeader);
   }
-  return mp3Buf;
+  return cursor;
 }
 
 /**

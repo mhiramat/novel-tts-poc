@@ -28,8 +28,12 @@ export interface EpubZipEntrySpec {
   forceRawName?: boolean;
 }
 
+const SAFE_EPUB_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+
 function escapeXml(text: string): string {
+  // XML 1.0 で禁止されている制御文字および非文字を除去してからエスケープする
   return String(text ?? "")
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -41,7 +45,7 @@ function escapeXml(text: string): string {
  * ミリ秒を SMIL 3.0 Clock Value ("HH:MM:SS.mmm") へ変換する。
  */
 export function formatSmilClock(ms: number): string {
-  const safe = Math.max(0, Math.round(ms));
+  const safe = Number.isFinite(ms) ? Math.max(0, Math.round(ms)) : 0;
   const hours = Math.floor(safe / 3600000);
   const minutes = Math.floor((safe % 3600000) / 60000);
   const seconds = Math.floor((safe % 60000) / 1000);
@@ -118,16 +122,21 @@ ${paragraphs}
 }
 
 function buildEpisodeSmil(ep: EpubEpisodeInput): string {
-  const xhtmlRef = `../text/${ep.episodeId}.xhtml`;
-  const audioRef = `../audio/${ep.episodeId}.mp3`;
+  const safeEpId = escapeXml(encodeURIComponent(ep.episodeId));
+  const xhtmlRef = `../text/${safeEpId}.xhtml`;
+  const audioRef = `../audio/${safeEpId}.mp3`;
   const pars = ep.segments
     .map((seg) => {
       const segId = `seg_${String(seg.id).padStart(4, "0")}`;
       const parId = `par_${String(seg.id).padStart(4, "0")}`;
+      const clipBeginMs = Number.isFinite(seg.startMs) ? Math.max(0, seg.startMs) : 0;
+      const clipEndMs = Number.isFinite(seg.endMs)
+        ? Math.max(clipBeginMs, seg.endMs)
+        : clipBeginMs;
       return [
         `      <par id="${parId}">`,
         `        <text src="${xhtmlRef}#${segId}"/>`,
-        `        <audio src="${audioRef}" clipBegin="${formatSmilClock(seg.startMs)}" clipEnd="${formatSmilClock(seg.endMs)}"/>`,
+        `        <audio src="${audioRef}" clipBegin="${formatSmilClock(clipBeginMs)}" clipEnd="${formatSmilClock(clipEndMs)}"/>`,
         `      </par>`,
       ].join("\n");
     })
@@ -182,6 +191,7 @@ function buildContentOpf(params: {
   const totalDurationMs = params.episodes.reduce((acc, ep) => acc + ep.durationMs, 0);
 
   const smilDurations = params.episodes
+    .filter((ep) => ep.segments.length > 0)
     .map(
       (ep) =>
         `    <meta property="media:duration" refines="#smil_${escapeXml(ep.episodeId)}">${formatSmilClock(ep.durationMs)}</meta>`,
@@ -193,6 +203,11 @@ function buildContentOpf(params: {
     `    <item id="css" href="style.css" media-type="text/css"/>`,
     ...params.episodes.flatMap((ep) => {
       const id = escapeXml(ep.episodeId);
+      if (ep.segments.length === 0) {
+        return [
+          `    <item id="text_${id}" href="text/${id}.xhtml" media-type="application/xhtml+xml"/>`,
+        ];
+      }
       return [
         `    <item id="text_${id}" href="text/${id}.xhtml" media-type="application/xhtml+xml" media-overlay="smil_${id}"/>`,
         `    <item id="smil_${id}" href="smil/${id}.smil" media-type="application/smil+xml"/>`,
@@ -204,13 +219,15 @@ function buildContentOpf(params: {
   const spineItems = params.episodes
     .map((ep) => `    <itemref idref="text_${escapeXml(ep.episodeId)}"/>`)
     .join("\n");
+  const creatorXml = params.author?.trim()
+    ? `\n    <dc:creator>${escapeXml(params.author.trim())}</dc:creator>`
+    : "";
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="pub-id" xml:lang="ja">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
     <dc:identifier id="pub-id">urn:uuid:${escapeXml(params.bookUuid)}</dc:identifier>
-    <dc:title>${escapeXml(params.title)}</dc:title>
-    <dc:creator>${escapeXml(params.author)}</dc:creator>
+    <dc:title>${escapeXml(params.title)}</dc:title>${creatorXml}
     <dc:language>ja</dc:language>
     <meta property="dcterms:modified">${escapeXml(params.modifiedIso)}</meta>
     <meta property="media:active-class">-epub-media-overlay-active</meta>
@@ -238,6 +255,25 @@ export function buildEpub3Entries(params: {
   author: string;
   episodes: EpubEpisodeInput[];
 }): EpubZipEntrySpec[] {
+  const seenEpisodeIds = new Set<string>();
+  for (const ep of params.episodes) {
+    if (!SAFE_EPUB_ID_RE.test(ep.episodeId)) {
+      throw new Error(`Invalid EPUB episodeId: "${ep.episodeId}"`);
+    }
+    if (seenEpisodeIds.has(ep.episodeId)) {
+      throw new Error(`Duplicate EPUB episodeId: "${ep.episodeId}"`);
+    }
+    seenEpisodeIds.add(ep.episodeId);
+
+    const seenSegIds = new Set<number>();
+    for (const seg of ep.segments) {
+      if (!Number.isInteger(seg.id) || seg.id < 0 || seenSegIds.has(seg.id)) {
+        throw new Error(`Invalid or duplicate segment id ${seg.id} in episode "${ep.episodeId}"`);
+      }
+      seenSegIds.add(seg.id);
+    }
+  }
+
   const modifiedIso = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
   const entries: EpubZipEntrySpec[] = [
     // W3C EPUB OCF 仕様: 先頭ファイルは無圧縮 STORE の "mimetype" でなければならない
@@ -284,17 +320,19 @@ export function buildEpub3Entries(params: {
       data: Buffer.from(buildEpisodeXhtml(params.title, ep), "utf-8"),
       compress: true,
     });
-    entries.push({
-      name: `OEBPS/smil/${ep.episodeId}.smil`,
-      data: Buffer.from(buildEpisodeSmil(ep), "utf-8"),
-      compress: true,
-    });
-    // MP3 は既に圧縮済みのため STORE で高速格納
-    entries.push({
-      name: `OEBPS/audio/${ep.episodeId}.mp3`,
-      data: ep.mp3Data,
-      compress: false,
-    });
+    if (ep.segments.length > 0) {
+      entries.push({
+        name: `OEBPS/smil/${ep.episodeId}.smil`,
+        data: Buffer.from(buildEpisodeSmil(ep), "utf-8"),
+        compress: true,
+      });
+      // MP3 は既に圧縮済みのため STORE で高速格納
+      entries.push({
+        name: `OEBPS/audio/${ep.episodeId}.mp3`,
+        data: ep.mp3Data,
+        compress: false,
+      });
+    }
   }
 
   return entries;
