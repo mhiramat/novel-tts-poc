@@ -111,7 +111,8 @@ ollama pull qwen3:8b
   ```bash
   ./novel-tts-web            # 起動（すでに起動中なら警告を出して終了）
   ./novel-tts-web --restart  # 再起動（--build 併用でビルド後に再起動）
-  ./novel-tts-web --lan      # LAN公開 (0.0.0.0) ＋一時トークン自動生成で起動（スマホ接続用URLを表示）
+  ./novel-tts-web --lan      # LAN公開 (0.0.0.0) ＋一時トークン自動生成で起動（スマホ接続用URL＋QRコードを表示）
+  ./novel-tts-web --qr       # 稼働中のLAN URLをQRコードで再表示
   ./novel-tts-web --token    # 一時トークン認証を有効化して起動
   ./novel-tts-web --quit     # 終了
   ./novel-tts-web --status   # 稼働状態・URL・発行済みトークンURL確認

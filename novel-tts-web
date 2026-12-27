@@ -38,7 +38,8 @@ usage() {
   --logs, -l      ログの末尾50行を表示
   --build, -b     起動／再起動前に npm run build を実行
   --token, -t     一時トークン認証を有効化して起動（PLAYER_AUTH_TOKEN=auto）
-  --lan           LAN公開 (0.0.0.0) ＋一時トークン認証で起動（スマホ接続用）
+  --lan           LAN公開 (0.0.0.0) ＋一時トークン認証で起動（スマホ接続用QRコード表示）
+  --qr            稼働中のLAN URL（またはアクセスURL）をQRコードで表示
   --help, -h      このヘルプを表示
 
 環境変数 (.env があれば自動読み込み):
@@ -75,6 +76,10 @@ while [[ $# -gt 0 ]]; do
     --lan)
       OPT_LAN=1
       OPT_TOKEN=1
+      shift
+      ;;
+    --qr)
+      ACTION="qr"
       shift
       ;;
     --help|-h)
@@ -291,7 +296,7 @@ start_server() {
       exit 1
     fi
     url="$(tail -n +$start_line "$LOG_FILE" | grep -oE 'Web Player running at http://[^[:space:]]+' | tail -n 1 | awk '{print $NF}' || true)"
-    if [[ -n "$url" ]]; then
+    if [[ -n "$url" ]] && tail -n +$start_line "$LOG_FILE" | grep -q 'Data directory:'; then
       break
     fi
     sleep 0.2
@@ -309,8 +314,35 @@ start_server() {
     if [[ -n "$auth_lines" ]]; then
       echo "$auth_lines" | sed 's/^\[novel-tts-mcp\] /  /'
     fi
+    local lan_url
+    lan_url="$(tail -n +$start_line "$LOG_FILE" | grep -oE 'LAN URL: http://[^[:space:]]+' | head -n 1 | awk '{print $NF}' || true)"
+    if [[ -n "$lan_url" && -f "$ROOT_DIR/dist/cli/qr.js" ]]; then
+      echo ""
+      echo "スマホ接続用 QRコード ($lan_url):"
+      node "$ROOT_DIR/dist/cli/qr.js" "$lan_url"
+      echo ""
+    fi
   fi
   echo "ログ: $LOG_FILE"
+}
+
+print_qr_for_lines() {
+  local auth_lines="$1"
+  local fallback_url="${2:-}"
+  local target_url
+  target_url="$(printf '%s\n' "$auth_lines" | grep -oE 'LAN URL: http://[^[:space:]]+' | head -n 1 | awk '{print $NF}' || true)"
+  if [[ -z "$target_url" ]]; then
+    target_url="$(printf '%s\n' "$auth_lines" | grep -oE 'Access URL: http://[^[:space:]]+' | head -n 1 | awk '{print $NF}' || true)"
+  fi
+  if [[ -z "$target_url" ]]; then
+    target_url="$fallback_url"
+  fi
+  if [[ -n "$target_url" && -f "$ROOT_DIR/dist/cli/qr.js" ]]; then
+    echo ""
+    echo "QRコード ($target_url):"
+    node "$ROOT_DIR/dist/cli/qr.js" "$target_url"
+    echo ""
+  fi
 }
 
 show_status() {
@@ -327,18 +359,42 @@ show_status() {
   url="$(detect_url_for_pid "${pids[0]}")"
   echo "状態: 起動中 (PID: ${pids[*]})"
   echo "URL : $url"
+  local auth_lines=""
   if [[ -f "$LOG_FILE" ]]; then
     local last_boot_line
     last_boot_line="$(grep -n '=== .* Starting novel-tts-mcp Web Player ===' "$LOG_FILE" | tail -n 1 | cut -d: -f1 || true)"
     if [[ -n "$last_boot_line" ]]; then
-      local auth_lines
       auth_lines="$(tail -n +$last_boot_line "$LOG_FILE" | grep -E 'Auth token|LAN URL:|Access URL:' || true)"
       if [[ -n "$auth_lines" ]]; then
         echo "$auth_lines" | sed 's/^\[novel-tts-mcp\] /  /'
       fi
     fi
   fi
+  if printf '%s\n' "$auth_lines" | grep -q 'LAN URL:'; then
+    print_qr_for_lines "$auth_lines" ""
+  fi
   echo "ログ: $LOG_FILE"
+}
+
+show_qr() {
+  local -a pids=()
+  mapfile -t pids < <(find_running_pids)
+
+  if [[ "${#pids[@]}" -eq 0 ]]; then
+    echo "エラー: Webプレイヤーは停止中です。./novel-tts-web --lan で起動してください。" >&2
+    exit 1
+  fi
+
+  local url auth_lines=""
+  url="$(detect_url_for_pid "${pids[0]}")"
+  if [[ -f "$LOG_FILE" ]]; then
+    local last_boot_line
+    last_boot_line="$(grep -n '=== .* Starting novel-tts-mcp Web Player ===' "$LOG_FILE" | tail -n 1 | cut -d: -f1 || true)"
+    if [[ -n "$last_boot_line" ]]; then
+      auth_lines="$(tail -n +$last_boot_line "$LOG_FILE" | grep -E 'Auth token|LAN URL:|Access URL:' || true)"
+    fi
+  fi
+  print_qr_for_lines "$auth_lines" "$url"
 }
 
 case "$ACTION" in
@@ -354,6 +410,9 @@ case "$ACTION" in
     ;;
   status)
     show_status
+    ;;
+  qr)
+    show_qr
     ;;
   logs)
     if [[ -f "$LOG_FILE" ]]; then

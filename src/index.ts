@@ -46,15 +46,24 @@ function resolveAuthToken(): { token?: string; isGenerated: boolean } {
 
 function listLanIpv4Addresses(): string[] {
   const ifaces = os.networkInterfaces();
-  const addrs: string[] = [];
-  for (const entries of Object.values(ifaces)) {
+  const primary: string[] = [];
+  const secondary: string[] = [];
+  for (const [name, entries] of Object.entries(ifaces)) {
+    const isVirtualBridge = /^(docker|br-|veth|virbr|cni|flannel|podman)/i.test(name);
     for (const info of entries ?? []) {
       if (info.family === "IPv4" && !info.internal) {
-        addrs.push(info.address);
+        if (isVirtualBridge) {
+          secondary.push(info.address);
+        } else {
+          primary.push(info.address);
+        }
       }
     }
   }
-  return addrs;
+  const rank = (ip: string) =>
+    ip.startsWith("192.168.") ? 0 : ip.startsWith("10.") ? 1 : ip.startsWith("100.") ? 2 : 3;
+  primary.sort((a, b) => rank(a) - rank(b));
+  return primary.length > 0 ? primary : secondary;
 }
 
 type WebServer = ReturnType<typeof serve>;
