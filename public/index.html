@@ -1502,7 +1502,12 @@
       playSessionId: 0,
       waitingForIndex: -1,
       pauseTimer: null,
+      pauseTimerResolve: null,
       toastTimer: null,
+      loadEpisodeSeq: 0,
+      isImporting: false,
+      sseHasConnected: false,
+      busyActions: new Set(),
     };
 
     const els = {
@@ -1651,6 +1656,28 @@
         .replace(/'/g, "&#39;");
     }
 
+    function toSafeInt(val, fallback = 0) {
+      const n = Number(val);
+      return Number.isFinite(n) ? Math.trunc(n) : fallback;
+    }
+
+    function isSafeSameOriginUrl(rawUrl) {
+      if (typeof rawUrl !== "string" || !rawUrl.trim()) return false;
+      try {
+        const parsed = new URL(rawUrl, window.location.origin);
+        if (parsed.origin !== window.location.origin) return false;
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+        return parsed.pathname.startsWith("/media/") || parsed.pathname.startsWith("/api/");
+      } catch {
+        return false;
+      }
+    }
+
+    function appendCacheBuster(url) {
+      const sep = url.includes("?") ? "&" : "?";
+      return `${url}${sep}t=${Date.now()}`;
+    }
+
     function showToast(message) {
       els.toast.textContent = message;
       els.toast.classList.add("visible");
@@ -1662,8 +1689,12 @@
 
     async function apiJson(url, options) {
       const res = await fetch(url, {
-        headers: { "Content-Type": "application/json", ...(options?.headers || {}) },
         ...options,
+        headers: {
+          "Content-Type": "application/json",
+          "X-Requested-With": "fetch",
+          ...(options?.headers || {}),
+        },
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -1674,8 +1705,11 @@
 
     function updateUrlParams() {
       const url = new URL(window.location.href);
+      url.searchParams.delete("token");
       if (state.workKey) url.searchParams.set("work", state.workKey);
-      if (state.episodeId) url.searchParams.set("ep", state.episodeId);
+      else url.searchParams.delete("work");
+      if (state.workKey && state.episodeId) url.searchParams.set("ep", state.episodeId);
+      else url.searchParams.delete("ep");
       window.history.replaceState({}, "", url);
     }
 
@@ -1864,10 +1898,9 @@
       state.episodes = episodes || [];
       els.epSelect.innerHTML = state.episodes
         .map((e) => {
-          const badge =
-            typeof e.totalSegments === "number" && e.totalSegments > 0
-              ? ` [${e.readySegments ?? 0}/${e.totalSegments}]`
-              : "";
+          const ready = toSafeInt(e.readySegments, 0);
+          const total = toSafeInt(e.totalSegments, 0);
+          const badge = total > 0 ? ` [${ready}/${total}]` : "";
           return `<option value="${escapeHtml(e.episodeId)}">${escapeHtml(e.title)}${badge}</option>`;
         })
         .join("");
@@ -1875,19 +1908,26 @@
     }
 
     async function refreshWorkEpisodesOnly() {
-      if (!state.workKey) return;
-      const res = await fetch(
-        `/api/works/${encodeURIComponent(state.workKey)}/episodes/${encodeURIComponent(state.episodeId)}`,
-      );
-      if (!res.ok) return;
-      const data = await res.json();
+      const reqWorkKey = state.workKey;
+      const reqEpId = state.episodeId;
+      if (!reqWorkKey) return;
+      try {
+        const res = await fetch(
+          `/api/works/${encodeURIComponent(reqWorkKey)}/episodes/${encodeURIComponent(reqEpId)}`,
+        );
+        if (!res.ok) return;
+        const data = await res.json();
+        if (state.workKey !== reqWorkKey) return;
 
-      state.canFetchMore = Boolean(data.canFetchMore);
-      state.totalEpisodes = data.totalEpisodes ?? (data.episodes || []).length;
-      state.totalRemoteEpisodes = data.totalRemoteEpisodes ?? null;
+        state.canFetchMore = Boolean(data.canFetchMore);
+        state.totalEpisodes = data.totalEpisodes ?? (data.episodes || []).length;
+        state.totalRemoteEpisodes = data.totalRemoteEpisodes ?? null;
 
-      renderEpisodeOptions(data.episodes);
-      renderFetchMoreSection();
+        renderEpisodeOptions(data.episodes);
+        renderFetchMoreSection();
+      } catch (err) {
+        console.error("Failed to refresh episodes:", err);
+      }
     }
 
     function renderWorkOptions(keepSelection = true) {
@@ -1908,16 +1948,24 @@
         const matchedLast = lastWorkKey && state.works.find((w) => w.workKey === lastWorkKey);
         state.workKey = matchedLast ? matchedLast.workKey : state.works[0].workKey;
         els.workSelect.value = state.workKey;
-      } else if (state.workKey) {
-        els.workSelect.value = state.workKey;
+      } else if (state.workKey && !state.works.some((w) => w.workKey === state.workKey)) {
+        const missingKey = state.workKey;
+        state.workKey = "";
+        els.workSelect.value = "";
+        showToast(`指定された作品 "${missingKey}" が見つかりませんでした`);
       }
     }
 
     async function loadWorks(keepSelection = true) {
-      const data = await apiJson("/api/works");
-      state.works = data.works || [];
-      renderWorkOptions(keepSelection);
-      renderJobStatus(state.currentJob);
+      try {
+        const data = await apiJson("/api/works");
+        state.works = data.works || [];
+        renderWorkOptions(keepSelection);
+        renderJobStatus(state.currentJob);
+      } catch (err) {
+        console.error("Failed to load works:", err);
+        showToast(`作品一覧の取得に失敗しました: ${err.message}`);
+      }
     }
 
     async function loadDirectionCatalog() {
@@ -2296,11 +2344,19 @@
       const idEl = document.getElementById(`derive-id-${parentCastId}`);
       const nameEl = document.getElementById(`derive-name-${parentCastId}`);
       const parent = state.castLibrary.find((c) => c.id === parentCastId);
+      const fillIfAutoOrEmpty = (el, nextVal) => {
+        if (!el) return;
+        const cur = el.value.trim();
+        if (!cur || cur === (el.dataset.autoFilledValue || "")) {
+          el.value = nextVal;
+          el.dataset.autoFilledValue = nextVal;
+        }
+      };
       if (instEl) instEl.value = preset.instructions;
-      if (sampleEl && !sampleEl.value.trim()) sampleEl.value = preset.sampleText;
-      if (idEl && !idEl.value.trim()) idEl.value = `${parentCastId}_${preset.id}`;
-      if (nameEl && !nameEl.value.trim() && parent) {
-        nameEl.value = `${parent.name}（${preset.label}）`;
+      fillIfAutoOrEmpty(sampleEl, preset.sampleText);
+      fillIfAutoOrEmpty(idEl, `${parentCastId}_${preset.id}`);
+      if (parent) {
+        fillIfAutoOrEmpty(nameEl, `${parent.name}（${preset.label}）`);
       }
     };
 
@@ -2547,7 +2603,9 @@
         state.castLibrary = res.entries || [];
         state.castLibraryUsage = res.usage || {};
         renderCastLibrarySelectors();
-        renderCastLibraryModal();
+        if (!state.editingLibraryCastId) {
+          renderCastLibraryModal();
+        }
         if (state.workKey && !state.editingSpeakerId) {
           renderSpeakers();
         }
@@ -2606,18 +2664,29 @@
       window.previewSpeaker(entry.sampleAudioUrl);
     };
 
+    if (els.castLibraryTagFilterBar) {
+      els.castLibraryTagFilterBar.addEventListener("click", (e) => {
+        const btn = e.target.closest("button[data-tag]");
+        if (!btn) return;
+        window.setCastLibraryTagFilter(btn.dataset.tag || "");
+      });
+    }
+
     function renderCastLibraryModal() {
       if (!els.castLibraryList) return;
       const allTags = [...new Set(state.castLibrary.flatMap((c) => c.tags || []))];
+      if (state.castLibraryTagFilter && !allTags.includes(state.castLibraryTagFilter)) {
+        state.castLibraryTagFilter = "";
+      }
       if (els.castLibraryTagFilterBar) {
         if (allTags.length === 0) {
           els.castLibraryTagFilterBar.innerHTML = "";
         } else {
           els.castLibraryTagFilterBar.innerHTML = [
-            `<button type="button" class="chip ${!state.castLibraryTagFilter ? "selected" : ""}" onclick="setCastLibraryTagFilter('')">すべて</button>`,
+            `<button type="button" class="chip ${!state.castLibraryTagFilter ? "selected" : ""}" data-tag="">すべて</button>`,
             ...allTags.map(
               (t) =>
-                `<button type="button" class="chip ${state.castLibraryTagFilter === t ? "selected" : ""}" onclick="setCastLibraryTagFilter('${escapeHtml(t)}')">${escapeHtml(t)}</button>`,
+                `<button type="button" class="chip ${state.castLibraryTagFilter === t ? "selected" : ""}" data-tag="${escapeHtml(t)}">${escapeHtml(t)}</button>`,
             ),
           ].join("");
         }
@@ -3141,25 +3210,88 @@
       updateUrlParams();
     }
 
+    function clearCurrentWorkView() {
+      state.episodes = [];
+      state.speakers = [];
+      state.episodeCast = { episodeId: "ep_001", speakers: [], updatedAt: "" };
+      state.segments = [];
+      state.readingDict = { merged: [], scoped: { work: [], author: [], global: [] } };
+      state.readingSuggestions = [];
+      state.canFetchMore = false;
+      state.totalEpisodes = 0;
+      state.totalRemoteEpisodes = null;
+      els.workTitle.textContent = "作品未選択";
+      els.workAuthor.textContent = "";
+      renderEpisodeOptions([]);
+      renderFetchMoreSection();
+      renderSpeakers();
+      renderEpisodeCastBar();
+      renderSuggestions();
+      renderReadingDict();
+      renderSegments();
+      renderJobStatus(state.currentJob);
+      updateUrlParams();
+    }
+
+    function resetWorkScopedState() {
+      stopPlayback();
+      if (state.fetchMoreHideTimer) {
+        clearTimeout(state.fetchMoreHideTimer);
+        state.fetchMoreHideTimer = null;
+      }
+      state.episodeFetchStatus = null;
+      state.currentIndex = -1;
+      state.editingSegmentId = null;
+      state.editingSegmentStates = [];
+      state.editingSpeakerId = null;
+      state.editingSpeakerTab = null;
+      state.editingVariantId = null;
+      state.expandedSpeakerIds.clear();
+      state.multiExportSelectedIds.clear();
+      for (const key of Object.keys(state.voiceCandidateBatches)) {
+        if (!key.startsWith("castlib_")) delete state.voiceCandidateBatches[key];
+      }
+      for (const key of Object.keys(state.voiceBuilderSelections)) {
+        if (!key.startsWith("castlib_")) delete state.voiceBuilderSelections[key];
+      }
+      if (els.newSpeakerForm) els.newSpeakerForm.style.display = "none";
+      const newCandSlot = document.getElementById("cand-slot-new");
+      if (newCandSlot) newCandSlot.innerHTML = "";
+    }
+
     async function loadEpisode() {
-      if (!state.workKey) {
-        state.canFetchMore = false;
-        renderFetchMoreSection();
-        renderJobStatus(state.currentJob);
+      const seq = ++state.loadEpisodeSeq;
+      const reqWorkKey = state.workKey;
+      const reqEpId = state.episodeId;
+      if (!reqWorkKey) {
+        clearCurrentWorkView();
         return;
       }
-      let res = await fetch(
-        `/api/works/${encodeURIComponent(state.workKey)}/episodes/${encodeURIComponent(state.episodeId)}`,
-      );
-      if (!res.ok && state.episodeId !== "ep_001") {
-        state.episodeId = "ep_001";
-        res = await fetch(
-          `/api/works/${encodeURIComponent(state.workKey)}/episodes/${encodeURIComponent(state.episodeId)}`,
+      try {
+        let res = await fetch(
+          `/api/works/${encodeURIComponent(reqWorkKey)}/episodes/${encodeURIComponent(reqEpId)}`,
         );
+        if (seq !== state.loadEpisodeSeq || state.workKey !== reqWorkKey) return;
+        if (!res.ok && reqEpId !== "ep_001") {
+          state.episodeId = "ep_001";
+          res = await fetch(
+            `/api/works/${encodeURIComponent(reqWorkKey)}/episodes/ep_001`,
+          );
+          if (seq !== state.loadEpisodeSeq || state.workKey !== reqWorkKey) return;
+        }
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          showToast(`エピソード読込エラー: ${errData.error || `HTTP ${res.status}`}`);
+          return;
+        }
+        const data = await res.json();
+        if (seq !== state.loadEpisodeSeq || state.workKey !== reqWorkKey) return;
+        applyLoadedEpisodeData(data);
+      } catch (err) {
+        if (seq !== state.loadEpisodeSeq) return;
+        console.error("Failed to load episode:", err);
+        showToast(`エピソードの読み込みに失敗しました: ${err.message}`);
       }
-      if (!res.ok) return;
-      const data = await res.json();
-      applyLoadedEpisodeData(data);
     }
 
     function renderEpisodeCastBar() {
@@ -3687,8 +3819,20 @@
     };
 
     window.previewSpeaker = function (url) {
-      els.previewAudio.src = `${url}?t=${Date.now()}`;
-      els.previewAudio.play().catch((err) => console.error(err));
+      if (!isSafeSameOriginUrl(url)) {
+        showToast("試聴用音声URLが利用できません");
+        return;
+      }
+      if (!els.mainAudio.paused) {
+        els.mainAudio.pause();
+        state.isPlaying = false;
+      }
+      els.previewAudio.src = appendCacheBuster(url);
+      els.previewAudio.play().catch((err) => {
+        if (err?.name !== "AbortError") {
+          showToast(`試聴の再生に失敗しました: ${err.message || err}`);
+        }
+      });
     };
 
     window.toggleEditSpeaker = function (speakerId, tab = "voice") {
@@ -3806,6 +3950,10 @@
     window.saveSpeakerMeta = async function (speakerId) {
       if (!state.workKey) return;
       const name = document.getElementById(`sp-name-${speakerId}`)?.value.trim();
+      if (!name) {
+        showToast("話者の代表名を入力してください");
+        return;
+      }
       const aliasesRaw = document.getElementById(`sp-aliases-${speakerId}`)?.value || "";
       const aliases = aliasesRaw
         .split(/[,、，\n]+/)
@@ -4022,7 +4170,7 @@
       els.suggestionList.innerHTML = list
         .map(
           (s, idx) => `
-        <div class="dict-item">
+        <div class="dict-item" data-surface="${escapeHtml(s.surface)}">
           <div style="font-size:12px; font-weight:700;">${escapeHtml(s.surface)}</div>
           ${s.note ? `<div style="font-size:11px; color:var(--muted);">${escapeHtml(s.note)}</div>` : ""}
           <div class="row" style="margin-top:6px;">
@@ -4034,8 +4182,8 @@
             </select>
           </div>
           <div class="row" style="margin-top:6px;">
-            <button class="primary small" type="button" onclick="approveSuggestion(${idx})">辞書へ承認</button>
-            <button class="small danger" type="button" onclick="dismissSuggestion(${idx})">却下</button>
+            <button class="primary small" type="button" data-action="approve-sug" data-idx="${idx}" data-surface="${escapeHtml(s.surface)}">辞書へ承認</button>
+            <button class="small danger" type="button" data-action="dismiss-sug" data-surface="${escapeHtml(s.surface)}">却下</button>
           </div>
         </div>
       `,
@@ -4043,9 +4191,25 @@
         .join("");
     }
 
-    window.approveSuggestion = async function (idx) {
-      const s = state.readingSuggestions[idx];
+    els.suggestionList.addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-action]");
+      if (!btn) return;
+      const surface = btn.dataset.surface;
+      if (!surface) return;
+      if (btn.dataset.action === "approve-sug") {
+        window.approveSuggestionBySurface(surface, toSafeInt(btn.dataset.idx, -1), btn);
+      } else if (btn.dataset.action === "dismiss-sug") {
+        window.dismissSuggestionBySurface(surface, btn);
+      }
+    });
+
+    window.approveSuggestionBySurface = async function (surface, idx, btnEl) {
+      const s = state.readingSuggestions.find((item) => item.surface === surface);
       if (!s || !state.workKey) return;
+      const busyKey = `sug:${surface}`;
+      if (state.busyActions.has(busyKey)) return;
+      state.busyActions.add(busyKey);
+      if (btnEl) btnEl.disabled = true;
       const reading = document.getElementById(`sug-read-${idx}`)?.value.trim() || s.reading;
       const scope = document.getElementById(`sug-scope-${idx}`)?.value || "work";
       const reapply = Boolean(els.dictReapplyChk.checked);
@@ -4070,12 +4234,19 @@
         await loadEpisode();
       } catch (err) {
         showToast(`エラー: ${err.message}`);
+      } finally {
+        state.busyActions.delete(busyKey);
+        if (btnEl) btnEl.disabled = false;
       }
     };
 
-    window.dismissSuggestion = async function (idx) {
-      const s = state.readingSuggestions[idx];
+    window.dismissSuggestionBySurface = async function (surface, btnEl) {
+      const s = state.readingSuggestions.find((item) => item.surface === surface);
       if (!s || !state.workKey) return;
+      const busyKey = `sug:${surface}`;
+      if (state.busyActions.has(busyKey)) return;
+      state.busyActions.add(busyKey);
+      if (btnEl) btnEl.disabled = true;
       try {
         await apiJson(
           `/api/works/${encodeURIComponent(state.workKey)}/reading-suggestions/dismiss`,
@@ -4087,6 +4258,9 @@
         await loadEpisode();
       } catch (err) {
         showToast(`エラー: ${err.message}`);
+      } finally {
+        state.busyActions.delete(busyKey);
+        if (btnEl) btnEl.disabled = false;
       }
     };
 
@@ -4099,13 +4273,13 @@
       }
       els.dictList.innerHTML = merged
         .map(
-          (e, idx) => `
+          (e) => `
         <div class="dict-item" style="padding:7px 9px;">
           <div class="row" style="justify-content:space-between;">
             <span style="font-size:12px;"><strong>${escapeHtml(e.surface)}</strong> → ${escapeHtml(e.reading)}</span>
             <div class="row" style="flex:0 0 auto;">
               <span class="badge">${escapeHtml(e.scope)}</span>
-              <button class="small danger" type="button" onclick="deleteDictEntry(${idx})">削除</button>
+              <button class="small danger" type="button" data-action="delete-dict" data-scope="${escapeHtml(e.scope)}" data-surface="${escapeHtml(e.surface)}">削除</button>
             </div>
           </div>
           ${e.note ? `<div style="font-size:11px; color:var(--muted);">${escapeHtml(e.note)}</div>` : ""}
@@ -4115,18 +4289,30 @@
         .join("");
     }
 
-    window.deleteDictEntry = async function (idx) {
-      const entry = state.readingDict?.merged?.[idx];
-      if (!entry || !state.workKey) return;
+    els.dictList.addEventListener("click", (e) => {
+      const btn = e.target.closest('button[data-action="delete-dict"]');
+      if (!btn) return;
+      window.deleteDictEntryByKey(btn.dataset.scope, btn.dataset.surface, btn);
+    });
+
+    window.deleteDictEntryByKey = async function (scope, surface, btnEl) {
+      if (!scope || !surface || !state.workKey) return;
+      const busyKey = `dict:${scope}:${surface}`;
+      if (state.busyActions.has(busyKey)) return;
+      state.busyActions.add(busyKey);
+      if (btnEl) btnEl.disabled = true;
       try {
         await apiJson(`/api/works/${encodeURIComponent(state.workKey)}/reading-dict`, {
           method: "DELETE",
-          body: JSON.stringify({ scope: entry.scope, surface: entry.surface }),
+          body: JSON.stringify({ scope, surface }),
         });
-        showToast(`「${entry.surface}」を ${entry.scope} 辞書から削除しました`);
+        showToast(`「${surface}」を ${scope} 辞書から削除しました`);
         await loadEpisode();
       } catch (err) {
         showToast(`エラー: ${err.message}`);
+      } finally {
+        state.busyActions.delete(busyKey);
+        if (btnEl) btnEl.disabled = false;
       }
     };
 
@@ -4174,12 +4360,14 @@
             ),
           ].join("");
 
+          const safeSegId = toSafeInt(seg.id, 0);
+          const safePauseMs = Math.max(0, Math.min(5000, toSafeInt(seg.pauseAfterMs, 300)));
           const dirLabel = formatDirectionLabelClient(seg.direction);
-          let noteHtml = `<div class="seg-note">演出: Irodoriデフォルト（間: ${seg.pauseAfterMs ?? 300}ms）</div>`;
+          let noteHtml = `<div class="seg-note">演出: Irodoriデフォルト（間: ${safePauseMs}ms）</div>`;
           if (seg.customInstructions) {
-            noteHtml = `<div class="seg-note">カスタム演出: ${escapeHtml(seg.customInstructions)}${dirLabel ? ` / パターン: ${escapeHtml(dirLabel)}` : ""}（間: ${seg.pauseAfterMs ?? 300}ms）</div>`;
+            noteHtml = `<div class="seg-note">カスタム演出: ${escapeHtml(seg.customInstructions)}${dirLabel ? ` / パターン: ${escapeHtml(dirLabel)}` : ""}（間: ${safePauseMs}ms）</div>`;
           } else if (dirLabel) {
-            noteHtml = `<div class="seg-note">演出: ${escapeHtml(dirLabel)}（間: ${seg.pauseAfterMs ?? 300}ms）</div>`;
+            noteHtml = `<div class="seg-note">演出: ${escapeHtml(dirLabel)}（間: ${safePauseMs}ms）</div>`;
           }
 
           const curEmotion = seg.direction?.emotion || "neutral";
@@ -4189,10 +4377,10 @@
           return `
           <div class="${classes}" data-idx="${idx}" onclick="playFrom(${idx})">
             <div class="seg-meta">
-              <span class="seg-speaker">#${seg.id} ${escapeHtml(speakerName(seg.speakerId))}${seg.variantId ? ` [${escapeHtml(seg.variantId)}]` : ""}</span>
+              <span class="seg-speaker">#${safeSegId} ${escapeHtml(speakerName(seg.speakerId))}${seg.variantId ? ` [${escapeHtml(seg.variantId)}]` : ""}</span>
               <div class="row" style="flex:0 0 auto;" onclick="event.stopPropagation()">
                 <span>${statusLabel}</span>
-                <button class="small" type="button" onclick="toggleEditSegment(${seg.id})">${isEditing ? "閉じる" : "編集"}</button>
+                <button class="small" type="button" onclick="toggleEditSegment(${safeSegId})">${isEditing ? "閉じる" : "編集"}</button>
               </div>
             </div>
             <div class="seg-text">${escapeHtml(seg.displayText)}</div>
@@ -4203,34 +4391,34 @@
                 ? `
               <div class="inline-editor" onclick="event.stopPropagation()">
                 <div class="row">
-                  <select id="seg-sp-${seg.id}" onchange="onEditSegmentSpeakerChange(${seg.id})">${speakerOptions}</select>
-                  <select id="seg-var-${seg.id}" style="flex:0 0 150px; ${variantList.length ? "" : "display:none;"}">${variantOptions}</select>
-                  <select id="seg-type-${seg.id}" style="flex:0 0 95px;">
+                  <select id="seg-sp-${safeSegId}" onchange="onEditSegmentSpeakerChange(${safeSegId})">${speakerOptions}</select>
+                  <select id="seg-var-${safeSegId}" style="flex:0 0 150px; ${variantList.length ? "" : "display:none;"}">${variantOptions}</select>
+                  <select id="seg-type-${safeSegId}" style="flex:0 0 95px;">
                     <option value="narration" ${seg.type === "narration" ? "selected" : ""}>地の文</option>
                     <option value="dialogue" ${seg.type === "dialogue" ? "selected" : ""}>会話文</option>
                   </select>
-                  <input id="seg-pause-${seg.id}" type="number" min="0" max="5000" step="50" value="${seg.pauseAfterMs ?? 300}" style="flex:0 0 85px;" title="発話後の間 (ms)" />
+                  <input id="seg-pause-${safeSegId}" type="number" min="0" max="5000" step="50" value="${safePauseMs}" style="flex:0 0 85px;" title="発話後の間 (ms)" />
                 </div>
                 <div class="field">
                   <label>読み上げテキスト (ttsText: カタカナ補正など。未対応の日本語タグは自動除去されます)</label>
-                  <textarea id="seg-tts-${seg.id}" rows="2">${escapeHtml(seg.ttsText)}</textarea>
+                  <textarea id="seg-tts-${safeSegId}" rows="2">${escapeHtml(seg.ttsText)}</textarea>
                 </div>
                 <div class="field">
                   <label>喋り方の演出パターン（話者非依存・未指定＝Irodoriデフォルト）</label>
                   <div class="row">
-                    <select id="seg-em-${seg.id}">
+                    <select id="seg-em-${safeSegId}">
                       ${emotions.map((e) => `<option value="${escapeHtml(e.id)}" ${curEmotion === e.id ? "selected" : ""}>${escapeHtml(e.label)}</option>`).join("")}
                     </select>
-                    <select id="seg-int-${seg.id}" style="flex:0 0 120px;">
+                    <select id="seg-int-${safeSegId}" style="flex:0 0 120px;">
                       ${intensities.map((it) => `<option value="${escapeHtml(it.id)}" ${curIntensity === it.id ? "selected" : ""}>${escapeHtml(it.label)}</option>`).join("")}
                     </select>
-                    <button class="small" type="button" onclick="clearSegmentDirection(${seg.id})">デフォルトに戻す</button>
+                    <button class="small" type="button" onclick="clearSegmentDirection(${safeSegId})">デフォルトに戻す</button>
                   </div>
-                  <div class="chip-group" id="seg-states-${seg.id}">
+                  <div class="chip-group" id="seg-states-${safeSegId}">
                     ${statesCatalog
                       .map((st) => {
                         const sel = activeStates.includes(st.id) ? "selected" : "";
-                        return `<button type="button" class="chip ${sel}" onclick="toggleSegmentState(${seg.id}, '${escapeHtml(st.id)}')">${escapeHtml(st.label)}</button>`;
+                        return `<button type="button" class="chip ${sel}" onclick="toggleSegmentState(${safeSegId}, '${escapeHtml(st.id)}')">${escapeHtml(st.label)}</button>`;
                       })
                       .join("")}
                   </div>
@@ -4238,12 +4426,12 @@
                 <details class="sub-box" ${seg.customInstructions ? "open" : ""}>
                   <summary>自由記述で演出を上書き（上級者向け・通常は空欄）</summary>
                   <div class="field" style="margin-top:6px;">
-                    <input id="seg-inst-${seg.id}" type="text" value="${escapeHtml(seg.customInstructions || "")}" placeholder="空欄なら上のパターンまたはIrodoriデフォルトを使用" />
+                    <input id="seg-inst-${safeSegId}" type="text" value="${escapeHtml(seg.customInstructions || "")}" placeholder="空欄なら上のパターンまたはIrodoriデフォルトを使用" />
                   </div>
                 </details>
                 <div class="row">
-                  <button class="primary small" type="button" onclick="saveSegmentEdit(${seg.id}, true)">保存して再合成</button>
-                  <button class="small" type="button" onclick="saveSegmentEdit(${seg.id}, false)">保存のみ</button>
+                  <button class="primary small" type="button" onclick="saveSegmentEdit(${safeSegId}, true)">保存して再合成</button>
+                  <button class="small" type="button" onclick="saveSegmentEdit(${safeSegId}, false)">保存のみ</button>
                   <button class="small" type="button" onclick="toggleEditSegment(null)">キャンセル</button>
                 </div>
               </div>
@@ -4321,10 +4509,16 @@
 
     window.saveSegmentEdit = async function (segId, resynthesize) {
       if (!state.workKey) return;
+      const busyKey = `seg:${segId}`;
+      if (state.busyActions.has(busyKey)) return;
       const speakerId = document.getElementById(`seg-sp-${segId}`)?.value;
       const variantId = document.getElementById(`seg-var-${segId}`)?.value || null;
       const type = document.getElementById(`seg-type-${segId}`)?.value;
-      const pauseAfterMs = Number(document.getElementById(`seg-pause-${segId}`)?.value ?? 300);
+      const rawPauseStr = document.getElementById(`seg-pause-${segId}`)?.value?.trim();
+      const parsedPause = rawPauseStr === "" || rawPauseStr === undefined ? 300 : Number(rawPauseStr);
+      const pauseAfterMs = Number.isFinite(parsedPause)
+        ? Math.max(0, Math.min(5000, Math.round(parsedPause)))
+        : 300;
       const ttsText = document.getElementById(`seg-tts-${segId}`)?.value.trim();
       const emotion = document.getElementById(`seg-em-${segId}`)?.value || "neutral";
       const intensity = document.getElementById(`seg-int-${segId}`)?.value || "medium";
@@ -4343,6 +4537,7 @@
             }
           : null;
 
+      state.busyActions.add(busyKey);
       try {
         const res = await apiJson(
           `/api/works/${encodeURIComponent(state.workKey)}/episodes/${encodeURIComponent(state.episodeId)}/segments/${segId}`,
@@ -4372,6 +4567,8 @@
         await loadEpisode();
       } catch (err) {
         showToast(`エラー: ${err.message}`);
+      } finally {
+        state.busyActions.delete(busyKey);
       }
     };
 
@@ -4393,10 +4590,16 @@
         clearTimeout(state.pauseTimer);
         state.pauseTimer = null;
       }
+      if (state.pauseTimerResolve) {
+        const resFn = state.pauseTimerResolve;
+        state.pauseTimerResolve = null;
+        resFn(false);
+      }
     }
 
     window.playFrom = function (index) {
       clearPauseTimer();
+      state.playSessionId++;
       if (index < 0 || index >= state.segments.length) {
         stopPlayback();
         return;
@@ -4410,10 +4613,22 @@
         state.waitingForIndex = index;
         return;
       }
+      if (!isSafeSameOriginUrl(seg.audioUrl)) {
+        stopPlayback();
+        showToast("音声URLが不正のため再生できません");
+        return;
+      }
       state.waitingForIndex = -1;
-      els.mainAudio.src = `${seg.audioUrl}?t=${Date.now()}`;
-      els.mainAudio.playbackRate = Number(els.rateSelect.value || "1");
-      els.mainAudio.play().catch((err) => console.error("Playback failed:", err));
+      const rate = Number(els.rateSelect.value || "1");
+      els.mainAudio.src = appendCacheBuster(seg.audioUrl);
+      els.mainAudio.defaultPlaybackRate = rate;
+      els.mainAudio.playbackRate = rate;
+      els.mainAudio.play().catch((err) => {
+        if (err?.name === "AbortError") return;
+        console.error("Playback failed:", err);
+        state.isPlaying = false;
+        showToast(`再生に失敗しました: ${err?.message || "ブラウザの再生制限またはファイル欠損"}`);
+      });
     };
 
     function stopPlayback() {
@@ -4422,7 +4637,8 @@
       state.isPlaying = false;
       state.waitingForIndex = -1;
       els.mainAudio.pause();
-      els.mainAudio.currentTime = 0;
+      els.mainAudio.removeAttribute("src");
+      els.mainAudio.load();
     }
 
     async function fetchEpisodePayload(episodeId) {
@@ -4444,14 +4660,16 @@
 
       // インターバル待機と並行して次エピソードのデータを先読み
       const nextDataPromise = fetchEpisodePayload(nextEp.episodeId).catch(() => null);
-      await new Promise((resolve) => {
+      const waitedOk = await new Promise((resolve) => {
+        state.pauseTimerResolve = resolve;
         state.pauseTimer = setTimeout(() => {
           state.pauseTimer = null;
-          resolve();
+          state.pauseTimerResolve = null;
+          resolve(true);
         }, delayMs);
       });
 
-      if (sessionId !== state.playSessionId || !state.isPlaying) return;
+      if (!waitedOk || sessionId !== state.playSessionId || !state.isPlaying) return;
 
       const nextData = await nextDataPromise;
       if (sessionId !== state.playSessionId || !state.isPlaying) return;
@@ -4470,63 +4688,26 @@
       window.playFrom(0);
     }
 
-    async function navigateAdjacentEpisode(delta) {
-      const epIdx = state.episodes.findIndex((e) => e.episodeId === state.episodeId);
-      const targetEp = epIdx >= 0 ? state.episodes[epIdx + delta] : null;
-      if (!targetEp) {
-        showToast(delta > 0 ? "これが最終話です" : "これが最初の話です");
-        return;
-      }
+    els.mainAudio.addEventListener("error", () => {
+      if (!els.mainAudio.getAttribute("src")) return;
+      state.isPlaying = false;
+      showToast("音声ファイルの読み込みに失敗しました（再合成をお試しください）");
+    });
 
-      const wasPlaying = state.isPlaying;
-      const targetData = await fetchEpisodePayload(targetEp.episodeId).catch(() => null);
-      if (!targetData || !Array.isArray(targetData.segments) || targetData.segments.length === 0) {
-        showToast(`${delta > 0 ? "次の話" : "前の話"}（${targetEp.title}）の台本がまだありません`);
-        return;
-      }
-
-      let startIdx = 0;
-      if (delta > 0) {
-        if (!targetData.segments[0]?.audioUrl) {
-          showToast(`次の話（${targetEp.title}）はまだ音声未生成です`);
-          return;
-        }
-        startIdx = 0;
-      } else {
-        let lastReadyIdx = -1;
-        for (let i = targetData.segments.length - 1; i >= 0; i--) {
-          if (targetData.segments[i]?.audioUrl) {
-            lastReadyIdx = i;
-            break;
-          }
-        }
-        if (lastReadyIdx < 0) {
-          showToast(`前の話（${targetEp.title}）はまだ音声未生成です`);
-          return;
-        }
-        startIdx = lastReadyIdx;
-      }
-
-      stopPlayback();
-      state.episodeId = targetEp.episodeId;
-      state.currentIndex = -1;
-      state.editingSegmentId = null;
-      applyLoadedEpisodeData(targetData);
-      showToast(`${delta > 0 ? "次の話" : "前の話"}へ移動: ${targetEp.title}`);
-      if (wasPlaying || true) {
-        window.playFrom(startIdx);
-      }
-    }
+    els.previewAudio.addEventListener("error", () => {
+      if (!els.previewAudio.getAttribute("src")) return;
+      showToast("試聴用音声の読み込みに失敗しました");
+    });
 
     els.mainAudio.addEventListener("ended", () => {
       if (!state.isPlaying) return;
       const currentSeg = state.segments[state.currentIndex];
       const pauseMs = currentSeg?.pauseAfterMs ?? 300;
       const nextIdx = state.currentIndex + 1;
+      const sessionId = state.playSessionId;
 
       if (nextIdx >= state.segments.length) {
         if (els.autoNextEpChk.checked) {
-          const sessionId = state.playSessionId;
           advanceToNextEpisodeIfReady(sessionId, EPISODE_TRANSITION_PAUSE_MS).catch((err) => {
             console.error("Auto-next episode failed:", err);
             stopPlayback();
@@ -4536,19 +4717,41 @@
         }
         return;
       }
+      clearPauseTimer();
       state.pauseTimer = setTimeout(() => {
-        if (state.isPlaying) {
+        state.pauseTimer = null;
+        if (state.isPlaying && sessionId === state.playSessionId) {
           window.playFrom(nextIdx);
         }
       }, pauseMs);
     });
 
     els.playBtn.addEventListener("click", () => {
-      if (state.currentIndex >= 0 && els.mainAudio.paused && els.mainAudio.src && state.waitingForIndex === -1) {
+      if (state.isPlaying && !els.mainAudio.paused) return;
+      clearPauseTimer();
+      const curSeg = state.segments[state.currentIndex];
+      if (
+        state.currentIndex >= 0 &&
+        curSeg?.audioUrl &&
+        els.mainAudio.paused &&
+        els.mainAudio.getAttribute("src") &&
+        state.waitingForIndex === -1
+      ) {
         state.isPlaying = true;
-        els.mainAudio.play().catch(console.error);
+        const rate = Number(els.rateSelect.value || "1");
+        els.mainAudio.defaultPlaybackRate = rate;
+        els.mainAudio.playbackRate = rate;
+        els.mainAudio.play().catch((err) => {
+          if (err?.name === "AbortError") return;
+          state.isPlaying = false;
+          showToast(`再生の再開に失敗しました: ${err?.message || err}`);
+        });
       } else {
-        window.playFrom(state.currentIndex >= 0 ? state.currentIndex : 0);
+        window.playFrom(
+          state.currentIndex >= 0 && state.currentIndex < state.segments.length
+            ? state.currentIndex
+            : 0,
+        );
       }
     });
 
@@ -4561,7 +4764,9 @@
       }
     });
     els.rateSelect.addEventListener("change", () => {
-      els.mainAudio.playbackRate = Number(els.rateSelect.value || "1");
+      const rate = Number(els.rateSelect.value || "1");
+      els.mainAudio.defaultPlaybackRate = rate;
+      els.mainAudio.playbackRate = rate;
       writeStorage(PREF_STORAGE_KEYS.playbackRate, els.rateSelect.value);
     });
     els.multiExportFormatSelect.addEventListener("change", () => {
@@ -4585,24 +4790,12 @@
     els.scriptModelInput.addEventListener("input", saveScriptModelPrefs);
 
     els.workSelect.addEventListener("change", async () => {
-      stopPlayback();
-      if (state.fetchMoreHideTimer) {
-        clearTimeout(state.fetchMoreHideTimer);
-        state.fetchMoreHideTimer = null;
-      }
-      state.episodeFetchStatus = null;
+      resetWorkScopedState();
       state.workKey = els.workSelect.value;
       const bookmark = getBookmark(state.workKey);
       state.episodeId = bookmark?.episodeId || "ep_001";
-      state.currentIndex = -1;
-      state.editingSegmentId = null;
-      state.editingSpeakerId = null;
-      state.editingSpeakerTab = null;
-      state.editingVariantId = null;
-      state.expandedSpeakerIds.clear();
-      state.multiExportSelectedIds.clear();
       await loadEpisode();
-      if (bookmark && bookmark.episodeId && bookmark.episodeId !== "ep_001") {
+      if (state.workKey && bookmark && bookmark.episodeId && bookmark.episodeId !== "ep_001") {
         showToast(`しおりから再開: ${bookmark.episodeTitle || bookmark.episodeId}`);
       }
     });
@@ -4783,11 +4976,12 @@
     els.refreshModelsBtn.addEventListener("click", loadLlmInfo);
 
     async function uploadNovelFile(file) {
-      if (!file) return;
+      if (!file || state.isImporting) return;
       if (!/\.(md|markdown|txt|pdf)$/i.test(file.name || "")) {
         showToast("拡張子が .md / .markdown / .txt / .pdf のファイルを選択してください");
         return;
       }
+      state.isImporting = true;
       els.pdfUploadBtn.disabled = true;
       els.fetchBtn.disabled = true;
       try {
@@ -4796,12 +4990,14 @@
         showToast(`「${file.name}」を取り込み中...`);
         const resp = await fetch("/api/works/upload-file", {
           method: "POST",
+          headers: { "X-Requested-With": "fetch" },
           body: formData,
         });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok) {
           throw new Error(data.error || `HTTP ${resp.status}`);
         }
+        resetWorkScopedState();
         state.workKey = data.workKey;
         const existingBm = getBookmark(data.workKey);
         state.episodeId = existingBm?.episodeId || data.episodeId || "ep_001";
@@ -4811,6 +5007,7 @@
       } catch (err) {
         showToast(`ファイル取込エラー: ${err.message}`);
       } finally {
+        state.isImporting = false;
         els.pdfUploadBtn.disabled = false;
         els.fetchBtn.disabled = false;
         els.pdfFileInput.value = "";
@@ -4831,7 +5028,8 @@
       els.fetchDropZone.style.outline = "2px dashed var(--accent)";
       els.fetchDropZone.style.outlineOffset = "4px";
     });
-    els.fetchDropZone.addEventListener("dragleave", () => {
+    els.fetchDropZone.addEventListener("dragleave", (e) => {
+      if (e.relatedTarget && els.fetchDropZone.contains(e.relatedTarget)) return;
       els.fetchDropZone.style.outline = "";
       els.fetchDropZone.style.outlineOffset = "";
     });
@@ -4844,17 +5042,21 @@
     });
 
     els.fetchBtn.addEventListener("click", async () => {
+      if (state.isImporting) return;
       const input = els.fetchInput.value.trim();
       if (!input) {
-        showToast("URL またはファイルパスを入力してください");
+        showToast("URL を入力してください（ローカルファイルはファイル選択またはドラッグ＆ドロップを使用してください）");
         return;
       }
+      state.isImporting = true;
       els.fetchBtn.disabled = true;
+      els.pdfUploadBtn.disabled = true;
       try {
         const res = await apiJson("/api/works/fetch", {
           method: "POST",
           body: JSON.stringify({ input }),
         });
+        resetWorkScopedState();
         state.workKey = res.workKey;
         const existingBm = getBookmark(res.workKey);
         state.episodeId = existingBm?.episodeId || res.episodeId || "ep_001";
@@ -4864,7 +5066,9 @@
       } catch (err) {
         showToast(`取得エラー: ${err.message}`);
       } finally {
+        state.isImporting = false;
         els.fetchBtn.disabled = false;
+        els.pdfUploadBtn.disabled = false;
       }
     });
 
@@ -4910,11 +5114,17 @@
         showToast("先に作品を取得または選択してください");
         return;
       }
+      const busyKey = `preprocess:${step}`;
+      if (state.busyActions.has(busyKey)) return;
+      state.busyActions.add(busyKey);
       const annotationMode = els.annotationModeSelect?.value || "speaker_only";
       const model = els.modelInput.value.trim() || undefined;
       const castModel = els.castModelInput.value.trim() || undefined;
       const scriptModel = els.scriptModelInput.value.trim() || undefined;
-      const initialSegmentLimit = Math.max(1, Number(els.initialLimitInput.value || 5));
+      const rawLimit = Number(els.initialLimitInput.value || 5);
+      const initialSegmentLimit = Number.isFinite(rawLimit)
+        ? Math.max(1, Math.min(100, Math.round(rawLimit)))
+        : 5;
       const useCastLibrary = Boolean(els.useCastLibraryChk?.checked);
       const narratorLibraryCastId = els.narratorLibraryCastSelect?.value || undefined;
       const libraryCastMode = els.libraryCastModeSelect?.value || "link";
@@ -4940,6 +5150,8 @@
         renderJobStatus(res.job);
       } catch (err) {
         showToast(`実行エラー: ${err.message}`);
+      } finally {
+        state.busyActions.delete(busyKey);
       }
     }
 
@@ -5160,15 +5372,26 @@
 
     els.saveEpisodeCastBtn.addEventListener("click", async () => {
       if (!state.workKey) return;
+      const prevMap = new Map((state.episodeCast?.speakers || []).map((s) => [s.speakerId, s]));
       const speakersPayload = state.speakers.map((sp) => {
+        const prevDir = prevMap.get(sp.id)?.defaultDirection;
         const variantId = document.getElementById(`epcast-var-${sp.id}`)?.value || null;
         const em = document.getElementById(`epcast-em-${sp.id}`)?.value || "neutral";
         const st = document.getElementById(`epcast-st-${sp.id}`)?.value || "";
+        const preservedIntensity =
+          em !== "neutral"
+            ? (prevDir?.emotion === em && prevDir?.intensity ? prevDir.intensity : "medium")
+            : undefined;
+        const preservedExtraStates =
+          st && Array.isArray(prevDir?.states)
+            ? prevDir.states.slice(1).filter((x) => x && x !== st)
+            : [];
+        const nextStates = st ? [st, ...preservedExtraStates].slice(0, 2) : [];
         const defaultDirection =
-          em !== "neutral" || st
+          em !== "neutral" || nextStates.length > 0
             ? {
-                ...(em !== "neutral" ? { emotion: em, intensity: "medium" } : {}),
-                ...(st ? { states: [st] } : {}),
+                ...(em !== "neutral" ? { emotion: em, intensity: preservedIntensity } : {}),
+                ...(nextStates.length > 0 ? { states: nextStates } : {}),
               }
             : null;
         return { speakerId: sp.id, variantId, defaultDirection };
@@ -5555,28 +5778,41 @@
                   ? `${res.fileCount}話分の ${res.format.toUpperCase()} をZIP化しました (計${res.totalDurationSec}秒)${skippedNote}`
                   : `${res.includedEpisodeIds.length}話連結 ${res.format.toUpperCase()} を作成しました (${res.segmentCount}件, ${res.totalDurationSec}秒)${skippedNote}`;
         showToast(doneMsg);
-        const a = document.createElement("a");
-        a.href = res.downloadUrl;
-        a.download = res.fileName;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
+        if (isSafeSameOriginUrl(res.downloadUrl)) {
+          const a = document.createElement("a");
+          a.href = res.downloadUrl;
+          a.download = res.fileName;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        } else {
+          showToast("ダウンロードURLが不正のためダウンロードを中止しました");
+        }
         loadStorageUsage(true);
         closeMultiExportModal();
       } catch (err) {
         showToast(`書き出しエラー: ${err.message}`);
       } finally {
         delete els.runMultiExportBtn.dataset.busy;
-        els.runMultiExportBtn.disabled = false;
         syncMultiExportModeUi();
+        updateMultiExportSummary();
       }
     });
 
     function connectSSE() {
       const es = new EventSource("/api/events");
-      es.addEventListener("connected", () => {
+      es.addEventListener("connected", async () => {
         els.sseBadge.textContent = "LIVE接続中";
         els.sseBadge.className = "badge live";
+        if (state.sseHasConnected) {
+          // 切断・再接続の間に取り逃したジョブやエピソード更新を再同期
+          const j = await apiJson("/api/jobs/current").catch(() => null);
+          if (j) renderJobStatus(j.job, j.queue);
+          if (state.workKey && !state.editingSegmentId && !state.editingSpeakerId) {
+            await loadEpisode();
+          }
+        }
+        state.sseHasConnected = true;
       });
       es.onerror = () => {
         els.sseBadge.textContent = "再接続中...";
@@ -5603,10 +5839,10 @@
                 }
               }
             }
-            if (!ev.job.running && state.workKey && !state.editingSegmentId && !state.editingSpeakerId) {
+            if (!ev.job?.running && state.workKey && !state.editingSegmentId && !state.editingSpeakerId) {
               await loadEpisode();
             }
-            if (!ev.job.running) {
+            if (!ev.job?.running) {
               loadStorageUsage(true);
             }
           } else if (ev.type === "cast_library_updated") {
@@ -5632,7 +5868,7 @@
               if (!st.running) {
                 showToast(st.message);
                 await refreshWorkEpisodesOnly();
-                if (st.phase === "done" || st.phase === "cancelled") {
+                if (st.workKey === state.workKey && (st.phase === "done" || st.phase === "cancelled")) {
                   state.fetchMoreHideTimer = setTimeout(() => {
                     if (state.episodeFetchStatus && !state.episodeFetchStatus.running) {
                       state.episodeFetchStatus = null;
@@ -5680,7 +5916,14 @@
           ) {
             const idx = state.segments.findIndex((s) => s.id === ev.segmentId);
             if (idx >= 0) {
+              const wasReady = Boolean(state.segments[idx].audioUrl);
               state.segments[idx].audioUrl = ev.audioUrl;
+              if (!wasReady) {
+                const epSummary = state.episodes.find((e) => e.episodeId === ev.episodeId);
+                if (epSummary) {
+                  epSummary.readySegments = (epSummary.readySegments || 0) + 1;
+                }
+              }
               if (!state.editingSegmentId) {
                 renderSegments();
               } else {
@@ -5722,7 +5965,7 @@
       if (params.get("work")) state.workKey = params.get("work");
       if (params.get("ep")) state.episodeId = params.get("ep");
 
-      await Promise.all([
+      await Promise.allSettled([
         loadDirectionCatalog(),
         loadLlmInfo(),
         loadWorks(true),
