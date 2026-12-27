@@ -219,26 +219,26 @@ function toHalfWidthAsciiDigitsAndUnits(str: string): string {
 }
 
 const UNIT_MAP: Array<[RegExp, string]> = [
-  [/km\/h/i, "キロ毎時"],
-  [/m\/s/i, "メートル毎秒"],
-  [/kcal/i, "キロカロリー"],
-  [/ghz/i, "ギガヘルツ"],
-  [/mhz/i, "メガヘルツ"],
-  [/khz/i, "キロヘルツ"],
-  [/hz/i, "ヘルツ"],
-  [/km²|㎢/i, "平方キロメートル"],
-  [/cm²|㎠/i, "平方センチメートル"],
-  [/m²|㎡/i, "平方メートル"],
-  [/m³|㎥/i, "立方メートル"],
-  [/km|㎞/i, "キロメートル"],
-  [/cm|㎝/i, "センチ"],
-  [/mm|㎜/i, "ミリ"],
-  [/kg|㎏/i, "キログラム"],
-  [/mg|㎎/i, "ミリグラム"],
-  [/ml|㎖/i, "ミリリットル"],
-  [/m/i, "メートル"],
-  [/g/i, "グラム"],
-  [/ℓ/, "リットル"],
+  [/^km\/h$/, "キロ毎時"],
+  [/^m\/s$/, "メートル毎秒"],
+  [/^kcal$/i, "キロカロリー"],
+  [/^GHz$/, "ギガヘルツ"],
+  [/^MHz$/, "メガヘルツ"],
+  [/^kHz$/, "キロヘルツ"],
+  [/^Hz$/, "ヘルツ"],
+  [/^(?:km²|㎢)$/, "平方キロメートル"],
+  [/^(?:cm²|㎠)$/, "平方センチメートル"],
+  [/^(?:m²|㎡)$/, "平方メートル"],
+  [/^(?:m³|㎥)$/, "立方メートル"],
+  [/^(?:km|㎞)$/, "キロメートル"],
+  [/^(?:cm|㎝)$/, "センチ"],
+  [/^(?:mm|㎜)$/, "ミリ"],
+  [/^(?:kg|㎏)$/, "キログラム"],
+  [/^(?:mg|㎎)$/, "ミリグラム"],
+  [/^(?:mL|ml|㎖)$/, "ミリリットル"],
+  [/^m$/, "メートル"],
+  [/^g$/, "グラム"],
+  [/^ℓ$/, "リットル"],
 ];
 
 /**
@@ -260,9 +260,9 @@ export function normalizeUnitsAndSymbols(text: string): string {
     (_m, num: string) => `${toHalfWidthAsciiDigitsAndUnits(num)}度`,
   );
 
-  // 2) アルファベット・記号系単位（直前が英字でなく、直後も英数字が続かない場合のみ）
+  // 2) アルファベット・記号系単位（大文字小文字を区別し、5G/100G や 3M の誤変換を防止）
   out = out.replace(
-    /(?<![A-Za-zＡ-Ｚａ-ｚ])([0-9０-９]+(?:[.,．][0-9０-９]+)?)\s*(km\/h|ｋｍ／ｈ|m\/s|ｍ／ｓ|kcal|ｋｃａｌ|GHz|MHz|kHz|Hz|km²|cm²|m²|m³|㎢|㎠|㎡|㎥|km|ｋｍ|㎞|cm|ｃｍ|㎝|mm|ｍｍ|㎜|kg|ｋｇ|㎏|mg|ｍｇ|㎎|mL|ml|ｍＬ|ｍｌ|㎖|ℓ|m|ｍ|g|ｇ)(?![A-Za-zＡ-Ｚａ-ｚ0-9０-９_])/gi,
+    /(?<![A-Za-zＡ-Ｚａ-ｚ])([0-9０-９]+(?:[.,．][0-9０-９]+)?)\s*(km\/h|ｋｍ／ｈ|m\/s|ｍ／ｓ|kcal|ｋｃａｌ|GHz|MHz|kHz|Hz|km²|cm²|m²|m³|㎢|㎠|㎡|㎥|km|ｋｍ|㎞|cm|ｃｍ|㎝|mm|ｍｍ|㎜|kg|ｋｇ|㎏|mg|ｍｇ|㎎|mL|ml|ｍＬ|ｍｌ|㎖|ℓ|m|ｍ|g|ｇ)(?![A-Za-zＡ-Ｚａ-ｚ0-9０-９_])/g,
     (full, rawNum: string, rawUnit: string) => {
       const num = toHalfWidthAsciiDigitsAndUnits(rawNum);
       const normUnit =
@@ -270,7 +270,7 @@ export function normalizeUnitsAndSymbols(text: string): string {
           ? rawUnit
           : toHalfWidthAsciiDigitsAndUnits(rawUnit);
       for (const [re, jaUnit] of UNIT_MAP) {
-        if (re.test(normUnit) && normUnit.replace(re, "") === "") {
+        if (re.test(normUnit)) {
           return `${num}${jaUnit}`;
         }
       }
@@ -348,8 +348,22 @@ export async function analyzeBatchWithMecab(
   const dicDir = options?.mecabDicDir ?? detectDefaultUnidicDir();
   const timeoutMs = options?.timeoutMs ?? 15000;
 
-  // 各要素内の改行を単一スペースへ潰して 1要素 = 1行 (1 EOS) の対応を保証する
-  const sanitizedLines = lines.map((l) => l.replace(/[\r\n]+/g, " "));
+  // 各要素内の NUL 文字と改行を除去して 1要素 = 1行 (1 EOS) の対応を保証する
+  const MAX_MECAB_LINE_BYTES = 48 * 1024;
+  const MAX_MECAB_STDOUT_BYTES = 32 * 1024 * 1024;
+  const MAX_MECAB_STDERR_BYTES = 2 * 1024 * 1024;
+  const sanitizedLines = lines.map((l) => {
+    const cleaned = l.replace(/\0/g, "").replace(/[\r\n]+/g, " ");
+    if (Buffer.byteLength(cleaned, "utf-8") <= MAX_MECAB_LINE_BYTES) {
+      return cleaned;
+    }
+    // 64KB バッファ溢れによる EOS 不一致を防ぐため安全長で切り詰める
+    let sliced = cleaned;
+    while (Buffer.byteLength(sliced, "utf-8") > MAX_MECAB_LINE_BYTES) {
+      sliced = sliced.slice(0, Math.floor(sliced.length * 0.8));
+    }
+    return sliced;
+  });
 
   const args: string[] = [];
   if (dicDir) {
@@ -374,6 +388,8 @@ export async function analyzeBatchWithMecab(
       const proc = spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"] });
       const outChunks: Buffer[] = [];
       const errChunks: Buffer[] = [];
+      let outBytes = 0;
+      let errBytes = 0;
       let settled = false;
 
       const timer = setTimeout(() => {
@@ -392,8 +408,25 @@ export async function analyzeBatchWithMecab(
         }
       });
 
-      proc.stdout.on("data", (chunk: Buffer) => outChunks.push(chunk));
-      proc.stderr.on("data", (chunk: Buffer) => errChunks.push(chunk));
+      proc.stdout.on("data", (chunk: Buffer) => {
+        outBytes += chunk.length;
+        if (outBytes > MAX_MECAB_STDOUT_BYTES) {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            proc.kill("SIGKILL");
+            reject(new Error("mecab stdout exceeded maximum size limit"));
+          }
+          return;
+        }
+        outChunks.push(chunk);
+      });
+      proc.stderr.on("data", (chunk: Buffer) => {
+        if (errBytes < MAX_MECAB_STDERR_BYTES) {
+          errBytes += chunk.length;
+          errChunks.push(chunk);
+        }
+      });
 
       proc.on("close", (code) => {
         clearTimeout(timer);
@@ -697,8 +730,16 @@ export async function convertDraftSegmentsReadings(params: {
     }
   }
 
+  const isApplicableRubySurface = (surface: string): boolean => {
+    const s = surface.trim();
+    if (!s) return false;
+    // ひらがな・カタカナのみ（傍点・強調当て字など）は除外し、漢字および英字・記号（HP, AI 等）は対象にする
+    if (hasKanji(s)) return true;
+    return /[A-Za-zＡ-Ｚａ-ｚ]/.test(s);
+  };
+
   const workRubyFiltered = params.workRubies.filter(
-    (r) => hasKanji(r.surface) && !customBySurface.has(r.surface),
+    (r) => isApplicableRubySurface(r.surface) && !customBySurface.has(r.surface),
   );
   const knownRubySurfaces = new Set<string>(params.workRubies.map((r) => r.surface));
 
@@ -750,7 +791,7 @@ export async function convertDraftSegmentsReadings(params: {
 
     // 2. セグメント直属のインラインルビ（その場に振られたルビなので短語でも許可）
     const activeInlineRubies = draft.inlineRubies.filter(
-      (r) => hasKanji(r.surface) && !customBySurface.has(r.surface),
+      (r) => isApplicableRubySurface(r.surface) && !customBySurface.has(r.surface),
     );
     collectDictionarySpans({
       text: normText,

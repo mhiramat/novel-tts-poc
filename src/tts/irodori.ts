@@ -125,7 +125,6 @@ export class IrodoriClient {
   private queue: Promise<unknown> = Promise.resolve();
   private worker: ActiveWorker | null = null;
   private startingWorker: ActiveWorker | null = null;
-  private disposed = false;
   private knownVoices = new Map<string, RegisteredVoice>();
   private nextRequestId = 1;
 
@@ -289,17 +288,13 @@ export class IrodoriClient {
   }
 
   /**
-   * 常駐 worker のプロセスを終了する
+   * 常駐 worker のプロセスを終了する（次回合成時に必要に応じて再起動される）
    */
   dispose(): void {
-    this.disposed = true;
-    this.stopWorker("IrodoriClient が破棄されました");
+    this.stopWorker("IrodoriClient worker が停止されました");
   }
 
   private async ensureWorkerReady(requiredVoices: RegisteredVoice[]): Promise<ActiveWorker> {
-    if (this.disposed) {
-      throw new Error("IrodoriClient は既に終了しています。");
-    }
     if (this.worker && !this.worker.exited) {
       const allLoaded = requiredVoices.every(
         (v) => this.worker?.loadedVoices.get(v.name) === v.signature,
@@ -446,9 +441,9 @@ export class IrodoriClient {
         if (!settled) {
           if (msg.type === "ready") {
             clearReadyTimer();
-            if (this.disposed || active.exited) {
-              this.terminateWorkerInstance(active, "IrodoriClient が終了されました");
-              failStartup(new Error("IrodoriClient は既に終了しています。"));
+            if (active.exited) {
+              this.terminateWorkerInstance(active, "IrodoriClient worker が停止されました");
+              failStartup(new Error("irodori-cpu worker の起動が中断されました。"));
               return;
             }
             if (typeof msg.model?.sample_rate === "number" && msg.model.sample_rate > 0) {

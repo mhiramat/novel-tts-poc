@@ -72,6 +72,7 @@ export interface PrepareWorkflowParams extends PreprocessModelOptions {
   libraryCastMode?: CastLibraryLinkMode;
   signal?: AbortSignal;
   onProgress?: ProgressReporter;
+  onWorkResolved?: (ctx: { workKey: string; episodeId: string }) => void;
 }
 
 export function resolveDefaultAnnotationMode(override?: AnnotationMode): AnnotationMode {
@@ -97,6 +98,15 @@ export interface PrepareWorkflowResult {
     cast?: string;
     script?: string;
   };
+}
+
+const SAFE_SPEAKER_ID_RE = /^[a-z0-9_-]{1,64}$/;
+const SAFE_VARIANT_ID_RE = /^[a-z0-9_-]{1,64}$/;
+
+function assertSafeSpeakerId(value: string, label = "speakerId"): void {
+  if (!SAFE_SPEAKER_ID_RE.test(value)) {
+    throw new Error(`Invalid ${label}: "${value}"`);
+  }
 }
 
 function throwIfAborted(signal?: AbortSignal): void {
@@ -207,29 +217,50 @@ export class NovelPreprocessPipeline {
       throw new EpisodeFetchBusyError(existing.status);
     }
 
-    const work = await this.deps.store.loadWork(params.workKey);
-    const plugin = this.deps.plugins.get(work.sourceId);
-    if (!plugin?.fetchMoreEpisodes || !plugin.canFetchMore?.(work)) {
-      throw new Error(
-        `作品 "${work.title}" のソース (${work.sourceId}) は続きの追加取得に対応していません。`,
-      );
-    }
-
     const now = new Date().toISOString();
     const controller = new AbortController();
     const status: EpisodeFetchStatus = {
-      workKey: work.workKey,
+      workKey: params.workKey,
       running: true,
       phase: "fetching",
       completed: 0,
       total: params.count && params.count > 0 ? params.count : 1,
       addedCount: 0,
-      totalEpisodes: work.episodes.length,
-      totalRemoteEpisodes: work.totalRemoteEpisodes,
-      message: "作品の目次を確認しています...",
+      totalEpisodes: 0,
+      message: "作品情報を確認しています...",
       startedAt: now,
       updatedAt: now,
     };
+
+    // await loadWork の前に同期的に予約エントリを登録して TOCTOU 二重実行を防ぐ
+    const placeholder = {
+      controller,
+      status,
+      promise: Promise.resolve() as unknown as Promise<FetchMoreEpisodesResult>,
+    };
+    this.activeEpisodeFetches.set(params.workKey, placeholder);
+
+    let work: NormalizedWork;
+    let plugin: ReturnType<PluginRegistry["get"]>;
+    try {
+      work = await this.deps.store.loadWork(params.workKey);
+      plugin = this.deps.plugins.get(work.sourceId);
+      if (!plugin?.fetchMoreEpisodes || !plugin.canFetchMore?.(work)) {
+        throw new Error(
+          `作品 "${work.title}" のソース (${work.sourceId}) は続きの追加取得に対応していません。`,
+        );
+      }
+    } catch (err) {
+      if (this.activeEpisodeFetches.get(params.workKey) === placeholder) {
+        this.activeEpisodeFetches.delete(params.workKey);
+      }
+      throw err;
+    }
+
+    status.workKey = work.workKey;
+    status.totalEpisodes = work.episodes.length;
+    status.totalRemoteEpisodes = work.totalRemoteEpisodes;
+    status.message = "作品の目次を確認しています...";
 
     const emitStatus = () => {
       status.updatedAt = new Date().toISOString();
@@ -240,8 +271,10 @@ export class NovelPreprocessPipeline {
     };
 
     const promise = (async (): Promise<FetchMoreEpisodesResult> => {
+      // 同期例外時にも activeEpisodeFetches.set 完了後に finally が走るよう非同期化
+      await Promise.resolve();
       try {
-        const res = await plugin.fetchMoreEpisodes!({
+        const res = await plugin!.fetchMoreEpisodes!({
           work,
           count: params.count,
           signal: controller.signal,
@@ -286,11 +319,14 @@ export class NovelPreprocessPipeline {
         emitStatus();
         throw err;
       } finally {
-        this.activeEpisodeFetches.delete(work.workKey);
+        if (this.activeEpisodeFetches.get(work.workKey) === placeholder) {
+          this.activeEpisodeFetches.delete(work.workKey);
+        }
       }
     })();
 
-    this.activeEpisodeFetches.set(work.workKey, { controller, status, promise });
+    placeholder.promise = promise;
+    this.activeEpisodeFetches.set(work.workKey, placeholder);
     emitStatus();
 
     return { status: { ...status }, promise };
@@ -415,6 +451,7 @@ export class NovelPreprocessPipeline {
           if (next !== seg.ttsText) {
             seg.ttsText = next;
             seg.audioUrl = undefined;
+            seg.synthesizedSig = undefined;
           }
         }
       } else {
@@ -492,7 +529,13 @@ export class NovelPreprocessPipeline {
         const libEntry = await this.deps.store.getCastLibraryEntry(
           sp.matchedLibraryCastId,
         );
-        if (libEntry) {
+        const libVoiceExists = libEntry
+          ? await fs
+              .access(libEntry.voiceFile)
+              .then(() => true)
+              .catch(() => false)
+          : false;
+        if (libEntry && libVoiceExists) {
           params.onProgress?.({
             phase: "cast",
             message: `キャストライブラリ適用 (${i + 1}/${params.designed.length}): ${sp.name} ← ${libEntry.name} (${linkMode === "link" ? "リンク" : "コピー"})`,
@@ -594,6 +637,10 @@ export class NovelPreprocessPipeline {
     onProgress?: ProgressReporter;
   }): Promise<SpeakerProfile> {
     throwIfAborted(params.signal);
+    assertSafeSpeakerId(params.speakerId, "speakerId");
+    if (!SAFE_VARIANT_ID_RE.test(params.variantId)) {
+      throw new Error(`Invalid variantId: "${params.variantId}"`);
+    }
     const speakers = await this.deps.store.loadSpeakers(params.workKey);
     const base = speakers.find((s) => s.id === params.speakerId);
     if (!base) {
@@ -608,7 +655,7 @@ export class NovelPreprocessPipeline {
     let sampleText: string | undefined;
     let libraryCastId: string | undefined;
     let libraryLinkMode: CastLibraryLinkMode | undefined;
-    const voiceCaption = params.voiceCaption?.trim() || undefined;
+    let voiceCaption = params.voiceCaption?.trim() || undefined;
 
     if (params.kind === "evolution" && voiceCaption) {
       await this.deps.llm.unloadModel();
@@ -659,6 +706,7 @@ export class NovelPreprocessPipeline {
         total: 1,
       });
     } else if (params.kind === "evolution") {
+      voiceCaption = prev?.voiceCaption;
       voiceFile = prev?.voiceFile;
       sampleAudioUrl = prev?.sampleAudioUrl;
       voiceSeed = prev?.voiceSeed;
@@ -752,6 +800,8 @@ export class NovelPreprocessPipeline {
       sampleWavPath,
       voiceGgufPath,
     });
+    // 旧サンプルが .opus で残っている場合は孤児ファイルを掃除
+    await fs.rm(path.join(voiceDir, `${current.id}_sample.opus`), { force: true }).catch(() => {});
 
     const updated: SpeakerProfile = {
       ...current,
@@ -1607,12 +1657,19 @@ export class NovelPreprocessPipeline {
     return path.join(this.getCandidatesRootDir(workKey), batchId);
   }
 
-  private async pruneOldCandidateBatches(workKey: string, keep = 5): Promise<void> {
+  private async pruneOldCandidateBatches(
+    workKey: string,
+    keep = 5,
+    excludeBatchId?: string,
+  ): Promise<void> {
     const root = this.getCandidatesRootDir(workKey);
     try {
       const entries = await fs.readdir(root, { withFileTypes: true });
-      const dirs = entries.filter((e) => e.isDirectory()).map((e) => e.name);
-      if (dirs.length <= keep) return;
+      const dirs = entries
+        .filter((e) => e.isDirectory() && e.name !== excludeBatchId)
+        .map((e) => e.name);
+      const maxOld = excludeBatchId ? Math.max(0, keep - 1) : keep;
+      if (dirs.length <= maxOld) return;
       const stats = await Promise.all(
         dirs.map(async (name) => {
           const p = path.join(root, name);
@@ -1621,7 +1678,7 @@ export class NovelPreprocessPipeline {
         }),
       );
       stats.sort((a, b) => b.mtimeMs - a.mtimeMs);
-      for (const old of stats.slice(keep)) {
+      for (const old of stats.slice(maxOld)) {
         await fs.rm(old.p, { recursive: true, force: true }).catch(() => {});
       }
     } catch {
@@ -1692,9 +1749,16 @@ export class NovelPreprocessPipeline {
       }
     }
 
+    if (params.speakerId && params.workKey !== "_cast_library") {
+      assertSafeSpeakerId(params.speakerId.trim().toLowerCase(), "speakerId");
+    }
+    if (params.variantId && !SAFE_VARIANT_ID_RE.test(params.variantId.trim())) {
+      throw new Error(`Invalid variantId: "${params.variantId}"`);
+    }
+
     const batchDir = this.getCandidateBatchDir(params.workKey, batchId);
     await fs.mkdir(batchDir, { recursive: true });
-    await this.pruneOldCandidateBatches(params.workKey, 6);
+    await this.pruneOldCandidateBatches(params.workKey, 6, batchId);
 
     const batch: VoiceCandidateBatch = {
       batchId,
@@ -1797,8 +1861,18 @@ export class NovelPreprocessPipeline {
     const voiceDir = this.deps.store.getVoiceDir(params.workKey);
     await fs.mkdir(voiceDir, { recursive: true });
 
-    let speakerId = (params.speakerId ?? batch.speakerId ?? "").trim().toLowerCase();
+    let speakerId = (
+      params.speakerId ?? (params.createNew ? "" : batch.speakerId) ?? ""
+    )
+      .trim()
+      .toLowerCase();
     const targetVariantId = (params.variantId ?? batch.variantId ?? "").trim() || undefined;
+    if (speakerId) {
+      assertSafeSpeakerId(speakerId, "speakerId");
+    }
+    if (targetVariantId && !SAFE_VARIANT_ID_RE.test(targetVariantId)) {
+      throw new Error(`Invalid variantId: "${targetVariantId}"`);
+    }
     const existing = speakerId ? speakers.find((s) => s.id === speakerId) : undefined;
 
     if (params.createNew) {
@@ -1811,6 +1885,7 @@ export class NovelPreprocessPipeline {
       } else if (usedIds.has(speakerId)) {
         throw new Error(`speakerId "${speakerId}" は既に登録されています。`);
       }
+      assertSafeSpeakerId(speakerId, "speakerId");
       if (!params.name?.trim() || !params.attributes?.trim()) {
         throw new Error("新規話者として採用する場合は表示名と人物属性が必要です。");
       }
@@ -1985,30 +2060,51 @@ export class NovelPreprocessPipeline {
         instructions: resolved.instructions,
         outputWavPath: wavPath,
       });
+      throwIfAborted(params.signal);
 
       const savedExt = await finalizeSegmentAudioAsOpus({ wavPath, opusPath });
-      seg.audioUrl = `/media/${params.workKey}/episodes/${params.episodeId}/${baseName}.${savedExt}`;
-      seg.synthesizedSig = resolved.synthesizedSig;
-      await this.deps.store.saveScript(params.workKey, params.episodeId, segments, false);
-      this.deps.store.emitEvent({
-        type: "segment_ready",
-        workKey: params.workKey,
-        episodeId: params.episodeId,
-        segmentId: seg.id,
-        audioUrl: seg.audioUrl,
-      });
+      const audioUrl = `/media/${params.workKey}/episodes/${params.episodeId}/${baseName}.${savedExt}`;
+
+      // 合成中に別リクエストで編集された他セグメントを上書き消失させないよう最新 script.json へマージ保存
+      const latestSegments = await this.deps.store
+        .loadScript(params.workKey, params.episodeId)
+        .catch(() => segments);
+      const latestSeg = latestSegments.find((s) => s.id === seg.id);
+      if (
+        latestSeg &&
+        latestSeg.ttsText === seg.ttsText &&
+        latestSeg.speakerId === seg.speakerId &&
+        latestSeg.variantId === seg.variantId
+      ) {
+        latestSeg.audioUrl = audioUrl;
+        latestSeg.synthesizedSig = resolved.synthesizedSig;
+        await this.deps.store.saveScript(params.workKey, params.episodeId, latestSegments, false);
+        seg.audioUrl = audioUrl;
+        seg.synthesizedSig = resolved.synthesizedSig;
+        this.deps.store.emitEvent({
+          type: "segment_ready",
+          workKey: params.workKey,
+          episodeId: params.episodeId,
+          segmentId: seg.id,
+          audioUrl,
+        });
+      }
       generated++;
     }
 
-    const readyCount = segments.filter((s) => Boolean(s.audioUrl)).length;
+    throwIfAborted(params.signal);
+    const finalSegments = await this.deps.store
+      .loadScript(params.workKey, params.episodeId)
+      .catch(() => segments);
+    const readyCount = finalSegments.filter((s) => Boolean(s.audioUrl)).length;
     params.onProgress?.({
       phase: "synthesize",
-      message: `音声合成完了 (${generated} 件生成 / 計 ${readyCount}/${segments.length} 再生可)`,
+      message: `音声合成完了 (${generated} 件生成 / 計 ${readyCount}/${finalSegments.length} 再生可)`,
       completed: targets.length,
       total: targets.length,
     });
 
-    return { generated, readyCount, totalSegments: segments.length };
+    return { generated, readyCount, totalSegments: finalSegments.length };
   }
 
   /**
@@ -2043,6 +2139,7 @@ export class NovelPreprocessPipeline {
     if (!episode) {
       throw new Error(`Episode "${episodeId}" not found in work "${work.workKey}"`);
     }
+    params.onWorkResolved?.({ workKey: work.workKey, episodeId });
 
     const castModel = params.castModel ?? params.model;
     const scriptModel = params.scriptModel ?? params.model;
@@ -2051,6 +2148,7 @@ export class NovelPreprocessPipeline {
     let existingSpeakers = await this.deps.store.loadSpeakers(work.workKey);
     let designedNewSpeakers: DesignedSpeaker[] = [];
     let designedNewVariants: DesignedVariant[] = [];
+    let pendingScriptSegments: ScriptSegment[] | null = null;
 
     const needsLlmCast =
       step === "cast" ||
@@ -2230,6 +2328,7 @@ export class NovelPreprocessPipeline {
                 if (next !== seg.ttsText) {
                   seg.ttsText = next;
                   seg.audioUrl = undefined;
+                  seg.synthesizedSig = undefined;
                 }
               }
             } else {
@@ -2243,7 +2342,7 @@ export class NovelPreprocessPipeline {
             }
           }
 
-          await this.deps.store.saveScript(work.workKey, episodeId, finalSegments);
+          pendingScriptSegments = finalSegments;
         }
       } finally {
         // LLM フェーズ終了後は必ず RAM を解放してから TTS へ渡す
@@ -2285,6 +2384,11 @@ export class NovelPreprocessPipeline {
         });
       }
       existingSpeakers = await this.deps.store.loadSpeakers(work.workKey);
+    }
+
+    // 新規話者・発展形バリアントの登録完了後に script.json を保存（未登録 speakerId 参照の不整合を防止）
+    if (pendingScriptSegments) {
+      await this.deps.store.saveScript(work.workKey, episodeId, pendingScriptSegments);
     }
 
     let generatedAudioCount = 0;

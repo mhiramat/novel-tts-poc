@@ -15,8 +15,8 @@ export interface SplitOptions {
   hardMaxChars?: number;
 }
 
-// 青空文庫・ローカルテキストプラグインが出力するインラインルビ: 漢字語(ひらがな/カタカナ)
-const INLINE_RUBY_RE = /([\u4E00-\u9FFF々ヶヵ]+)\(([ぁ-んァ-ヶー・]+)\)/g;
+// 青空文庫・ローカルテキストプラグインが出力するインラインルビ: 漢字語/英字語(ひらがな/カタカナ)
+const INLINE_RUBY_RE = /([\u3400-\u4DBF\u4E00-\u9FFF々〆ヶヵ]+)\(([ぁ-んァ-ヶー・]+)\)/g;
 
 const OPEN_TO_CLOSE: Record<string, string> = {
   "「": "」",
@@ -61,6 +61,12 @@ export function stripOuterDialogueQuotes(text: string): string {
   ) {
     return trimmed.slice(1, -1).trim();
   }
+  if (trimmed.startsWith("「") || trimmed.startsWith("『")) {
+    return trimmed.slice(1).trim();
+  }
+  if (trimmed.endsWith("」") || trimmed.endsWith("』")) {
+    return trimmed.slice(0, -1).trim();
+  }
   return trimmed;
 }
 
@@ -72,13 +78,15 @@ interface RawPiece {
 
 /**
  * 1段落を地の文と会話文（「…」「『…』」）へ決定論的に分解する。
- * 原文の文字を1文字も欠落させない。
+ * 原文の文字を1文字も欠落させず、複数段落に跨ぐ会話状態も引き継げる。
  */
-function splitParagraphIntoPieces(line: string): RawPiece[] {
+function splitParagraphIntoPieces(
+  line: string,
+  state: { quoteStack: string[] },
+): RawPiece[] {
   const pieces: RawPiece[] = [];
   let buf = "";
-  let inQuote = false;
-  let quoteStack: string[] = [];
+  let inQuote = state.quoteStack.length > 0;
 
   const flush = (type: "narration" | "dialogue") => {
     const trimmed = buf.trim();
@@ -96,7 +104,7 @@ function splitParagraphIntoPieces(line: string): RawPiece[] {
       if (ch === "「" || ch === "『") {
         flush("narration");
         inQuote = true;
-        quoteStack = [OPEN_TO_CLOSE[ch]];
+        state.quoteStack = [OPEN_TO_CLOSE[ch]];
         buf += ch;
       } else {
         buf += ch;
@@ -104,12 +112,15 @@ function splitParagraphIntoPieces(line: string): RawPiece[] {
     } else {
       buf += ch;
       if (ch === "「" || ch === "『") {
-        quoteStack.push(OPEN_TO_CLOSE[ch]);
-      } else if (quoteStack.length > 0 && ch === quoteStack[quoteStack.length - 1]) {
-        quoteStack.pop();
-        if (quoteStack.length === 0) {
-          flush("dialogue");
-          inQuote = false;
+        state.quoteStack.push(OPEN_TO_CLOSE[ch]);
+      } else if (ch === "」" || ch === "』") {
+        const matchIdx = state.quoteStack.lastIndexOf(ch);
+        if (matchIdx >= 0) {
+          state.quoteStack.length = matchIdx;
+          if (state.quoteStack.length === 0) {
+            flush("dialogue");
+            inQuote = false;
+          }
         }
       }
     }
@@ -148,15 +159,16 @@ function splitSentences(text: string): string[] {
  * 1文が hardMaxChars を超える場合に、読点や空白を優先して自然な位置で分割する。
  */
 function splitLongSentence(sentence: string, hardMaxChars: number): string[] {
-  if (sentence.length <= hardMaxChars) return [sentence];
+  const safeMax = Math.max(10, Math.trunc(hardMaxChars));
+  if (sentence.length <= safeMax) return [sentence];
 
   const chunks: string[] = [];
   let rest = sentence;
-  while (rest.length > hardMaxChars) {
-    const window = rest.slice(0, hardMaxChars);
+  while (rest.length > safeMax) {
+    const window = rest.slice(0, safeMax);
     let cut = -1;
     // なるべく後半の読点・中黒・空白で切る
-    const minCut = Math.floor(hardMaxChars * 0.4);
+    const minCut = Math.floor(safeMax * 0.4);
     for (let i = window.length - 1; i >= minCut; i--) {
       if (/[、，,・\s]/.test(window[i])) {
         cut = i + 1;
@@ -164,7 +176,14 @@ function splitLongSentence(sentence: string, hardMaxChars: number): string[] {
       }
     }
     if (cut < 0) {
-      cut = hardMaxChars;
+      cut = safeMax;
+    }
+    // UTF-16 上位サロゲート中央での分断を防止
+    if (cut > 1 && cut < rest.length) {
+      const code = rest.charCodeAt(cut - 1);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        cut--;
+      }
     }
     chunks.push(rest.slice(0, cut).trim());
     rest = rest.slice(cut).trim();
@@ -222,20 +241,24 @@ export function splitEpisodeIntoDraftSegments(
   plainText: string,
   options?: SplitOptions,
 ): DraftSegment[] {
-  const targetMinChars = options?.targetMinChars ?? 45;
-  const targetMaxChars = options?.targetMaxChars ?? 140;
-  const hardMaxChars = options?.hardMaxChars ?? 180;
+  const hardMaxChars = Math.max(10, Math.trunc(options?.hardMaxChars ?? 180));
+  const targetMaxChars = Math.max(10, Math.min(hardMaxChars, Math.trunc(options?.targetMaxChars ?? 140)));
+  const targetMinChars = Math.max(1, Math.min(targetMaxChars, Math.trunc(options?.targetMinChars ?? 45)));
 
-  const paragraphs = plainText
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-
+  const rawLines = plainText.split(/\r?\n/);
   const drafts: DraftSegment[] = [];
   let nextId = 1;
+  const quoteState = { quoteStack: [] as string[] };
 
-  for (const para of paragraphs) {
-    const pieces = splitParagraphIntoPieces(para);
+  for (const rawLine of rawLines) {
+    const para = rawLine.trim();
+    if (!para) {
+      // 空行で未閉じ会話状態をリセット（段落誤結合を防止）
+      quoteState.quoteStack = [];
+      continue;
+    }
+
+    const pieces = splitParagraphIntoPieces(para, quoteState);
     for (let pIdx = 0; pIdx < pieces.length; pIdx++) {
       const piece = pieces[pIdx];
       const isLastPieceOfPara = pIdx === pieces.length - 1;
@@ -243,18 +266,27 @@ export function splitEpisodeIntoDraftSegments(
       if (piece.type === "dialogue") {
         // 会話文は原則1発話=1セグメント。極端に長い場合のみ内部を分割する
         const inner = stripOuterDialogueQuotes(piece.text);
+        if (!inner) continue;
         if (piece.text.length <= hardMaxChars) {
           drafts.push({
             id: nextId++,
             type: "dialogue",
             displayText: piece.text,
-            baseTtsText: inner || piece.text,
+            baseTtsText: inner,
             inlineRubies: piece.rubies,
             isParagraphEnd: isLastPieceOfPara,
           });
         } else {
-          const openQ = piece.text.startsWith("『") ? "『" : "「";
-          const closeQ = openQ === "『" ? "』" : "」";
+          const openQ = piece.text.startsWith("『")
+            ? "『"
+            : piece.text.startsWith("「")
+              ? "「"
+              : "";
+          const closeQ = piece.text.endsWith("』")
+            ? "』"
+            : piece.text.endsWith("」")
+              ? "」"
+              : "";
           const parts = packSentences(inner, targetMinChars, targetMaxChars, hardMaxChars);
           parts.forEach((part, idx) => {
             const prefix = idx === 0 ? openQ : "";
