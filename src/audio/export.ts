@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import zlib from "node:zlib";
 import type { JobPhase } from "../types.js";
 import type { WorkStore } from "../store.js";
+import { applyId3v23TagToMp3, type Id3ChapterInput } from "./id3.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -367,7 +368,7 @@ async function transcodeWithGstreamer(params: {
   ];
 
   if (format === "mp3") {
-    args.push("lamemp3enc", "target=quality", "quality=4", "!", "id3v2mux");
+    args.push("lamemp3enc", "target=quality", "quality=4");
   } else if (format === "opus") {
     args.push("opusenc", "bitrate=64000", "!", "oggmux");
   } else if (format === "ogg") {
@@ -527,13 +528,24 @@ export async function exportEpisodeAudio(params: {
     try {
       await fs.writeFile(tmpWavPath, wavBuf);
       const ep = work.episodes.find((e) => e.episodeId === episodeId);
+      const epTitle = ep ? ep.title : episodeId;
       await transcodeWithGstreamer({
         inputWavPath: tmpWavPath,
         outputPath: finalPath,
         format,
-        title: ep ? `${work.title} - ${ep.title}` : work.title,
+        title: `${work.title} - ${epTitle}`,
         artist: work.author,
       });
+      if (format === "mp3") {
+        const rawMp3 = await fs.readFile(finalPath);
+        const tagged = applyId3v23TagToMp3(rawMp3, {
+          title: epTitle,
+          artist: work.author,
+          album: work.title,
+          genre: "Audiobook",
+        });
+        await fs.writeFile(finalPath, tagged);
+      }
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
@@ -582,6 +594,159 @@ export interface ExportEpisodesAudioResult {
   totalDurationSec: number;
 }
 
+interface CollectedEpisodeAudio {
+  episodeId: string;
+  title: string;
+  baseFmt: {
+    audioFormat: number;
+    numChannels: number;
+    sampleRate: number;
+    bitsPerSample: number;
+    blockAlign: number;
+  };
+  pcmChunks: Buffer[];
+  totalPcmBytes: number;
+  durationMs: number;
+  missingSegmentIds: number[];
+  segments: Array<{
+    id: number;
+    type: "narration" | "dialogue";
+    speakerName: string;
+    displayText: string;
+    startMs: number;
+    endMs: number;
+  }>;
+}
+
+async function collectEpisodeAudioWithTimings(params: {
+  store: WorkStore;
+  workKey: string;
+  episodeId: string;
+  episodeTitle: string;
+  speakerNameMap: Map<string, string>;
+}): Promise<CollectedEpisodeAudio | null> {
+  const { store, workKey, episodeId, episodeTitle, speakerNameMap } = params;
+  let segments;
+  try {
+    segments = await store.loadScript(workKey, episodeId);
+  } catch {
+    return null;
+  }
+
+  const sorted = [...segments].sort((a, b) => a.id - b.id);
+  if (sorted.length === 0) return null;
+
+  const epDir = store.getEpisodeDir(workKey, episodeId);
+  const pcmChunks: Buffer[] = [];
+  const missingSegmentIds: number[] = [];
+  const timedSegments: CollectedEpisodeAudio["segments"] = [];
+  let baseFmt: CollectedEpisodeAudio["baseFmt"] | null = null;
+  let cursorBytes = 0;
+
+  for (let i = 0; i < sorted.length; i++) {
+    const seg = sorted[i];
+    const baseName = `seg_${String(seg.id).padStart(4, "0")}`;
+    const opusPath = path.join(epDir, `${baseName}.opus`);
+    const wavPath = path.join(epDir, `${baseName}.wav`);
+    let buf: Buffer | null = null;
+    try {
+      buf = await decodeAudioFileToWavBuffer(opusPath);
+    } catch {
+      try {
+        buf = await fs.readFile(wavPath);
+      } catch {
+        missingSegmentIds.push(seg.id);
+        continue;
+      }
+    }
+
+    const parsed = parseWavBuffer(buf);
+    if (!baseFmt) {
+      baseFmt = {
+        audioFormat: parsed.audioFormat,
+        numChannels: parsed.numChannels,
+        sampleRate: parsed.sampleRate,
+        bitsPerSample: parsed.bitsPerSample,
+        blockAlign: parsed.blockAlign,
+      };
+    } else if (
+      parsed.sampleRate !== baseFmt.sampleRate ||
+      parsed.numChannels !== baseFmt.numChannels ||
+      parsed.bitsPerSample !== baseFmt.bitsPerSample
+    ) {
+      throw new Error(
+        `WAV format mismatch at ${episodeId} segment ${seg.id}: expected ${baseFmt.sampleRate}Hz/${baseFmt.numChannels}ch/${baseFmt.bitsPerSample}bit, got ${parsed.sampleRate}Hz/${parsed.numChannels}ch/${parsed.bitsPerSample}bit`,
+      );
+    }
+
+    const bytesPerSec = baseFmt.sampleRate * baseFmt.blockAlign;
+    const startMs = Math.round((cursorBytes / bytesPerSec) * 1000);
+    pcmChunks.push(parsed.pcmData);
+    cursorBytes += parsed.pcmData.length;
+    const endMs = Math.round((cursorBytes / bytesPerSec) * 1000);
+
+    timedSegments.push({
+      id: seg.id,
+      type: seg.type,
+      speakerName: speakerNameMap.get(seg.speakerId) ?? seg.speakerId,
+      displayText: seg.displayText,
+      startMs,
+      endMs,
+    });
+
+    const pauseMs = Math.max(0, Math.min(5000, seg.pauseAfterMs ?? 300));
+    if (pauseMs > 0 && i < sorted.length - 1) {
+      const silenceFrames = Math.round((baseFmt.sampleRate * pauseMs) / 1000);
+      const silenceBytes = silenceFrames * baseFmt.blockAlign;
+      if (silenceBytes > 0) {
+        pcmChunks.push(Buffer.alloc(silenceBytes));
+        cursorBytes += silenceBytes;
+      }
+    }
+  }
+
+  if (!baseFmt || timedSegments.length === 0) return null;
+  const bytesPerSec = baseFmt.sampleRate * baseFmt.blockAlign;
+  const durationMs = Math.round((cursorBytes / bytesPerSec) * 1000);
+
+  return {
+    episodeId,
+    title: episodeTitle,
+    baseFmt,
+    pcmChunks,
+    totalPcmBytes: cursorBytes,
+    durationMs,
+    missingSegmentIds,
+    segments: timedSegments,
+  };
+}
+
+async function encodeWavToFormatBuffer(params: {
+  wavBuf: Buffer;
+  format: AudioExportFormat;
+  id3Tag?: Parameters<typeof applyId3v23TagToMp3>[1];
+}): Promise<Buffer> {
+  if (params.format === "wav") return params.wavBuf;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "novel-tts-enc-"));
+  const inWav = path.join(tmpDir, "in.wav");
+  const outPath = path.join(tmpDir, `out.${params.format}`);
+  try {
+    await fs.writeFile(inWav, params.wavBuf);
+    await transcodeWithGstreamer({
+      inputWavPath: inWav,
+      outputPath: outPath,
+      format: params.format,
+    });
+    let outBuf: Buffer = await fs.readFile(outPath);
+    if (params.format === "mp3" && params.id3Tag) {
+      outBuf = applyId3v23TagToMp3(outBuf, params.id3Tag);
+    }
+    return outBuf;
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 export async function exportEpisodesAudio(params: {
   store: WorkStore;
   workKey: string;
@@ -592,8 +757,8 @@ export async function exportEpisodesAudio(params: {
   playerBaseUrl?: string;
 }): Promise<ExportEpisodesAudioResult> {
   const { store, workKey, playerBaseUrl } = params;
-  const format: AudioExportFormat = params.format ?? "mp3";
   const mode: MultiEpisodeExportMode = params.mode === "zip" ? "zip" : "merged";
+  const format: AudioExportFormat = params.format ?? "mp3";
   const episodePauseMs = Math.max(
     0,
     Math.min(10000, Math.trunc(params.episodePauseMs ?? 1500)),
@@ -613,6 +778,8 @@ export async function exportEpisodesAudio(params: {
   }
 
   const work = await store.loadWork(workKey);
+  const speakers = await store.loadSpeakers(workKey);
+  const speakerNameMap = new Map(speakers.map((s) => [s.id, s.name]));
   const workEpOrder = work.episodes.map((e) => e.episodeId);
   const workEpMap = new Map(work.episodes.map((e) => [e.episodeId, e]));
   for (const epId of uniqueEpisodeIds) {
@@ -638,35 +805,98 @@ export async function exportEpisodesAudio(params: {
     return `${first}_to_${last}_${includedIds.length}eps_${hash}`;
   };
 
-  // --- ZIPモード: エピソードごとに個別音声ファイルへ連結し、まとめて ZIP 出力 ---
+  // 全選択エピソードの PCM と厳密セグメントタイムスタンプを収集
+  const collected: CollectedEpisodeAudio[] = [];
+  const skippedEpisodeIds: string[] = [];
+  const missingSegmentsByEpisode: Record<string, number[]> = {};
+
+  for (const epId of uniqueEpisodeIds) {
+    const epMeta = workEpMap.get(epId);
+    const epData = await collectEpisodeAudioWithTimings({
+      store,
+      workKey,
+      episodeId: epId,
+      episodeTitle: epMeta?.title || epId,
+      speakerNameMap,
+    });
+    if (!epData) {
+      skippedEpisodeIds.push(epId);
+      continue;
+    }
+    if (epData.missingSegmentIds.length > 0) {
+      missingSegmentsByEpisode[epId] = epData.missingSegmentIds;
+    }
+    collected.push(epData);
+  }
+
+  if (collected.length === 0) {
+    throw new Error(
+      `選択されたエピソード (${uniqueEpisodeIds.join(", ")}) に生成済み音声ファイルが見つかりません。先に音声合成を実行してください。`,
+    );
+  }
+
+  const includedEpisodeIds = collected.map((c) => c.episodeId);
+  const totalSegmentCount = collected.reduce((acc, c) => acc + c.segments.length, 0);
+  const rangeTag = computeRangeTag(includedEpisodeIds);
+  const exportDir = path.join(store.getWorkDir(workKey), "exports");
+  await fs.mkdir(exportDir, { recursive: true });
+
+  const finalizeResult = async (opts: {
+    fileName: string;
+    finalPath: string;
+    mimeType: string;
+    fileCount: number;
+    totalDurationSec: number;
+  }): Promise<ExportEpisodesAudioResult> => {
+    store.invalidateStorageCache();
+    const stat = await fs.stat(opts.finalPath);
+    const relativePath = path.relative(store.dataRoot, opts.finalPath).split(path.sep).join("/");
+    const mediaPath = `/media/${relativePath}`;
+    const downloadPath = `/api/works/${encodeURIComponent(workKey)}/exports/${encodeURIComponent(opts.fileName)}?download=1`;
+    return {
+      workKey,
+      mode,
+      episodeIds: uniqueEpisodeIds,
+      includedEpisodeIds,
+      skippedEpisodeIds,
+      format,
+      mimeType: opts.mimeType,
+      fileName: opts.fileName,
+      filePath: opts.finalPath,
+      relativePath,
+      mediaUrl: playerBaseUrl ? `${playerBaseUrl}${mediaPath}` : mediaPath,
+      downloadUrl: playerBaseUrl ? `${playerBaseUrl}${downloadPath}` : downloadPath,
+      bytes: stat.size,
+      fileCount: opts.fileCount,
+      segmentCount: totalSegmentCount,
+      missingSegmentsByEpisode,
+      totalDurationSec: Number(opts.totalDurationSec.toFixed(2)),
+    };
+  };
+
+  // --- 1. エピソード別 ZIP モード (MP3時はトラック番号・話タイトルID3自動付与) ---
   if (mode === "zip") {
-    const includedEpisodeIds: string[] = [];
-    const skippedEpisodeIds: string[] = [];
-    const missingSegmentsByEpisode: Record<string, number[]> = {};
     const zipEntries: Array<{ name: string; data: Buffer; compress?: boolean }> = [];
     const usedZipNames = new Set<string>();
-    let totalSegmentCount = 0;
-    let totalDurationSec = 0;
+    let totalDurationMs = 0;
 
-    for (const epId of uniqueEpisodeIds) {
-      let exportedEp: ExportEpisodeAudioResult;
-      try {
-        exportedEp = await exportEpisodeAudio({
-          store,
-          workKey,
-          episodeId: epId,
-          format,
-        });
-      } catch {
-        skippedEpisodeIds.push(epId);
-        continue;
-      }
-
-      const data = await fs.readFile(exportedEp.filePath);
-      const epMeta = workEpMap.get(epId);
-      const cleanTitle = epMeta?.title ? sanitizeZipEntryTitle(epMeta.title) : "";
+    for (let i = 0; i < collected.length; i++) {
+      const ep = collected[i];
+      const wavBuf = buildWavBuffer({ ...ep.baseFmt, pcmChunks: ep.pcmChunks });
+      const audioBuf = await encodeWavToFormatBuffer({
+        wavBuf,
+        format,
+        id3Tag: {
+          title: ep.title,
+          artist: work.author,
+          album: work.title,
+          genre: "Audiobook",
+          track: `${i + 1}/${collected.length}`,
+        },
+      });
+      const cleanTitle = sanitizeZipEntryTitle(ep.title);
       const baseEntryName =
-        cleanTitle && cleanTitle !== epId ? `${epId}_${cleanTitle}` : epId;
+        cleanTitle && cleanTitle !== ep.episodeId ? `${ep.episodeId}_${cleanTitle}` : ep.episodeId;
       let entryFileName = `${baseEntryName}.${format}`;
       let dup = 2;
       while (usedZipNames.has(entryFileName)) {
@@ -676,228 +906,87 @@ export async function exportEpisodesAudio(params: {
 
       zipEntries.push({
         name: entryFileName,
-        data,
+        data: audioBuf,
         compress: format === "wav",
       });
-      includedEpisodeIds.push(epId);
-      totalSegmentCount += exportedEp.segmentCount;
-      totalDurationSec += exportedEp.totalDurationSec;
-      if (exportedEp.missingSegmentIds.length > 0) {
-        missingSegmentsByEpisode[epId] = exportedEp.missingSegmentIds;
-      }
+      totalDurationMs += ep.durationMs;
     }
 
-    if (includedEpisodeIds.length === 0) {
-      throw new Error(
-        `選択されたエピソード (${uniqueEpisodeIds.join(", ")}) に生成済み音声ファイルが見つかりません。先に音声合成を実行してください。`,
-      );
-    }
-
-    const rangeTag = computeRangeTag(includedEpisodeIds);
-    const exportDir = path.join(store.getWorkDir(workKey), "exports");
-    await fs.mkdir(exportDir, { recursive: true });
     const fileName = `${workKey}_${rangeTag}_${format}.zip`;
     const finalPath = path.join(exportDir, fileName);
-    const zipBuf = buildZipBuffer(zipEntries);
-    await fs.writeFile(finalPath, zipBuf);
-
-    store.invalidateStorageCache();
-    const stat = await fs.stat(finalPath);
-    const relativePath = path.relative(store.dataRoot, finalPath).split(path.sep).join("/");
-    const mediaPath = `/media/${relativePath}`;
-    const downloadPath = `/api/works/${encodeURIComponent(workKey)}/exports/${encodeURIComponent(fileName)}?download=1`;
-
-    return {
-      workKey,
-      mode: "zip",
-      episodeIds: uniqueEpisodeIds,
-      includedEpisodeIds,
-      skippedEpisodeIds,
-      format,
-      mimeType: "application/zip",
+    await fs.writeFile(finalPath, buildZipBuffer(zipEntries));
+    return finalizeResult({
       fileName,
-      filePath: finalPath,
-      relativePath,
-      mediaUrl: playerBaseUrl ? `${playerBaseUrl}${mediaPath}` : mediaPath,
-      downloadUrl: playerBaseUrl ? `${playerBaseUrl}${downloadPath}` : downloadPath,
-      bytes: stat.size,
-      fileCount: includedEpisodeIds.length,
-      segmentCount: totalSegmentCount,
-      missingSegmentsByEpisode,
-      totalDurationSec: Number(totalDurationSec.toFixed(2)),
-    };
+      finalPath,
+      mimeType: "application/zip",
+      fileCount: collected.length,
+      totalDurationSec: totalDurationMs / 1000,
+    });
   }
 
-  // --- 単一連結モード (merged): 全選択エピソードを1本の音声ファイルへ連結 ---
-  const pcmChunks: Buffer[] = [];
-  let baseFmt: {
-    audioFormat: number;
-    numChannels: number;
-    sampleRate: number;
-    bitsPerSample: number;
-    blockAlign: number;
-  } | null = null;
+  // --- 2. 単一連結モード (merged): MP3選択時は ID3v2.3 CHAP/CTOC チャプターを自動埋め込み ---
+  const baseFmt = collected[0].baseFmt;
+  const bytesPerSec = baseFmt.sampleRate * baseFmt.blockAlign;
+  const allPcmChunks: Buffer[] = [];
+  const chapters: Id3ChapterInput[] = [];
+  let cursorBytes = 0;
 
-  const includedEpisodeIds: string[] = [];
-  const skippedEpisodeIds: string[] = [];
-  const missingSegmentsByEpisode: Record<string, number[]> = {};
-  let totalSegmentCount = 0;
-
-  for (const epId of uniqueEpisodeIds) {
-    let segments;
-    try {
-      segments = await store.loadScript(workKey, epId);
-    } catch {
-      skippedEpisodeIds.push(epId);
-      continue;
+  for (let i = 0; i < collected.length; i++) {
+    const ep = collected[i];
+    if (
+      ep.baseFmt.sampleRate !== baseFmt.sampleRate ||
+      ep.baseFmt.numChannels !== baseFmt.numChannels ||
+      ep.baseFmt.bitsPerSample !== baseFmt.bitsPerSample
+    ) {
+      throw new Error(`WAV format mismatch at episode ${ep.episodeId}`);
     }
 
-    const sorted = [...segments].sort((a, b) => a.id - b.id);
-    if (sorted.length === 0) {
-      skippedEpisodeIds.push(epId);
-      continue;
-    }
-
-    const epDir = store.getEpisodeDir(workKey, epId);
-    const epChunks: Buffer[] = [];
-    const missingIds: number[] = [];
-    let epIncluded = 0;
-
-    for (let i = 0; i < sorted.length; i++) {
-      const seg = sorted[i];
-      const baseName = `seg_${String(seg.id).padStart(4, "0")}`;
-      const opusPath = path.join(epDir, `${baseName}.opus`);
-      const wavPath = path.join(epDir, `${baseName}.wav`);
-      let buf: Buffer | null = null;
-      try {
-        buf = await decodeAudioFileToWavBuffer(opusPath);
-      } catch {
-        try {
-          buf = await fs.readFile(wavPath);
-        } catch {
-          missingIds.push(seg.id);
-          continue;
-        }
-      }
-
-      const parsed = parseWavBuffer(buf);
-      if (!baseFmt) {
-        baseFmt = {
-          audioFormat: parsed.audioFormat,
-          numChannels: parsed.numChannels,
-          sampleRate: parsed.sampleRate,
-          bitsPerSample: parsed.bitsPerSample,
-          blockAlign: parsed.blockAlign,
-        };
-      } else if (
-        parsed.sampleRate !== baseFmt.sampleRate ||
-        parsed.numChannels !== baseFmt.numChannels ||
-        parsed.bitsPerSample !== baseFmt.bitsPerSample
-      ) {
-        throw new Error(
-          `WAV format mismatch at ${epId} segment ${seg.id}: expected ${baseFmt.sampleRate}Hz/${baseFmt.numChannels}ch/${baseFmt.bitsPerSample}bit, got ${parsed.sampleRate}Hz/${parsed.numChannels}ch/${parsed.bitsPerSample}bit`,
-        );
-      }
-
-      epChunks.push(parsed.pcmData);
-      epIncluded++;
-
-      const pauseMs = Math.max(0, Math.min(5000, seg.pauseAfterMs ?? 300));
-      if (pauseMs > 0 && i < sorted.length - 1) {
-        const silenceFrames = Math.round((baseFmt.sampleRate * pauseMs) / 1000);
-        const silenceBytes = silenceFrames * baseFmt.blockAlign;
-        if (silenceBytes > 0) {
-          epChunks.push(Buffer.alloc(silenceBytes));
-        }
-      }
-    }
-
-    if (missingIds.length > 0) {
-      missingSegmentsByEpisode[epId] = missingIds;
-    }
-
-    if (epIncluded === 0) {
-      skippedEpisodeIds.push(epId);
-      continue;
-    }
-
-    // 前のエピソードとの間に話間ポーズを挿入
-    if (includedEpisodeIds.length > 0 && episodePauseMs > 0 && baseFmt) {
+    if (i > 0 && episodePauseMs > 0) {
       const silenceFrames = Math.round((baseFmt.sampleRate * episodePauseMs) / 1000);
       const silenceBytes = silenceFrames * baseFmt.blockAlign;
       if (silenceBytes > 0) {
-        pcmChunks.push(Buffer.alloc(silenceBytes));
+        allPcmChunks.push(Buffer.alloc(silenceBytes));
+        cursorBytes += silenceBytes;
       }
     }
 
-    pcmChunks.push(...epChunks);
-    includedEpisodeIds.push(epId);
-    totalSegmentCount += epIncluded;
+    const startTimeMs = Math.round((cursorBytes / bytesPerSec) * 1000);
+    allPcmChunks.push(...ep.pcmChunks);
+    cursorBytes += ep.totalPcmBytes;
+    const endTimeMs = Math.round((cursorBytes / bytesPerSec) * 1000);
+
+    chapters.push({
+      id: `ch_${String(i + 1).padStart(3, "0")}`,
+      title: ep.title,
+      startTimeMs,
+      endTimeMs,
+    });
   }
 
-  if (!baseFmt || totalSegmentCount === 0 || includedEpisodeIds.length === 0) {
-    throw new Error(
-      `選択されたエピソード (${uniqueEpisodeIds.join(", ")}) に生成済み音声ファイルが見つかりません。先に音声合成を実行してください。`,
-    );
-  }
-
-  const totalPcmBytes = pcmChunks.reduce((acc, c) => acc + c.length, 0);
-  const totalDurationSec = Number(
-    (totalPcmBytes / (baseFmt.sampleRate * baseFmt.blockAlign)).toFixed(2),
-  );
-
-  const rangeTag = computeRangeTag(includedEpisodeIds);
-  const exportDir = path.join(store.getWorkDir(workKey), "exports");
-  await fs.mkdir(exportDir, { recursive: true });
-
+  const totalDurationSec = cursorBytes / bytesPerSec;
   const fileName = `${workKey}_${rangeTag}.${format}`;
   const finalPath = path.join(exportDir, fileName);
-  const wavBuf = buildWavBuffer({ ...baseFmt, pcmChunks });
-
-  if (format === "wav") {
-    await fs.writeFile(finalPath, wavBuf);
-  } else {
-    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "novel-tts-multiexp-"));
-    const tmpWavPath = path.join(tmpDir, `${rangeTag}.wav`);
-    try {
-      await fs.writeFile(tmpWavPath, wavBuf);
-      await transcodeWithGstreamer({
-        inputWavPath: tmpWavPath,
-        outputPath: finalPath,
-        format,
-        title: `${work.title} (${rangeTag})`,
-        artist: work.author,
-      });
-    } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
-    }
-  }
-
-  store.invalidateStorageCache();
-  const stat = await fs.stat(finalPath);
-  const relativePath = path.relative(store.dataRoot, finalPath).split(path.sep).join("/");
-  const mediaPath = `/media/${relativePath}`;
-  const downloadPath = `/api/works/${encodeURIComponent(workKey)}/exports/${encodeURIComponent(fileName)}?download=1`;
-
-  return {
-    workKey,
-    mode: "merged",
-    episodeIds: uniqueEpisodeIds,
-    includedEpisodeIds,
-    skippedEpisodeIds,
+  const wavBuf = buildWavBuffer({ ...baseFmt, pcmChunks: allPcmChunks });
+  const outBuf = await encodeWavToFormatBuffer({
+    wavBuf,
     format,
-    mimeType: mimeTypeForAudioExt(format),
+    id3Tag: {
+      title: collected.length === 1 ? collected[0].title : `${work.title} (${rangeTag})`,
+      artist: work.author,
+      album: work.title,
+      genre: "Audiobook",
+      chapters: chapters.length > 0 ? chapters : undefined,
+    },
+  });
+  await fs.writeFile(finalPath, outBuf);
+
+  return finalizeResult({
     fileName,
-    filePath: finalPath,
-    relativePath,
-    mediaUrl: playerBaseUrl ? `${playerBaseUrl}${mediaPath}` : mediaPath,
-    downloadUrl: playerBaseUrl ? `${playerBaseUrl}${downloadPath}` : downloadPath,
-    bytes: stat.size,
+    finalPath,
+    mimeType: mimeTypeForAudioExt(format),
     fileCount: 1,
-    segmentCount: totalSegmentCount,
-    missingSegmentsByEpisode,
     totalDurationSec,
-  };
+  });
 }
 
 export interface CompressDataResult {

@@ -1284,18 +1284,19 @@
 
         <div class="cast-lib-apply-box" style="gap:6px;">
           <div class="cast-lib-apply-title">
-            <span>複数話選択時の出力方式</span>
+            <span>出力形式</span>
           </div>
-          <div class="row" style="gap:14px;">
-            <label style="font-size:12px; display:inline-flex; align-items:center; gap:5px; cursor:pointer;">
+          <div style="display:flex; flex-direction:column; gap:5px;">
+            <label style="font-size:12px; display:inline-flex; align-items:center; gap:6px; cursor:pointer;">
               <input id="multiExportModeMerged" type="radio" name="multiExportMode" value="merged" checked />
-              <span>1つの音声ファイルに連結</span>
+              <span><strong>1つの音声ファイルに連結</strong>（MP3選択時はチャプター付きオーディオブック）</span>
             </label>
-            <label style="font-size:12px; display:inline-flex; align-items:center; gap:5px; cursor:pointer;">
+            <label style="font-size:12px; display:inline-flex; align-items:center; gap:6px; cursor:pointer;">
               <input id="multiExportModeZip" type="radio" name="multiExportMode" value="zip" />
-              <span>エピソードごとに連結してZIP（複数ファイル）</span>
+              <span><strong>エピソードごとに連結してZIP</strong>（複数ファイル・MP3はトラック番号付き）</span>
             </label>
           </div>
+          <div id="multiExportModeHint" style="font-size:11px; color:var(--muted);"></div>
         </div>
       </div>
       <div class="modal-footer">
@@ -1609,6 +1610,7 @@
       multiExportEpisodeList: document.getElementById("multiExportEpisodeList"),
       multiExportModeMerged: document.getElementById("multiExportModeMerged"),
       multiExportModeZip: document.getElementById("multiExportModeZip"),
+      multiExportModeHint: document.getElementById("multiExportModeHint"),
       multiExportPauseWrap: document.getElementById("multiExportPauseWrap"),
       multiExportSummary: document.getElementById("multiExportSummary"),
       multiExportPauseSelect: document.getElementById("multiExportPauseSelect"),
@@ -4543,6 +4545,7 @@
     });
     els.multiExportFormatSelect.addEventListener("change", () => {
       writeStorage(PREF_STORAGE_KEYS.exportFormat, els.multiExportFormatSelect.value);
+      syncMultiExportModeUi();
     });
     const saveLlmModelPrefs = () => {
       writeStorage(PREF_STORAGE_KEYS.llmModel, els.modelInput.value.trim());
@@ -5264,12 +5267,19 @@
 
     function syncMultiExportModeUi() {
       const mode = getSelectedMultiExportMode();
+      const fmt = els.multiExportFormatSelect?.value || "mp3";
       const readyEpCount = (state.episodes || []).filter(
         (e) => state.multiExportSelectedIds.has(e.episodeId) && Number(e.readySegments ?? 0) > 0,
       ).length;
       const effectiveZip = mode === "zip" && readyEpCount > 1;
       if (els.multiExportPauseWrap) {
         els.multiExportPauseWrap.style.display = mode === "zip" ? "none" : "inline-flex";
+      }
+      if (els.multiExportModeHint) {
+        els.multiExportModeHint.textContent =
+          mode === "merged" && fmt === "mp3"
+            ? "※ MP3 出力には各エピソードの開始・終了チャプター (ID3v2.3 CHAP/CTOC) と作品・作者メタデータが自動付与されます。"
+            : "";
       }
       if (!els.runMultiExportBtn.dataset.busy) {
         els.runMultiExportBtn.textContent = effectiveZip
