@@ -8,6 +8,10 @@ import zlib from "node:zlib";
 import type { JobPhase } from "../types.js";
 import type { WorkStore } from "../store.js";
 import { applyId3v23TagToMp3, type Id3ChapterInput } from "./id3.js";
+import {
+  buildStandaloneHtmlPlayer,
+  type StandalonePlayerEpisode,
+} from "./html_player.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -35,13 +39,15 @@ export function mimeTypeForAudioExt(ext: string): string {
       return "audio/flac";
     case "zip":
       return "application/zip";
+    case "html":
+      return "text/html; charset=utf-8";
     case "wav":
     default:
       return "audio/wav";
   }
 }
 
-export type MultiEpisodeExportMode = "merged" | "zip";
+export type MultiEpisodeExportMode = "merged" | "zip" | "html_single" | "html_zip";
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -757,7 +763,12 @@ export async function exportEpisodesAudio(params: {
   playerBaseUrl?: string;
 }): Promise<ExportEpisodesAudioResult> {
   const { store, workKey, playerBaseUrl } = params;
-  const mode: MultiEpisodeExportMode = params.mode === "zip" ? "zip" : "merged";
+  const mode: MultiEpisodeExportMode =
+    params.mode === "zip" ||
+    params.mode === "html_single" ||
+    params.mode === "html_zip"
+      ? params.mode
+      : "merged";
   const format: AudioExportFormat = params.format ?? "mp3";
   const episodePauseMs = Math.max(
     0,
@@ -924,7 +935,95 @@ export async function exportEpisodesAudio(params: {
     });
   }
 
-  // --- 2. 単一連結モード (merged): MP3選択時は ID3v2.3 CHAP/CTOC チャプターを自動埋め込み ---
+  // --- 2. 独立式 HTML プレイヤー（単一 .html / HTML＋音声フォルダ ZIP） ---
+  if (mode === "html_single" || mode === "html_zip") {
+    const audioMime = mimeTypeForAudioExt(format);
+    const playerEpisodes: StandalonePlayerEpisode[] = [];
+    const zipEntries: Array<{ name: string; data: Buffer; compress?: boolean }> = [];
+    let totalDurationMs = 0;
+
+    for (let i = 0; i < collected.length; i++) {
+      const ep = collected[i];
+      const wavBuf = buildWavBuffer({ ...ep.baseFmt, pcmChunks: ep.pcmChunks });
+      const audioBuf = await encodeWavToFormatBuffer({
+        wavBuf,
+        format,
+        id3Tag: {
+          title: ep.title,
+          artist: work.author,
+          album: work.title,
+          genre: "Audiobook",
+          track: `${i + 1}/${collected.length}`,
+        },
+      });
+      totalDurationMs += ep.durationMs;
+
+      if (mode === "html_single") {
+        playerEpisodes.push({
+          episodeId: ep.episodeId,
+          title: ep.title,
+          durationSec: Number((ep.durationMs / 1000).toFixed(2)),
+          mimeType: audioMime,
+          audioSrc: `data:${audioMime};base64,${audioBuf.toString("base64")}`,
+          segments: ep.segments,
+        });
+      } else {
+        const relAudio = `audio/${ep.episodeId}.${format}`;
+        zipEntries.push({
+          name: relAudio,
+          data: audioBuf,
+          compress: format === "wav",
+        });
+        playerEpisodes.push({
+          episodeId: ep.episodeId,
+          title: ep.title,
+          durationSec: Number((ep.durationMs / 1000).toFixed(2)),
+          mimeType: audioMime,
+          audioSrc: relAudio,
+          segments: ep.segments,
+        });
+      }
+    }
+
+    const htmlStr = buildStandaloneHtmlPlayer({
+      workKey,
+      title: work.title,
+      author: work.author,
+      generatedAt: new Date().toISOString(),
+      episodes: playerEpisodes,
+    });
+
+    if (mode === "html_single") {
+      const fileName = `${workKey}_${rangeTag}_player.html`;
+      const finalPath = path.join(exportDir, fileName);
+      await fs.writeFile(finalPath, htmlStr, "utf-8");
+      return finalizeResult({
+        fileName,
+        finalPath,
+        mimeType: "text/html; charset=utf-8",
+        fileCount: 1,
+        totalDurationSec: totalDurationMs / 1000,
+      });
+    }
+
+    zipEntries.unshift({
+      name: "index.html",
+      data: Buffer.from(htmlStr, "utf-8"),
+      compress: true,
+    });
+    const fileName = `${workKey}_${rangeTag}_player_${format}.zip`;
+    const finalPath = path.join(exportDir, fileName);
+    await fs.writeFile(finalPath, buildZipBuffer(zipEntries));
+    return finalizeResult({
+      fileName,
+      finalPath,
+      mimeType: "application/zip",
+      fileCount: collected.length + 1,
+      totalDurationSec: totalDurationMs / 1000,
+    });
+  }
+
+  // --- 3. 単一連結モード (merged): MP3選択時は ID3v2.3 CHAP/CTOC チャプターを自動埋め込み ---
   const baseFmt = collected[0].baseFmt;
   const bytesPerSec = baseFmt.sampleRate * baseFmt.blockAlign;
   const allPcmChunks: Buffer[] = [];

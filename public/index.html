@@ -1295,6 +1295,14 @@
               <input id="multiExportModeZip" type="radio" name="multiExportMode" value="zip" />
               <span><strong>エピソードごとに連結してZIP</strong>（複数ファイル・MP3はトラック番号付き）</span>
             </label>
+            <label style="font-size:12px; display:inline-flex; align-items:center; gap:6px; cursor:pointer;">
+              <input id="multiExportModeHtmlSingle" type="radio" name="multiExportMode" value="html_single" />
+              <span><strong>独立式HTMLプレイヤー（単一 .html）</strong>（オフライン完結・本文同期ハイライト・スマホ向け）</span>
+            </label>
+            <label style="font-size:12px; display:inline-flex; align-items:center; gap:6px; cursor:pointer;">
+              <input id="multiExportModeHtmlZip" type="radio" name="multiExportMode" value="html_zip" />
+              <span><strong>独立式HTMLプレイヤー（HTML＋音声フォルダ ZIP）</strong>（長編・PC解凍向け）</span>
+            </label>
           </div>
           <div id="multiExportModeHint" style="font-size:11px; color:var(--muted);"></div>
         </div>
@@ -1424,9 +1432,15 @@
       }
 
       const savedExportMode = readStorage(PREF_STORAGE_KEYS.exportMode);
-      if (savedExportMode === "zip" && els.multiExportModeZip) {
-        els.multiExportModeZip.checked = true;
-      } else if (els.multiExportModeMerged) {
+      const modeRadios = document.querySelectorAll('input[name="multiExportMode"]');
+      let matchedMode = false;
+      for (const r of modeRadios) {
+        if (r.value === savedExportMode) {
+          r.checked = true;
+          matchedMode = true;
+        }
+      }
+      if (!matchedMode && els.multiExportModeMerged) {
         els.multiExportModeMerged.checked = true;
       }
 
@@ -1610,6 +1624,8 @@
       multiExportEpisodeList: document.getElementById("multiExportEpisodeList"),
       multiExportModeMerged: document.getElementById("multiExportModeMerged"),
       multiExportModeZip: document.getElementById("multiExportModeZip"),
+      multiExportModeHtmlSingle: document.getElementById("multiExportModeHtmlSingle"),
+      multiExportModeHtmlZip: document.getElementById("multiExportModeHtmlZip"),
       multiExportModeHint: document.getElementById("multiExportModeHint"),
       multiExportPauseWrap: document.getElementById("multiExportPauseWrap"),
       multiExportSummary: document.getElementById("multiExportSummary"),
@@ -5262,7 +5278,8 @@
     });
 
     function getSelectedMultiExportMode() {
-      return els.multiExportModeZip?.checked ? "zip" : "merged";
+      const checked = document.querySelector('input[name="multiExportMode"]:checked');
+      return checked ? checked.value : "merged";
     }
 
     function syncMultiExportModeUi() {
@@ -5271,20 +5288,31 @@
       const readyEpCount = (state.episodes || []).filter(
         (e) => state.multiExportSelectedIds.has(e.episodeId) && Number(e.readySegments ?? 0) > 0,
       ).length;
-      const effectiveZip = mode === "zip" && readyEpCount > 1;
+
       if (els.multiExportPauseWrap) {
-        els.multiExportPauseWrap.style.display = mode === "zip" ? "none" : "inline-flex";
+        els.multiExportPauseWrap.style.display = mode === "merged" ? "inline-flex" : "none";
       }
       if (els.multiExportModeHint) {
-        els.multiExportModeHint.textContent =
-          mode === "merged" && fmt === "mp3"
-            ? "※ MP3 出力には各エピソードの開始・終了チャプター (ID3v2.3 CHAP/CTOC) と作品・作者メタデータが自動付与されます。"
-            : "";
+        if (mode === "html_single" && (fmt === "wav" || fmt === "flac")) {
+          els.multiExportModeHint.textContent =
+            "※ 単一HTMLファイルでは WAV / FLAC は非常に大きくなるため、MP3 または Opus の選択をおすすめします。";
+        } else if (mode === "merged" && fmt === "mp3") {
+          els.multiExportModeHint.textContent =
+            "※ MP3 出力には各エピソードの開始・終了チャプター (ID3v2.3 CHAP/CTOC) と作品・作者メタデータが自動付与されます。";
+        } else {
+          els.multiExportModeHint.textContent = "";
+        }
       }
       if (!els.runMultiExportBtn.dataset.busy) {
-        els.runMultiExportBtn.textContent = effectiveZip
-          ? "ZIPでダウンロード"
-          : "連結してダウンロード";
+        if (mode === "html_single") {
+          els.runMultiExportBtn.textContent = "HTMLをダウンロード";
+        } else if (mode === "html_zip") {
+          els.runMultiExportBtn.textContent = "プレイヤーZIPをダウンロード";
+        } else if (mode === "zip" && readyEpCount > 1) {
+          els.runMultiExportBtn.textContent = "ZIPでダウンロード";
+        } else {
+          els.runMultiExportBtn.textContent = "連結してダウンロード";
+        }
       }
     }
 
@@ -5415,8 +5443,9 @@
       writeStorage(PREF_STORAGE_KEYS.exportMode, getSelectedMultiExportMode());
       syncMultiExportModeUi();
     };
-    els.multiExportModeMerged.addEventListener("change", onMultiExportModeChange);
-    els.multiExportModeZip.addEventListener("change", onMultiExportModeChange);
+    document.querySelectorAll('input[name="multiExportMode"]').forEach((r) => {
+      r.addEventListener("change", onMultiExportModeChange);
+    });
     els.multiExpSelectCurrentBtn.addEventListener("click", () => {
       state.multiExportSelectedIds.clear();
       if (state.episodeId) state.multiExportSelectedIds.add(state.episodeId);
@@ -5471,13 +5500,18 @@
         (e) => state.multiExportSelectedIds.has(e.episodeId) && Number(e.readySegments ?? 0) > 0,
       ).length;
       const requestedMode = getSelectedMultiExportMode();
-      // 1話のみ選択時は ZIP に包まず単体音声ファイルとしてそのままDLする
-      const mode = requestedMode === "zip" && readyCount > 1 ? "zip" : "merged";
+      // zip(話別音声) かつ 1話のみ選択時は ZIP に包まず単体音声としてDL
+      const mode = requestedMode === "zip" && readyCount <= 1 ? "merged" : requestedMode;
       const episodePauseMs = Number(els.multiExportPauseSelect.value || "1500");
 
       els.runMultiExportBtn.dataset.busy = "1";
       els.runMultiExportBtn.disabled = true;
-      els.runMultiExportBtn.textContent = mode === "zip" ? "ZIP作成中..." : "連結・変換中...";
+      els.runMultiExportBtn.textContent =
+        mode === "html_single" || mode === "html_zip"
+          ? "HTMLプレイヤー生成中..."
+          : mode === "zip"
+            ? "ZIP作成中..."
+            : "連結・変換中...";
       try {
         const res = await apiJson(
           `/api/works/${encodeURIComponent(state.workKey)}/export`,
@@ -5495,11 +5529,15 @@
           res.skippedEpisodeIds && res.skippedEpisodeIds.length > 0
             ? `（未生成 ${res.skippedEpisodeIds.length}話スキップ）`
             : "";
-        showToast(
-          res.mode === "zip"
-            ? `${res.fileCount}話分の ${res.format.toUpperCase()} をZIP化しました (計${res.totalDurationSec}秒)${skippedNote}`
-            : `${res.includedEpisodeIds.length}話連結 ${res.format.toUpperCase()} を作成しました (${res.segmentCount}件, ${res.totalDurationSec}秒)${skippedNote}`,
-        );
+        const doneMsg =
+          res.mode === "html_single"
+            ? `独立式HTMLプレイヤーを作成しました (${res.includedEpisodeIds.length}話, 計${res.totalDurationSec}秒)${skippedNote}`
+            : res.mode === "html_zip"
+              ? `独立式HTMLプレイヤーZIPを作成しました (${res.includedEpisodeIds.length}話, 計${res.totalDurationSec}秒)${skippedNote}`
+              : res.mode === "zip"
+                ? `${res.fileCount}話分の ${res.format.toUpperCase()} をZIP化しました (計${res.totalDurationSec}秒)${skippedNote}`
+                : `${res.includedEpisodeIds.length}話連結 ${res.format.toUpperCase()} を作成しました (${res.segmentCount}件, ${res.totalDurationSec}秒)${skippedNote}`;
+        showToast(doneMsg);
         const a = document.createElement("a");
         a.href = res.downloadUrl;
         a.download = res.fileName;

@@ -319,7 +319,7 @@ const DismissSuggestionBodySchema = z.object({
 const MultiEpisodeExportBodySchema = z.object({
   episodeIds: z.array(z.string().min(1)).min(1),
   format: z.enum(["wav", "mp3", "opus", "ogg", "flac"]).default("mp3"),
-  mode: z.enum(["merged", "zip"]).default("merged"),
+  mode: z.enum(["merged", "zip", "html_single", "html_zip"]).default("merged"),
   episodePauseMs: z.number().int().min(0).max(10000).default(1500),
 });
 

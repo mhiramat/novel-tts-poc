@@ -1274,16 +1274,16 @@ export function createNovelMcpServer(deps: {
     },
   );
 
-  // 15.5.5. 複数エピソード音声の連結＆形式変換エクスポート（単一結合 / エピソード別ZIP）
+  // 15.5.5. 複数エピソード音声の連結＆形式変換エクスポート（単一結合 / エピソード別ZIP / 独立HTML）
   server.tool(
     "export_episodes_audio",
-    "複数のエピソードを選んで（episodeIds または fromEpisodeId〜toEpisodeId）1本の音声ファイルへ連結、またはエピソード別音声ファイルをZIPアーカイブとして出力する",
+    "複数のエピソードを選んで、単一音声ファイル（MP3はチャプター付きオーディオブック）、エピソード別ZIP、または独立式HTMLプレイヤー（単一/ZIP）として出力する",
     {
       workKey: z.string().min(1),
       episodeIds: z
         .array(z.string().min(1))
         .optional()
-        .describe("連結するエピソードIDの配列（例: [\"ep_001\", \"ep_002\", \"ep_003\"]）。省略時は fromEpisodeId〜toEpisodeId を使用"),
+        .describe("出力するエピソードIDの配列（例: [\"ep_001\", \"ep_002\", \"ep_003\"]）。省略時は fromEpisodeId〜toEpisodeId を使用"),
       fromEpisodeId: z
         .string()
         .min(1)
@@ -1297,11 +1297,11 @@ export function createNovelMcpServer(deps: {
       format: z
         .enum(["mp3", "opus", "wav", "ogg", "flac"])
         .default("mp3")
-        .describe("出力フォーマット (mp3 / opus / wav / ogg / flac)"),
+        .describe("音声フォーマット (mp3 / opus / wav / ogg / flac)"),
       mode: z
-        .enum(["merged", "zip"])
+        .enum(["merged", "zip", "html_single", "html_zip"])
         .default("merged")
-        .describe("出力方式: merged=1本の音声ファイルに連結 / zip=エピソードごとの音声ファイルをZIP化"),
+        .describe("出力方式: merged=1本連結(MP3はID3チャプター付) / zip=話別ZIP / html_single=単一HTMLプレイヤー / html_zip=HTML+音声ZIP"),
       episodePauseMs: z
         .number()
         .int()
