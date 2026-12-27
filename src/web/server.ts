@@ -237,8 +237,14 @@ const LinkSpeakerAliasBodySchema = z.object({
 });
 
 const GenerateVoiceCandidatesBodySchema = z.object({
-  speakerId: z.string().min(1).optional(),
-  variantId: z.string().min(1).optional(),
+  speakerId: z
+    .string()
+    .regex(/^[a-z0-9_-]{1,64}$/, "speakerIdは半角小文字英数字・ハイフン・アンダースコアのみ")
+    .optional(),
+  variantId: z
+    .string()
+    .regex(/^[a-z0-9_-]{1,64}$/, "variantIdは半角小文字英数字・ハイフン・アンダースコアのみ")
+    .optional(),
   voiceCaption: z.string().min(1),
   defaultInstructions: z.string().optional(),
   sampleText: z.string().optional(),
@@ -333,8 +339,25 @@ function errorMessageFor(err: unknown): string {
   if (err instanceof z.ZodError) {
     return err.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ");
   }
-  return err instanceof Error ? err.message : String(err);
+  const raw = err instanceof Error ? err.message : String(err);
+  // OSのファイルシステム内部フルパス露出を最小限に抑える
+  return raw.replace(/(?:\/home\/[^\s'",):]+|\/tmp\/[^\s'",):]+)/g, (m) => path.basename(m));
 }
+
+function sanitizeDownloadFileName(raw: string, fallback = "download"): string {
+  const clean = path
+    .basename(raw || fallback)
+    .replace(/[\x00-\x1f\x7f"\\;:/]+/g, "_")
+    .trim();
+  return clean || fallback;
+}
+
+const ALLOWED_MEDIA_EXTS = new Set([".wav", ".opus", ".ogg", ".mp3", ".flac"]);
+const MAX_PDF_UPLOAD_BYTES = 50 * 1024 * 1024;
+const MAX_TEXT_UPLOAD_BYTES = 20 * 1024 * 1024;
+const MAX_UPLOAD_BODY_BYTES = 55 * 1024 * 1024;
+const LOGIN_RATE_WINDOW_MS = 60_000;
+const LOGIN_RATE_MAX_ATTEMPTS = 10;
 
 const AUTH_COOKIE_NAME = "novel_tts_token";
 
@@ -443,6 +466,49 @@ export function createWebApp(deps: {
   const { store, publicDir, llm, pipeline, jobs } = deps;
   const authToken = deps.authToken?.trim() || undefined;
   const app = new Hono();
+  const loginFailures = new Map<string, number[]>();
+
+  // 共通セキュリティヘッダ + CSRF / Origin 検証ミドルウェア
+  app.use("*", async (c, next) => {
+    const method = c.req.method.toUpperCase();
+    const isMutating = method === "POST" || method === "PUT" || method === "PATCH" || method === "DELETE";
+
+    if (isMutating) {
+      const origin = c.req.header("origin")?.trim();
+      const host = c.req.header("host")?.trim();
+      if (origin && host) {
+        try {
+          const originHost = new URL(origin).host.toLowerCase();
+          if (originHost !== host.toLowerCase()) {
+            return c.json({ error: "Cross-origin request blocked" }, 403);
+          }
+        } catch {
+          return c.json({ error: "Invalid Origin header" }, 403);
+        }
+      }
+
+      const fetchSite = c.req.header("sec-fetch-site")?.trim().toLowerCase();
+      if (fetchSite === "cross-site") {
+        return c.json({ error: "Cross-site request blocked" }, 403);
+      }
+
+      // マルチパートアップロード以外の JSON API で CORS 単純リクエスト (text/plain 等) による CSRF を拒否
+      const reqPath = c.req.path;
+      const isMultipartUpload =
+        reqPath === "/api/works/upload-file" || reqPath === "/api/works/upload-pdf";
+      if (!isMultipartUpload && (method === "POST" || method === "PUT" || method === "PATCH")) {
+        const ct = c.req.header("content-type")?.trim().toLowerCase();
+        if (ct && !ct.startsWith("application/json")) {
+          return c.json({ error: "Content-Type must be application/json" }, 415);
+        }
+      }
+    }
+
+    await next();
+    c.res.headers.set("X-Content-Type-Options", "nosniff");
+    c.res.headers.set("X-Frame-Options", "DENY");
+    c.res.headers.set("Referrer-Policy", "same-origin");
+  });
 
   const extractRequestToken = (c: {
     req: {
@@ -475,16 +541,35 @@ export function createWebApp(deps: {
     return c.json({ authEnabled: true, authenticated });
   });
 
-  // トークンログインAPI（検証OKで HttpOnly Cookie を発行）
+  // トークンログインAPI（検証OKで HttpOnly Cookie を発行・ブルートフォース対策レート制限付き）
   app.post("/api/auth/login", async (c) => {
     if (!authToken) {
       return c.json({ authEnabled: false, authenticated: true });
     }
+    const clientKey =
+      c.req.header("x-real-ip")?.trim() ||
+      c.req.header("x-forwarded-for")?.split(",")[0]?.trim() ||
+      "local";
+    const now = Date.now();
+    const recent = (loginFailures.get(clientKey) ?? []).filter(
+      (t) => now - t < LOGIN_RATE_WINDOW_MS,
+    );
+    if (recent.length >= LOGIN_RATE_MAX_ATTEMPTS) {
+      loginFailures.set(clientKey, recent);
+      return c.json(
+        { error: "試行回数が上限に達しました。1分ほど待ってから再試行してください。" },
+        429,
+      );
+    }
+
     const body = (await c.req.json().catch(() => ({}))) as { token?: unknown };
     const candidate = typeof body.token === "string" ? body.token.trim() : "";
     if (!candidate || !timingSafeTokenEquals(candidate, authToken)) {
+      recent.push(now);
+      loginFailures.set(clientKey, recent);
       return c.json({ error: "トークンが正しくありません。" }, 401);
     }
+    loginFailures.delete(clientKey);
     c.header("Set-Cookie", buildAuthCookieHeader(authToken));
     return c.json({ authEnabled: true, authenticated: true });
   });
@@ -684,14 +769,31 @@ export function createWebApp(deps: {
     return c.json({ works });
   });
 
-  // 作品取得API（青空文庫/カクヨム/なろうURL またはローカルファイルパス）
+  // 作品取得API（青空文庫/カクヨム/なろうURL。ローカルパス直接指定は既定禁止しファイルアップロードAPIを推奨）
   app.post("/api/works/fetch", async (c) => {
     if (!pipeline) {
       return c.json({ error: "Preprocess pipeline is not configured" }, 503);
     }
     try {
       const body = FetchWorkBodySchema.parse(await c.req.json());
-      const work = await pipeline.fetchWork(body.input.trim(), body.sourceId);
+      const trimmedInput = body.input.trim();
+      const allowLocalPath =
+        process.env.PLAYER_ALLOW_LOCAL_FILE_PATH === "1" ||
+        process.env.PLAYER_ALLOW_LOCAL_FILE_PATH === "true";
+      const isLocalRequest =
+        !/^https?:\/\//i.test(trimmedInput) ||
+        body.sourceId === "local_file" ||
+        body.sourceId === "narou_pdf";
+      if (isLocalRequest && !allowLocalPath) {
+        return c.json(
+          {
+            error:
+              "セキュリティ保護のため、Web API からのローカルファイルパス直接読み込みは無効です。ファイル選択・ドラッグ＆ドロップ（アップロード）をご利用ください。",
+          },
+          403,
+        );
+      }
+      const work = await pipeline.fetchWork(trimmedInput, body.sourceId);
       return c.json({
         workKey: work.workKey,
         sourceId: work.sourceId,
@@ -709,10 +811,13 @@ export function createWebApp(deps: {
   });
 
   // ローカル小説ファイルアップロード取り込みAPI（Markdown .md/.markdown / テキスト .txt / なろう縦書きPDF .pdf）
-  const MAX_TEXT_UPLOAD_BYTES = 20 * 1024 * 1024;
   app.post("/api/works/upload-file", async (c) => {
     if (!pipeline) {
       return c.json({ error: "Preprocess pipeline is not configured" }, 503);
+    }
+    const contentLength = Number(c.req.header("content-length") ?? "0");
+    if (Number.isFinite(contentLength) && contentLength > MAX_UPLOAD_BODY_BYTES) {
+      return c.json({ error: "リクエストサイズが上限（55MB）を超えています。" }, 413);
     }
     let tmpDir: string | null = null;
     try {
@@ -766,11 +871,12 @@ export function createWebApp(deps: {
           return c.json({ error: "テキスト/Markdownファイルサイズが上限（20MB）を超えています。" }, 400);
         }
         const rawText = await uploaded.text();
+        const contentHash = crypto.createHash("sha1").update(rawText, "utf-8").digest("hex").slice(0, 8);
         const work = parseMarkdownNovel(rawText, {
           fileName: originalName,
           sourceUrl: `uploaded:${originalName}`,
           sourceId: "local_file",
-          hashSeed: `uploaded:${originalName}`,
+          hashSeed: `uploaded:${originalName}:${contentHash}`,
         });
         await store.saveWork(work);
         return c.json({
@@ -800,10 +906,13 @@ export function createWebApp(deps: {
   });
 
   // 縦書きPDFアップロード取り込みAPI（OS一時領域で解析し、完了・エラー問わず即座に自動削除）
-  const MAX_PDF_UPLOAD_BYTES = 50 * 1024 * 1024;
   app.post("/api/works/upload-pdf", async (c) => {
     if (!pipeline) {
       return c.json({ error: "Preprocess pipeline is not configured" }, 503);
+    }
+    const contentLength = Number(c.req.header("content-length") ?? "0");
+    if (Number.isFinite(contentLength) && contentLength > MAX_UPLOAD_BODY_BYTES) {
+      return c.json({ error: "リクエストサイズが上限（55MB）を超えています。" }, 413);
     }
     let tmpDir: string | null = null;
     try {
@@ -1483,6 +1592,8 @@ export function createWebApp(deps: {
             episodeId: body.episodeId,
             initialPhase: "synthesize",
             initialMessage: `${targetLabel} へキャストライブラリ適用に伴い発言フレーズを再合成中...`,
+            label: `話者再合成: ${targetLabel}`,
+            allowQueue: true,
           },
           ({ signal, report }) =>
             pipeline.resynthesizeAffectedByVoiceFile({
@@ -1654,6 +1765,8 @@ export function createWebApp(deps: {
             episodeId: body.episodeId,
             initialPhase: "synthesize",
             initialMessage: `${targetLabel} の声質変更に伴い発言フレーズを再合成中...`,
+            label: `声変更再合成: ${targetLabel}`,
+            allowQueue: true,
           },
           ({ signal, report }) =>
             pipeline.resynthesizeAffectedByVoiceFile({
@@ -1942,10 +2055,11 @@ export function createWebApp(deps: {
             .filter(Boolean)
         : undefined;
       const bundle = await store.exportCastLibraryBundle(castIds);
-      const fileName =
-        castIds && castIds.length === 1
-          ? `${castIds[0]}.cast.json`
+      const rawFileName =
+        bundle.entries.length === 1
+          ? `${bundle.entries[0].id}.cast.json`
           : `cast-library-${new Date().toISOString().slice(0, 10)}.cast.json`;
+      const fileName = sanitizeDownloadFileName(rawFileName, "cast-library.cast.json");
       return new Response(JSON.stringify(bundle, null, 2), {
         status: 200,
         headers: {
@@ -2246,8 +2360,14 @@ export function createWebApp(deps: {
     }
     const fromIdRaw = c.req.query("fromId");
     const toIdRaw = c.req.query("toId");
-    const fromId = fromIdRaw ? Number(fromIdRaw) : undefined;
-    const toId = toIdRaw ? Number(toIdRaw) : undefined;
+    const fromId = fromIdRaw !== undefined && fromIdRaw !== "" ? Number(fromIdRaw) : undefined;
+    const toId = toIdRaw !== undefined && toIdRaw !== "" ? Number(toIdRaw) : undefined;
+    if (fromId !== undefined && (!Number.isInteger(fromId) || fromId <= 0)) {
+      return c.json({ error: "fromId は1以上の整数を指定してください。" }, 400);
+    }
+    if (toId !== undefined && (!Number.isInteger(toId) || toId <= 0)) {
+      return c.json({ error: "toId は1以上の整数を指定してください。" }, 400);
+    }
     const download = c.req.query("download") === "1" || c.req.query("download") === "true";
 
     try {
@@ -2256,17 +2376,18 @@ export function createWebApp(deps: {
         workKey,
         episodeId: epId,
         format: formatRaw as AudioExportFormat,
-        fromId: Number.isFinite(fromId) ? fromId : undefined,
-        toId: Number.isFinite(toId) ? toId : undefined,
+        fromId,
+        toId,
       });
 
       if (download) {
         const buf = await fs.readFile(exported.filePath);
+        const safeName = sanitizeDownloadFileName(exported.fileName, `export.${formatRaw}`);
         return new Response(buf, {
           status: 200,
           headers: {
             "Content-Type": exported.mimeType,
-            "Content-Disposition": `attachment; filename="${exported.fileName}"`,
+            "Content-Disposition": `attachment; filename="${safeName}"`,
             "Cache-Control": "no-store",
           },
         });
@@ -2311,11 +2432,12 @@ export function createWebApp(deps: {
       }
       const buf = await fs.readFile(absPath);
       const mime = mimeTypeForAudioExt(path.extname(fileName));
+      const safeName = sanitizeDownloadFileName(fileName, "export.bin");
       return new Response(buf, {
         status: 200,
         headers: {
           "Content-Type": mime,
-          "Content-Disposition": `attachment; filename="${fileName}"`,
+          "Content-Disposition": `attachment; filename="${safeName}"`,
           "Cache-Control": "no-store",
         },
       });
@@ -2324,24 +2446,49 @@ export function createWebApp(deps: {
     }
   });
 
-  // 生成済み音声ファイル配信（WAV / MP3 / Opus / Ogg / FLAC、キャッシュ無効化で再生成を即時反映）
+  // 生成済み音声ファイル配信（音声拡張子のみ許可・シンボリックリンク検証・非メディアファイル漏洩防止）
   app.get("/media/*", async (c) => {
-    const relPath = decodeURIComponent(c.req.path.replace(/^\/media\//, ""));
+    let relPath: string;
+    try {
+      relPath = decodeURIComponent(c.req.path.replace(/^\/media\//, ""));
+    } catch {
+      return c.text("Bad Request", 400);
+    }
+    if (!relPath || relPath.includes("\0")) {
+      return c.text("Bad Request", 400);
+    }
+
+    const ext = path.extname(relPath).toLowerCase();
+    if (!ALLOWED_MEDIA_EXTS.has(ext)) {
+      return c.text("Forbidden", 403);
+    }
+
     const dataRootAbs = path.resolve(store.dataRoot);
     const absPath = path.resolve(dataRootAbs, relPath);
-
     if (!absPath.startsWith(dataRootAbs + path.sep)) {
       return c.text("Forbidden", 403);
     }
 
     try {
-      const buf = await fs.readFile(absPath);
-      const mime = mimeTypeForAudioExt(path.extname(absPath));
+      const [realRoot, realTarget] = await Promise.all([
+        fs.realpath(dataRootAbs),
+        fs.realpath(absPath),
+      ]);
+      if (!realTarget.startsWith(realRoot + path.sep)) {
+        return c.text("Forbidden", 403);
+      }
+      const st = await fs.stat(realTarget);
+      if (!st.isFile()) {
+        return c.text("Not Found", 404);
+      }
+      const buf = await fs.readFile(realTarget);
+      const mime = mimeTypeForAudioExt(ext);
       return new Response(buf, {
         status: 200,
         headers: {
           "Content-Type": mime,
           "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
         },
       });
     } catch {
