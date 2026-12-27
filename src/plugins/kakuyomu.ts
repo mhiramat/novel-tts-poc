@@ -57,19 +57,92 @@ function parseKakuyomuUrl(input: string): { workId: string; episodeId?: string }
   return { workId: m[1], episodeId: m[2] };
 }
 
-async function fetchHtml(url: string, signal?: AbortSignal): Promise<string> {
-  const res = await fetch(url, {
-    headers: {
-      "User-Agent": USER_AGENT,
-      Accept: "text/html,application/xhtml+xml",
-      "Accept-Language": "ja,en;q=0.8",
-    },
-    signal,
-  });
-  if (!res.ok) {
-    throw new Error(`Failed to fetch Kakuyomu page (${res.status} ${res.statusText}): ${url}`);
+const FETCH_TIMEOUT_MS = 30_000;
+const MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
+const MAX_REDIRECTS = 5;
+const ALLOWED_KAKUYOMU_HOSTS = new Set(["kakuyomu.jp", "www.kakuyomu.jp"]);
+
+function assertAllowedKakuyomuUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error(`無効なカクヨムURLです: ${rawUrl}`);
   }
-  return await res.text();
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`許可されていないURLスキームです: ${parsed.protocol}`);
+  }
+  if (!ALLOWED_KAKUYOMU_HOSTS.has(parsed.hostname.toLowerCase())) {
+    throw new Error(`カクヨム以外のホストにはアクセスできません: ${parsed.hostname}`);
+  }
+  return parsed;
+}
+
+async function readTextWithLimit(res: Response, maxBytes: number): Promise<string> {
+  const cl = Number(res.headers.get("content-length") ?? "0");
+  if (Number.isFinite(cl) && cl > maxBytes) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`レスポンスサイズが上限（${Math.round(maxBytes / (1024 * 1024))}MB）を超えています。`);
+  }
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`レスポンスサイズが上限（${Math.round(maxBytes / (1024 * 1024))}MB）を超えています。`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8").decode(out);
+}
+
+async function fetchHtml(url: string, signal?: AbortSignal): Promise<string> {
+  let currentUrl = assertAllowedKakuyomuUrl(url).toString();
+  for (let i = 0; i <= MAX_REDIRECTS; i++) {
+    const reqSignal = signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(FETCH_TIMEOUT_MS)])
+      : AbortSignal.timeout(FETCH_TIMEOUT_MS);
+    const res = await fetch(currentUrl, {
+      headers: {
+        "User-Agent": USER_AGENT,
+        Accept: "text/html,application/xhtml+xml",
+        "Accept-Language": "ja,en;q=0.8",
+      },
+      redirect: "manual",
+      signal: reqSignal,
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get("location");
+      await res.body?.cancel().catch(() => {});
+      if (!loc) {
+        throw new Error(`リダイレクト先が空です (${res.status}): ${currentUrl}`);
+      }
+      currentUrl = assertAllowedKakuyomuUrl(new URL(loc, currentUrl).toString()).toString();
+      continue;
+    }
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`Failed to fetch Kakuyomu page (${res.status} ${res.statusText}): ${currentUrl}`);
+    }
+    return await readTextWithLimit(res, MAX_RESPONSE_BYTES);
+  }
+  throw new Error(`リダイレクト回数が上限（${MAX_REDIRECTS}回）を超えました: ${url}`);
 }
 
 function parseEpisodeHtml(html: string): ParsedEpisodePage {
@@ -129,6 +202,7 @@ function parseEpisodeHtml(html: string): ParsedEpisodePage {
     if (!lineHtml) return;
 
     const $line = cheerio.load(lineHtml, null, false);
+    $line("br").replaceWith(" ");
     $line("ruby").each((__, rEl) => {
       const $r = $line(rEl);
       const rb =
@@ -176,14 +250,15 @@ function parseWorkToc(
         };
       };
       const apollo = nextData.props?.pageProps?.__APOLLO_STATE__;
-      if (apollo) {
-        const workObj = apollo[`Work:${workId}`];
+      if (apollo && typeof apollo === "object") {
+        const workKeyRef = `Work:${workId}`;
+        const workObj = Object.hasOwn(apollo, workKeyRef) ? apollo[workKeyRef] : undefined;
         if (workObj) {
           const title = typeof workObj.title === "string" ? workObj.title.trim() : "無題";
           let author = "不明";
           const authorRef = workObj.author as { __ref?: string } | undefined;
-          if (authorRef?.__ref && apollo[authorRef.__ref]) {
-            const act = apollo[authorRef.__ref].activityName;
+          if (authorRef?.__ref && Object.hasOwn(apollo, authorRef.__ref)) {
+            const act = apollo[authorRef.__ref]?.activityName;
             if (typeof act === "string" && act.trim()) {
               author = act.trim();
             }
@@ -197,16 +272,17 @@ function parseWorkToc(
 
           if (Array.isArray(tocRefs)) {
             for (const tocRef of tocRefs) {
-              if (!tocRef?.__ref) continue;
+              if (!tocRef?.__ref || !Object.hasOwn(apollo, tocRef.__ref)) continue;
               const chapterObj = apollo[tocRef.__ref];
               const epUnions = chapterObj?.episodeUnions as
                 | Array<{ __ref?: string }>
                 | undefined;
               if (!Array.isArray(epUnions)) continue;
               for (const eu of epUnions) {
-                if (!eu?.__ref) continue;
+                if (!eu?.__ref || !Object.hasOwn(apollo, eu.__ref)) continue;
                 const epObj = apollo[eu.__ref];
-                const epId = typeof epObj?.id === "string" ? epObj.id : "";
+                const epId =
+                  typeof epObj?.id === "string" && /^\d+$/.test(epObj.id) ? epObj.id : "";
                 const epTitle =
                   typeof epObj?.title === "string" ? epObj.title.trim() : `第${episodes.length + 1}話`;
                 if (epId && !seen.has(epId)) {
@@ -442,6 +518,22 @@ export class KakuyomuPlugin implements NovelSourcePlugin {
       const anchorIdx = toc.episodes.findIndex((r) => r.id === parsed.episodeId);
       if (anchorIdx >= 0) {
         searchStartIdx = anchorIdx + 1;
+      } else {
+        // 開始話が削除/非公開化されていた場合は、既存の既知エピソード末尾の位置を起点にする
+        let lastKnownIdx = -1;
+        for (let i = toc.episodes.length - 1; i >= 0; i--) {
+          if (knownSourceIds.has(toc.episodes[i].id)) {
+            lastKnownIdx = i;
+            break;
+          }
+        }
+        if (lastKnownIdx >= 0) {
+          searchStartIdx = lastKnownIdx + 1;
+        } else {
+          throw new Error(
+            `開始エピソード (${parsed.episodeId}) が作品の目次から見つからないため続きを特定できませんでした。作品トップURLから再取得してください。`,
+          );
+        }
       }
     }
 

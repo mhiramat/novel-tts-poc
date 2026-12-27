@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type {
@@ -24,11 +25,21 @@ import { cleanUnsupportedTagsFromTtsText } from "./tts/irodori_tags.js";
 
 type EventListener = (event: PlayerEvent) => void;
 
-const SAFE_ID_RE = /^[a-zA-Z0-9_-]+$/;
+const SAFE_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+const SAFE_WORK_KEY_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
+const MAX_CAST_IMPORT_ENTRIES = 100;
+const MAX_CAST_IMPORT_GGUF_BYTES = 64 * 1024 * 1024;
+const MAX_CAST_IMPORT_SAMPLE_BYTES = 20 * 1024 * 1024;
 
 function assertSafeId(label: string, value: string): void {
   if (!SAFE_ID_RE.test(value)) {
     throw new Error(`Invalid ${label}: "${value}"`);
+  }
+}
+
+function assertSafeWorkKey(value: string): void {
+  if (!SAFE_WORK_KEY_RE.test(value)) {
+    throw new Error(`Invalid workKey: "${value}"`);
   }
 }
 
@@ -218,7 +229,7 @@ export class WorkStore {
   }
 
   getWorkDir(workKey: string): string {
-    assertSafeId("workKey", workKey);
+    assertSafeWorkKey(workKey);
     return path.join(this.dataRoot, workKey);
   }
 
@@ -250,8 +261,15 @@ export class WorkStore {
 
   resolveMediaUrlToPath(mediaUrl: string | undefined): string | null {
     if (!mediaUrl || !mediaUrl.startsWith("/media/")) return null;
-    const rel = mediaUrl.replace(/^\/media\//, "").split("?")[0];
-    if (!rel) return null;
+    const rawRel = mediaUrl.replace(/^\/media\//, "").split("?")[0];
+    if (!rawRel) return null;
+    let rel: string;
+    try {
+      rel = decodeURIComponent(rawRel);
+    } catch {
+      return null;
+    }
+    if (!rel || rel.includes("\0")) return null;
     const abs = path.resolve(this.dataRoot, rel);
     const rootWithSep = `${path.resolve(this.dataRoot)}${path.sep}`;
     if (!abs.startsWith(rootWithSep)) return null;
@@ -276,9 +294,14 @@ export class WorkStore {
 
   private async writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
     await fs.mkdir(path.dirname(filePath), { recursive: true });
-    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-    await fs.writeFile(tmpPath, JSON.stringify(data, null, 2), "utf-8");
-    await fs.rename(tmpPath, filePath);
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+    try {
+      await fs.writeFile(tmpPath, JSON.stringify(data, null, 2), "utf-8");
+      await fs.rename(tmpPath, filePath);
+    } catch (err) {
+      await fs.rm(tmpPath, { force: true }).catch(() => {});
+      throw err;
+    }
   }
 
   async saveWork(work: NormalizedWork): Promise<void> {
@@ -448,6 +471,7 @@ export class WorkStore {
       throw new Error(`話者 "${speakerId}" が見つかりません。`);
     }
     const current = list[idx];
+    const removedVariant = (current.variants ?? []).find((v) => v.id === variantId);
     const nextVariants = (current.variants ?? []).filter((v) => v.id !== variantId);
     const updated = normalizeSpeakerProfile({
       ...current,
@@ -457,6 +481,77 @@ export class WorkStore {
     list[idx] = updated;
     const filePath = path.join(this.getWorkDir(workKey), "characters.json");
     await this.writeJsonAtomic(filePath, list);
+
+    // 削除したバリアントの作品ローカル声ファイル・サンプル音声を削除（ライブラリ直参照ファイルは保護）
+    const voiceDir = path.resolve(this.getVoiceDir(workKey));
+    const voiceDirWithSep = `${voiceDir}${path.sep}`;
+    const filesToDelete = new Set<string>([
+      path.join(voiceDir, `${speakerId}__${variantId}_sample.wav`),
+      path.join(voiceDir, `${speakerId}__${variantId}_sample.opus`),
+      path.join(voiceDir, `${speakerId}__${variantId}.voice.gguf`),
+    ]);
+    if (removedVariant?.voiceFile) {
+      filesToDelete.add(removedVariant.voiceFile);
+    }
+    for (const f of filesToDelete) {
+      if (f && path.resolve(f).startsWith(voiceDirWithSep)) {
+        await fs.unlink(f).catch(() => {});
+      }
+    }
+
+    // 全エピソードの script.json / episode_cast.json から削除済み variantId 参照をクリア
+    const episodesRoot = path.join(this.getWorkDir(workKey), "episodes");
+    let epDirs: string[] = [];
+    try {
+      const entries = await fs.readdir(episodesRoot, { withFileTypes: true });
+      epDirs = entries
+        .filter((e) => e.isDirectory() && SAFE_ID_RE.test(e.name))
+        .map((e) => e.name);
+    } catch {
+      epDirs = [];
+    }
+
+    for (const epId of epDirs) {
+      try {
+        const segments = await this.loadScript(workKey, epId);
+        let segChanged = false;
+        for (const seg of segments) {
+          if (seg.speakerId === speakerId && seg.variantId === variantId) {
+            seg.variantId = undefined;
+            seg.audioUrl = undefined;
+            seg.synthesizedSig = undefined;
+            segChanged = true;
+          }
+        }
+        if (segChanged) {
+          await this.saveScript(workKey, epId, segments, true);
+        }
+      } catch {
+        // ignore
+      }
+      try {
+        const epCast = await this.loadEpisodeCast(workKey, epId);
+        if (
+          epCast.speakers.some(
+            (s) => s.speakerId === speakerId && s.variantId === variantId,
+          )
+        ) {
+          await this.saveEpisodeCast(workKey, epId, {
+            episodeId: epId,
+            speakers: epCast.speakers.map((s) =>
+              s.speakerId === speakerId && s.variantId === variantId
+                ? { ...s, variantId: undefined }
+                : s,
+            ),
+            updatedAt: new Date().toISOString(),
+          });
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    this.invalidateStorageCache();
     this.emitEvent({ type: "speaker_updated", workKey, speakerId: updated.id });
     return updated;
   }
@@ -496,6 +591,7 @@ export class WorkStore {
 
     const mergedVariants = [...(target.variants ?? [])];
     const usedVariantIds = new Set(mergedVariants.map((v) => v.id));
+    const variantIdRenameMap = new Map<string, string>();
     for (const sv of source.variants ?? []) {
       let vid = sv.id;
       let suffix = 2;
@@ -503,6 +599,9 @@ export class WorkStore {
         vid = `${sv.id}_${suffix++}`;
       }
       usedVariantIds.add(vid);
+      if (vid !== sv.id) {
+        variantIdRenameMap.set(sv.id, vid);
+      }
       mergedVariants.push({ ...sv, id: vid });
     }
 
@@ -524,6 +623,30 @@ export class WorkStore {
       });
 
     await this.saveSpeakers(params.workKey, nextSpeakers);
+
+    // 統合元話者自身の作品ローカル声ファイル・サンプル音声を削除（バリアントの専用声ファイルとライブラリ直参照は保持）
+    const voiceDir = path.resolve(this.getVoiceDir(params.workKey));
+    const voiceDirWithSep = `${voiceDir}${path.sep}`;
+    const referencedVoiceFiles = new Set<string>();
+    for (const sp of nextSpeakers) {
+      if (sp.voiceFile) referencedVoiceFiles.add(path.resolve(sp.voiceFile));
+      for (const v of sp.variants ?? []) {
+        if (v.voiceFile) referencedVoiceFiles.add(path.resolve(v.voiceFile));
+      }
+    }
+    const sourceLocalFiles = [
+      source.voiceFile,
+      path.join(voiceDir, `${source.id}.voice.gguf`),
+      path.join(voiceDir, `${source.id}_sample.wav`),
+      path.join(voiceDir, `${source.id}_sample.opus`),
+    ];
+    for (const f of sourceLocalFiles) {
+      if (!f) continue;
+      const abs = path.resolve(f);
+      if (abs.startsWith(voiceDirWithSep) && !referencedVoiceFiles.has(abs)) {
+        await fs.unlink(abs).catch(() => {});
+      }
+    }
 
     // 全エピソードの script.json / episode_cast.json を走査して speakerId を書き換え
     const episodesRoot = path.join(this.getWorkDir(params.workKey), "episodes");
@@ -548,6 +671,9 @@ export class WorkStore {
         for (const seg of segments) {
           if (seg.speakerId === params.sourceSpeakerId) {
             seg.speakerId = params.targetSpeakerId;
+            if (seg.variantId && variantIdRenameMap.has(seg.variantId)) {
+              seg.variantId = variantIdRenameMap.get(seg.variantId);
+            }
             seg.audioUrl = undefined;
             seg.synthesizedSig = undefined;
             segChanged = true;
@@ -575,7 +701,13 @@ export class WorkStore {
             ? epCast.speakers.filter((s) => s.speakerId !== params.sourceSpeakerId)
             : epCast.speakers.map((s) =>
                 s.speakerId === params.sourceSpeakerId
-                  ? { ...s, speakerId: params.targetSpeakerId }
+                  ? {
+                      ...s,
+                      speakerId: params.targetSpeakerId,
+                      ...(s.variantId && variantIdRenameMap.has(s.variantId)
+                        ? { variantId: variantIdRenameMap.get(s.variantId) }
+                        : {}),
+                    }
                   : s,
               );
           await this.saveEpisodeCast(params.workKey, epId, {
@@ -1006,15 +1138,21 @@ export class WorkStore {
   }
 
   private async loadAllAuthorDicts(): Promise<Record<string, ReadingDictEntry[]>> {
+    const safeDict: Record<string, ReadingDictEntry[]> = Object.create(null);
     try {
       const raw = await fs.readFile(this.getAuthorDictsPath(), "utf-8");
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed as Record<string, ReadingDictEntry[]>;
+        for (const [k, v] of Object.entries(parsed)) {
+          if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+          if (Array.isArray(v)) {
+            safeDict[k] = v as ReadingDictEntry[];
+          }
+        }
       }
-      return {};
+      return safeDict;
     } catch {
-      return {};
+      return safeDict;
     }
   }
 
@@ -1037,7 +1175,7 @@ export class WorkStore {
       throw new Error('scope="author" の場合は author または workKey が必要です。');
     }
     const allAuthors = await this.loadAllAuthorDicts();
-    return allAuthors[authorName] ?? [];
+    return Object.hasOwn(allAuthors, authorName) ? allAuthors[authorName] : [];
   }
 
   async upsertReadingDict(params: {
@@ -1148,9 +1286,11 @@ export class WorkStore {
     }
 
     const global = await this.loadEntryList(this.getGlobalDictPath());
-    const author = resolvedAuthor
-      ? ((await this.loadAllAuthorDicts())[resolvedAuthor] ?? [])
-      : [];
+    const allAuthors = resolvedAuthor ? await this.loadAllAuthorDicts() : null;
+    const author =
+      resolvedAuthor && allAuthors && Object.hasOwn(allAuthors, resolvedAuthor)
+        ? allAuthors[resolvedAuthor]
+        : [];
     const work = params.workKey
       ? await this.loadEntryList(this.getWorkDictPath(params.workKey))
       : [];
@@ -1543,9 +1683,10 @@ export class WorkStore {
 
   async listCastLibraryUsage(): Promise<Record<string, CastLibraryUsageItem[]>> {
     const works = await this.listWorks();
-    const usage: Record<string, CastLibraryUsageItem[]> = {};
+    const usage: Record<string, CastLibraryUsageItem[]> = Object.create(null);
     const addUsage = (castId: string, item: CastLibraryUsageItem) => {
-      if (!usage[castId]) usage[castId] = [];
+      if (castId === "__proto__" || castId === "constructor" || castId === "prototype") return;
+      if (!Object.hasOwn(usage, castId)) usage[castId] = [];
       usage[castId].push(item);
     };
 
@@ -1671,10 +1812,15 @@ export class WorkStore {
       variantLabel = variant.label;
     }
 
+    const resolvedSourceVoice = path.resolve(sourceVoiceFile);
+    const dataRootWithSep = `${path.resolve(this.dataRoot)}${path.sep}`;
+    if (!resolvedSourceVoice.startsWith(dataRootWithSep)) {
+      throw new Error("声モデルファイルのパスがデータディレクトリ外を指しています。");
+    }
     try {
-      await fs.access(sourceVoiceFile);
+      await fs.access(resolvedSourceVoice);
     } catch {
-      throw new Error(`声モデルファイルが見つかりません: ${sourceVoiceFile}`);
+      throw new Error(`声モデルファイルが見つかりません: ${path.basename(sourceVoiceFile)}`);
     }
 
     const existingList = await this.loadCastLibrary();
@@ -1980,6 +2126,11 @@ export class WorkStore {
         `未対応のバンドル形式です（format="novel-tts-cast-library-v1" が必要です）。`,
       );
     }
+    if (obj.entries.length > MAX_CAST_IMPORT_ENTRIES) {
+      throw new Error(
+        `インポート件数が上限（${MAX_CAST_IMPORT_ENTRIES}件）を超えています。`,
+      );
+    }
 
     const libDir = this.getCastLibraryDir();
     await fs.mkdir(libDir, { recursive: true });
@@ -2027,22 +2178,44 @@ export class WorkStore {
       }
 
       const ggufBuf = Buffer.from(ggufB64, "base64");
-      if (ggufBuf.length < 16) {
-        throw new Error(`キャスト "${targetId}" の .voice.gguf データが不正です。`);
+      if (ggufBuf.length < 16 || ggufBuf.subarray(0, 4).toString("ascii") !== "GGUF") {
+        throw new Error(`キャスト "${targetId}" の .voice.gguf データが不正です（GGUFヘッダ不一致）。`);
+      }
+      if (ggufBuf.length > MAX_CAST_IMPORT_GGUF_BYTES) {
+        throw new Error(
+          `キャスト "${targetId}" の .voice.gguf サイズが上限（${Math.round(MAX_CAST_IMPORT_GGUF_BYTES / (1024 * 1024))}MB）を超えています。`,
+        );
       }
 
       const voiceFile = this.getCastLibraryVoicePath(targetId);
-      const tmpGguf = `${voiceFile}.${process.pid}.${Date.now()}.tmp`;
-      await fs.writeFile(tmpGguf, ggufBuf);
-      await fs.rename(tmpGguf, voiceFile);
+      const tmpGguf = `${voiceFile}.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+      try {
+        await fs.writeFile(tmpGguf, ggufBuf);
+        await fs.rename(tmpGguf, voiceFile);
+      } catch (err) {
+        await fs.rm(tmpGguf, { force: true }).catch(() => {});
+        throw err;
+      }
 
       let sampleAudioUrl = `/media/_cast_library/${targetId}_sample.opus`;
       if (item.sampleAudioBase64) {
         const ext: "opus" | "wav" = item.sampleAudioExt === "wav" ? "wav" : "opus";
         const sampleBuf = Buffer.from(String(item.sampleAudioBase64), "base64");
+        if (sampleBuf.length > MAX_CAST_IMPORT_SAMPLE_BYTES) {
+          throw new Error(
+            `キャスト "${targetId}" のサンプル音声サイズが上限（${Math.round(MAX_CAST_IMPORT_SAMPLE_BYTES / (1024 * 1024))}MB）を超えています。`,
+          );
+        }
         if (sampleBuf.length > 0) {
           const samplePath = path.join(libDir, `${targetId}_sample.${ext}`);
-          await fs.writeFile(samplePath, sampleBuf);
+          const tmpSample = `${samplePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+          try {
+            await fs.writeFile(tmpSample, sampleBuf);
+            await fs.rename(tmpSample, samplePath);
+          } catch (err) {
+            await fs.rm(tmpSample, { force: true }).catch(() => {});
+            throw err;
+          }
           const otherExt = ext === "opus" ? "wav" : "opus";
           await fs.rm(path.join(libDir, `${targetId}_sample.${otherExt}`), { force: true }).catch(() => {});
           sampleAudioUrl = `/media/_cast_library/${targetId}_sample.${ext}`;

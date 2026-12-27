@@ -59,32 +59,108 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+const FETCH_TIMEOUT_MS = 30_000;
+const MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
+const MAX_REDIRECTS = 5;
+const ALLOWED_NAROU_HOSTS = new Set(["ncode.syosetu.com"]);
+
+function assertAllowedNarouUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error(`無効ななろうURLです: ${rawUrl}`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`許可されていないURLスキームです: ${parsed.protocol}`);
+  }
+  if (!ALLOWED_NAROU_HOSTS.has(parsed.hostname.toLowerCase())) {
+    throw new Error(`小説家になろう以外のホストにはアクセスできません: ${parsed.hostname}`);
+  }
+  return parsed;
+}
+
+async function readTextWithLimit(res: Response, maxBytes: number): Promise<string> {
+  const cl = Number(res.headers.get("content-length") ?? "0");
+  if (Number.isFinite(cl) && cl > maxBytes) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`レスポンスサイズが上限（${Math.round(maxBytes / (1024 * 1024))}MB）を超えています。`);
+  }
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`レスポンスサイズが上限（${Math.round(maxBytes / (1024 * 1024))}MB）を超えています。`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8").decode(out);
+}
+
 function parseNarouUrl(input: string): { ncode: string; episodeNum?: number } | null {
   const m = input
     .trim()
-    .match(/^https?:\/\/ncode\.syosetu\.com\/(n[0-9a-z]+)(?:\/(\d+))?(?:\/)?(?:[?#].*)?$/i);
+    .match(/^https?:\/\/ncode\.syosetu\.com\/(n[0-9a-z]{4,16})(?:\/(\d+))?(?:\/)?(?:[?#].*)?$/i);
   if (!m) return null;
   const ncode = m[1].toLowerCase();
   const episodeNum = m[2] ? Number(m[2]) : undefined;
-  if (episodeNum !== undefined && (!Number.isInteger(episodeNum) || episodeNum <= 0)) {
+  if (
+    episodeNum !== undefined &&
+    (!Number.isSafeInteger(episodeNum) || episodeNum <= 0 || episodeNum > 100000)
+  ) {
     return null;
   }
   return { ncode, episodeNum };
 }
 
 async function fetchHtml(url: string, signal?: AbortSignal): Promise<string> {
-  const res = await fetch(url, {
-    headers: {
-      "User-Agent": USER_AGENT,
-      Accept: "text/html,application/xhtml+xml",
-      "Accept-Language": "ja,en;q=0.8",
-    },
-    signal,
-  });
-  if (!res.ok) {
-    throw new Error(`Failed to fetch Narou page (${res.status} ${res.statusText}): ${url}`);
+  let currentUrl = assertAllowedNarouUrl(url).toString();
+  for (let i = 0; i <= MAX_REDIRECTS; i++) {
+    const reqSignal = signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(FETCH_TIMEOUT_MS)])
+      : AbortSignal.timeout(FETCH_TIMEOUT_MS);
+    const res = await fetch(currentUrl, {
+      headers: {
+        "User-Agent": USER_AGENT,
+        Accept: "text/html,application/xhtml+xml",
+        "Accept-Language": "ja,en;q=0.8",
+      },
+      redirect: "manual",
+      signal: reqSignal,
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get("location");
+      await res.body?.cancel().catch(() => {});
+      if (!loc) {
+        throw new Error(`リダイレクト先が空です (${res.status}): ${currentUrl}`);
+      }
+      currentUrl = assertAllowedNarouUrl(new URL(loc, currentUrl).toString()).toString();
+      continue;
+    }
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`Failed to fetch Narou page (${res.status} ${res.statusText}): ${currentUrl}`);
+    }
+    return await readTextWithLimit(res, MAX_RESPONSE_BYTES);
   }
-  return await res.text();
+  throw new Error(`リダイレクト回数が上限（${MAX_REDIRECTS}回）を超えました: ${url}`);
 }
 
 function cleanAuthorName(raw: string): string {
@@ -174,6 +250,7 @@ function parseEpisodeHtml(html: string, ncode: string): ParsedEpisodePage {
     if (!lineHtml) return;
 
     const $line = cheerio.load(lineHtml, null, false);
+    $line("br").replaceWith(" ");
     $line("ruby").each((__, rEl) => {
       const $r = $line(rEl);
       const rb = extractRubyBase($r);
@@ -355,19 +432,42 @@ export class NarouPlugin implements NovelSourcePlugin {
 
     addPageEpisodes(firstToc);
 
+    const hasEnoughMatching = (maxNeeded?: number) => {
+      if (maxNeeded === undefined || maxNeeded <= 0) return false;
+      let count = 0;
+      for (const e of collectedMap.values()) {
+        if (e.num >= startEp) count++;
+      }
+      return count >= maxNeeded;
+    };
+
     if (firstToc.lastPage > 1) {
       const maxNeeded = params.maxNeededCount;
-      for (let p = Math.max(2, startPage); p <= firstToc.lastPage; p++) {
-        const pageData = await fetchPage(p);
-        addPageEpisodes(pageData);
-
-        if (maxNeeded !== undefined && maxNeeded > 0) {
-          const matchingCount = [...collectedMap.values()].filter(
-            (e) => e.num >= startEp,
-          ).length;
-          if (matchingCount >= maxNeeded) {
-            break;
+      if (!hasEnoughMatching(maxNeeded)) {
+        // 削除済み話（欠番）により startPage が startEp を飛び越えている場合は前ページへ補正する
+        let actualStartPage = Math.max(2, startPage);
+        if (actualStartPage > 2) {
+          const probe = await fetchPage(actualStartPage);
+          addPageEpisodes(probe);
+          while (
+            actualStartPage > 2 &&
+            probe.episodes.length > 0 &&
+            probe.episodes[0].num > startEp
+          ) {
+            actualStartPage--;
+            const prevData = await fetchPage(actualStartPage);
+            addPageEpisodes(prevData);
+            if (prevData.episodes.length > 0 && prevData.episodes[0].num <= startEp) {
+              break;
+            }
           }
+        }
+
+        for (let p = Math.max(2, actualStartPage); p <= firstToc.lastPage; p++) {
+          if (hasEnoughMatching(maxNeeded)) break;
+          const pageData = await fetchPage(p);
+          addPageEpisodes(pageData);
+          if (hasEnoughMatching(maxNeeded)) break;
         }
       }
 
@@ -578,7 +678,7 @@ export class NarouPlugin implements NovelSourcePlugin {
     for (let i = 0; i < existingEpisodes.length; i++) {
       const ep = existingEpisodes[i];
       if (!ep.sourceEpisodeId) {
-        const fallbackNum = i + 1;
+        const fallbackNum = parsed.episodeNum !== undefined ? parsed.episodeNum + i : i + 1;
         ep.sourceEpisodeId = String(fallbackNum);
         ep.sourceUrl = `https://ncode.syosetu.com/${parsed.ncode}/${fallbackNum}/`;
         knownNums.add(fallbackNum);

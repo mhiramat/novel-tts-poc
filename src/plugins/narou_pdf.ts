@@ -1,7 +1,9 @@
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import * as cheerio from "cheerio";
 import type { NovelSourcePlugin } from "./base.js";
@@ -10,13 +12,15 @@ import type { EpisodeChunk, NormalizedWork, RubyEntry } from "../types.js";
 const execFileAsync = promisify(execFile);
 
 const MAX_XML_BUFFER_BYTES = 64 * 1024 * 1024;
+const MAX_LOCAL_PDF_BYTES = 50 * 1024 * 1024;
+const PDFTOHTML_TIMEOUT_MS = 60_000;
 const DEFAULT_LINE_HEIGHT_PX = 21.37;
 const DEFAULT_COL_STEP_PX = 34;
 const WRAP_MIN_RAW_LEN = 29;
 const BOUTEN_ONLY_RE = /^[・﹅﹆●○◦▪•．.、,]+$/;
 const KANJI_CHAR_RE = /[\p{Script=Han}々〆ヵヶ]/u;
-const NAROU_URL_RE = /https?:\/\/ncode\.syosetu\.com\/(n[0-9a-z]+)\/?/i;
-const NCODE_RE = /(n[0-9a-z]{4,})/i;
+const NAROU_URL_RE = /https?:\/\/ncode\.syosetu\.com\/(n\d{4}[a-z]{1,4})\/?/i;
+const NCODE_RE = /\b(n\d{4}[a-z]{1,4})\b/i;
 const DIGITS_ONLY_RE = /^\d+$/;
 
 const VERTICAL_CHAR_MAP: Record<string, string> = {
@@ -128,10 +132,10 @@ function escapeHtml(text: string): string {
 
 function isPdfPath(input: string): boolean {
   const trimmed = input.trim();
-  if (/^https?:\/\//i.test(trimmed)) return false;
+  if (!trimmed || /^https?:\/\//i.test(trimmed)) return false;
   if (trimmed.startsWith("file://")) {
     try {
-      return /\.pdf$/i.test(new URL(trimmed).pathname);
+      return /\.pdf$/i.test(fileURLToPath(trimmed));
     } catch {
       return false;
     }
@@ -142,9 +146,46 @@ function isPdfPath(input: string): boolean {
 function resolveLocalPdfPath(input: string): string {
   const trimmed = input.trim();
   if (trimmed.startsWith("file://")) {
-    return new URL(trimmed).pathname;
+    try {
+      return fileURLToPath(trimmed);
+    } catch {
+      throw new Error(`無効な file:// URL です: ${trimmed}`);
+    }
   }
   return path.resolve(trimmed);
+}
+
+async function assertPdfPathAllowed(filePath: string): Promise<string> {
+  const realTarget = await fs.realpath(filePath);
+  const rawAllowed = process.env.NOVEL_ALLOWED_LOCAL_DIRS?.trim();
+  if (!rawAllowed) return realTarget;
+
+  // Web アップロード経由の一時ディレクトリは許可
+  const tmpPrefix = await fs.realpath(os.tmpdir()).catch(() => path.resolve(os.tmpdir()));
+  if (
+    realTarget.startsWith(`${tmpPrefix}${path.sep}novel-tts-pdf-`)
+  ) {
+    return realTarget;
+  }
+
+  const dirs = rawAllowed
+    .split(path.delimiter)
+    .map((d) => d.trim())
+    .filter(Boolean);
+  if (dirs.length === 0) return realTarget;
+  for (const dir of dirs) {
+    try {
+      const realDir = await fs.realpath(dir);
+      if (realTarget === realDir || realTarget.startsWith(`${realDir}${path.sep}`)) {
+        return realTarget;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  throw new Error(
+    `許可されたローカルディレクトリ外のPDFファイルにはアクセスできません: ${path.basename(filePath)}`,
+  );
 }
 
 function estimateRubyCharSpan(
@@ -304,7 +345,11 @@ function parseXmlPages(xml: string): PdfPageData[] {
   return pages;
 }
 
-function classifyPageAndExtractMeta(page: PdfPageData): {
+function classifyPageAndExtractMeta(
+  page: PdfPageData,
+  pageIdx: number,
+  totalPages: number,
+): {
   kind: "cover" | "info" | "colophon" | "body";
   title?: string;
   author?: string;
@@ -366,11 +411,13 @@ function classifyPageAndExtractMeta(page: PdfPageData): {
     return { kind: "info", title, author, ncode };
   }
 
-  // 奥付ページ
+  // 奥付ページ（末尾付近のページに限定して本文中の短文ページ誤判定を防ぐ）
+  const isNearEnd = pageIdx >= Math.max(0, totalPages - 3);
   const urlMatch = joined.match(NAROU_URL_RE);
   if (
-    urlMatch ||
-    (joined.includes("この作品の詳細については以下のURL") && joined.includes("発行"))
+    isNearEnd &&
+    (urlMatch ||
+      (joined.includes("この作品の詳細については以下のURL") && joined.includes("発行")))
   ) {
     const nonFolio = page.items.filter(
       (it) => !(it.top >= page.height * 0.84 && DIGITS_ONLY_RE.test(it.text.trim())),
@@ -414,10 +461,12 @@ export class NarouPdfPlugin implements NovelSourcePlugin {
     try {
       const { stdout } = await execFileAsync(
         "pdftohtml",
-        ["-xml", "-stdout", filePath],
+        ["-xml", "-stdout", "-i", "-q", filePath],
         {
           encoding: "utf-8",
           maxBuffer: MAX_XML_BUFFER_BYTES,
+          timeout: PDFTOHTML_TIMEOUT_MS,
+          killSignal: "SIGKILL",
         },
       );
       return stdout;
@@ -436,12 +485,29 @@ export class NarouPdfPlugin implements NovelSourcePlugin {
 
   async fetchWork(input: string): Promise<NormalizedWork> {
     const filePath = resolveLocalPdfPath(input);
-    const pdfBuffer = await fs.readFile(filePath);
+    if (!/\.pdf$/i.test(filePath)) {
+      throw new Error("拡張子が .pdf のファイルを指定してください。");
+    }
+    const realPath = await assertPdfPathAllowed(filePath);
+    const st = await fs.stat(realPath);
+    if (!st.isFile()) {
+      throw new Error("指定されたパスは通常ファイルではありません。");
+    }
+    if (st.size === 0) {
+      throw new Error("PDFファイルが空です。");
+    }
+    if (st.size > MAX_LOCAL_PDF_BYTES) {
+      throw new Error(
+        `PDFファイルサイズが上限（${Math.round(MAX_LOCAL_PDF_BYTES / (1024 * 1024))}MB）を超えています。`,
+      );
+    }
+
+    const pdfBuffer = await fs.readFile(realPath);
     if (pdfBuffer.subarray(0, 5).toString("ascii") !== "%PDF-") {
       throw new Error("指定されたファイルは有効なPDFファイルではありません。");
     }
 
-    const xml = await this.extractXml(filePath);
+    const xml = await this.extractXml(realPath);
     const pages = parseXmlPages(xml);
     if (pages.length === 0) {
       throw new Error("PDFからページ情報を抽出できませんでした。");
@@ -455,8 +521,9 @@ export class NarouPdfPlugin implements NovelSourcePlugin {
     const stream: StreamEntry[] = [];
     const bodyPages: PdfPageData[] = [];
 
-    for (const page of pages) {
-      const meta = classifyPageAndExtractMeta(page);
+    for (let i = 0; i < pages.length; i++) {
+      const page = pages[i];
+      const meta = classifyPageAndExtractMeta(page, i, pages.length);
       if (meta.title && (!title || meta.kind === "info")) title = meta.title;
       if (meta.author && (!author || meta.kind === "info")) author = meta.author;
       if (meta.ncode && !ncode) ncode = meta.ncode;
@@ -525,6 +592,10 @@ export class NarouPdfPlugin implements NovelSourcePlugin {
           : pageHeading.title;
         pendingChapterTitle = undefined;
         stream.push({ kind: "heading", title: combinedTitle, hasPageBreak: true });
+      } else if (pendingChapterTitle && mainItems.length > 0) {
+        // 章扉の直後に見出しなしの本文ページが来た場合も章タイトルを失わずに反映
+        stream.push({ kind: "heading", title: pendingChapterTitle, hasPageBreak: true });
+        pendingChapterTitle = undefined;
       }
 
       // 本文列オブジェクト構築

@@ -1,15 +1,62 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
+import * as cheerio from "cheerio";
 import type { NovelSourcePlugin } from "./base.js";
 import type { EpisodeChunk, NormalizedWork, RubyEntry } from "../types.js";
 
 const EPISODE_TARGET_CHARS = 2000;
-const PIPE_RUBY_RE = /[｜|]([^《》\n]+)《([^《》\n]+)》/g;
+const MAX_LOCAL_TEXT_BYTES = 20 * 1024 * 1024;
+const PIPE_RUBY_RE = /[｜|]([^《》\n｜|]+)《([^《》\n]+)》/g;
 const KANJI_RUBY_RE = /([一-龯々〆ヵヶ]+)《([^《》\n]+)》/g;
-const HTML_RUBY_RE =
-  /<ruby>([\s\S]*?)<rt>([\s\S]*?)<\/rt>(?:<rp>[\s\S]*?<\/rp>)?<\/ruby>/gi;
-const SAFE_WORK_ID_RE = /^[a-zA-Z0-9_-]+$/;
+const SAFE_WORK_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const ALLOWED_LOCAL_TEXT_EXT_RE = /\.(txt|md|markdown)$/i;
+
+function stripHtmlCommentsLinear(text: string): string {
+  let out = "";
+  let pos = 0;
+  while (pos < text.length) {
+    const start = text.indexOf("<!--", pos);
+    if (start < 0) {
+      out += text.slice(pos);
+      break;
+    }
+    out += text.slice(pos, start);
+    const end = text.indexOf("-->", start + 4);
+    if (end < 0) {
+      // 未閉じコメントはそのまま残す（ReDoS を回避しつつ誤消去しない）
+      out += text.slice(start);
+      break;
+    }
+    pos = end + 3;
+  }
+  return out;
+}
+
+async function assertPathInAllowedLocalDirs(filePath: string): Promise<string> {
+  const realTarget = await fs.realpath(filePath);
+  const rawAllowed = process.env.NOVEL_ALLOWED_LOCAL_DIRS?.trim();
+  if (!rawAllowed) return realTarget;
+  const dirs = rawAllowed
+    .split(path.delimiter)
+    .map((d) => d.trim())
+    .filter(Boolean);
+  if (dirs.length === 0) return realTarget;
+  for (const dir of dirs) {
+    try {
+      const realDir = await fs.realpath(dir);
+      if (realTarget === realDir || realTarget.startsWith(`${realDir}${path.sep}`)) {
+        return realTarget;
+      }
+    } catch {
+      // 存在しないディレクトリは無視
+    }
+  }
+  throw new Error(
+    `許可されたローカルディレクトリ外のファイルにはアクセスできません: ${path.basename(filePath)}`,
+  );
+}
 
 function escapeHtml(text: string): string {
   return text
@@ -105,9 +152,10 @@ function parseFrontmatter(rawText: string): ParsedFrontmatter {
 function convertRubiesInLine(
   line: string,
   rubyMap: Map<string, string>,
-): { plain: string; html: string } {
+): { plain: string; plainWithoutRuby: string; html: string } {
   const tokens: Array<{ rb: string; rt: string }> = [];
-  const placeholder = (idx: number) => `\u0000RUBY_${idx}\u0000`;
+  const nonce = crypto.randomBytes(4).toString("hex");
+  const placeholder = (idx: number) => `\u0000RUBY_${nonce}_${idx}\u0000`;
 
   const recordRuby = (rbRaw: string, rtRaw: string): string => {
     const rb = rbRaw.trim();
@@ -120,16 +168,38 @@ function convertRubiesInLine(
     return placeholder(idx);
   };
 
-  let working = line;
-  // 1. HTML <ruby> タグ
-  working = working.replace(HTML_RUBY_RE, (_m, innerBase: string, innerRt: string) => {
-    const cleanBase = innerBase
-      .replace(/<rp>[\s\S]*?<\/rp>/gi, "")
-      .replace(/<\/?rb>/gi, "")
-      .replace(/<[^>]+>/g, "");
-    const cleanRt = innerRt.replace(/<[^>]+>/g, "");
-    return recordRuby(cleanBase, cleanRt);
-  });
+  let working = line.replace(/\u0000/g, "");
+  // 1. HTML <ruby> タグ（属性付き・複合 <ruby> も cheerio で線形安全に処理）
+  if (/<ruby\b/i.test(working)) {
+    const $line = cheerio.load(working, null, false);
+    $line("ruby").each((_, el) => {
+      const $r = $line(el);
+      const segments: string[] = [];
+      let baseBuf = "";
+      for (const node of $r.contents().toArray()) {
+        if (node.type === "text") {
+          baseBuf += node.data ?? "";
+        } else if (node.type === "tag") {
+          const tagName = node.name.toLowerCase();
+          if (tagName === "rp") continue;
+          if (tagName === "rt") {
+            const rt = $line(node).text().trim();
+            if (baseBuf.trim()) {
+              segments.push(recordRuby(baseBuf, rt));
+              baseBuf = "";
+            }
+          } else {
+            baseBuf += $line(node).text();
+          }
+        }
+      }
+      if (baseBuf.trim()) {
+        segments.push(baseBuf.trim());
+      }
+      $r.replaceWith(segments.join(""));
+    });
+    working = $line.text();
+  }
 
   // 2. パイプ付きルビ ｜親文字《よみ》
   working = working.replace(PIPE_RUBY_RE, (_m, rb: string, rt: string) =>
@@ -143,15 +213,17 @@ function convertRubiesInLine(
 
   let html = escapeHtml(working);
   let plain = working;
+  let plainWithoutRuby = working;
 
   for (let i = 0; i < tokens.length; i++) {
     const ph = placeholder(i);
     const { rb, rt } = tokens[i];
-    html = html.replace(ph, `<ruby>${escapeHtml(rb)}<rt>${escapeHtml(rt)}</rt></ruby>`);
-    plain = plain.replace(ph, `${rb}(${rt})`);
+    html = html.replace(ph, () => `<ruby>${escapeHtml(rb)}<rt>${escapeHtml(rt)}</rt></ruby>`);
+    plain = plain.replace(ph, () => `${rb}(${rt})`);
+    plainWithoutRuby = plainWithoutRuby.replace(ph, () => rb);
   }
 
-  return { plain, html };
+  return { plain, plainWithoutRuby, html };
 }
 
 /**
@@ -233,9 +305,9 @@ export function parseMarkdownNovel(
     }
   }
 
-  // HTML コメント <!-- ... --> を本文から完全に除去（執筆メモ等を読ませない）
+  // HTML コメント <!-- ... --> を本文から完全に除去（執筆メモ等を読ませない / 線形スキャンで ReDoS 回避）
   const bodyWithoutComments = isMarkdown
-    ? fm.body.replace(/<!--[\s\S]*?-->/g, "")
+    ? stripHtmlCommentsLinear(fm.body)
     : fm.body;
 
   const rawLines = bodyWithoutComments.split(/\r?\n/);
@@ -269,7 +341,7 @@ export function parseMarkdownNovel(
         continue;
       }
 
-      const hMatch = trimmed.match(/^(#{1,6})\s+(.+?)\s*#*$/);
+      const hMatch = trimmed.match(/^(#{1,6})\s+(.+?)(?:\s+#+)?$/);
       if (hMatch) {
         const level = hMatch[1].length;
         const headingText = cleanInlineMarkdown(hMatch[2], true);
@@ -354,7 +426,7 @@ export function parseMarkdownNovel(
       if (item.kind === "heading" && item.level === episodeHeadingLevel) {
         flushEpisode();
         const conv = convertRubiesInLine(item.text, rubyMap);
-        currentTitle = conv.plain.replace(/\([^)]+\)/g, "").trim() || item.text;
+        currentTitle = conv.plainWithoutRuby.trim() || item.text;
         continue;
       }
       if (item.kind === "heading") {
@@ -418,9 +490,10 @@ export function parseMarkdownNovel(
     const cleanId = fm.id
       .trim()
       .replace(/[^a-zA-Z0-9_-]+/g, "_")
-      .replace(/^_+|_+$/g, "");
+      .replace(/^_+|_+$/g, "")
+      .slice(0, 64);
     if (cleanId && SAFE_WORK_ID_RE.test(cleanId)) {
-      workKey = cleanId.startsWith("md_") || cleanId.startsWith("local_")
+      workKey = cleanId.startsWith("md_")
         ? cleanId
         : `md_${cleanId}`;
     } else {
@@ -459,28 +532,54 @@ export class LocalFilePlugin implements NovelSourcePlugin {
     "PC上のローカル Markdown / テキスト小説を読み込みます。YAML Frontmatter、## 見出しによるエピソード分割、ルビ記法（｜漢字《よみ》・漢字《よみ》・<ruby>）に対応します。";
 
   canHandle(input: string): boolean {
-    if (input.startsWith("file://")) {
+    const trimmed = input.trim();
+    if (!trimmed) return false;
+    if (trimmed.startsWith("file://")) {
       try {
-        const pathname = new URL(input).pathname;
-        return !/\.pdf$/i.test(pathname);
+        const localPath = fileURLToPath(trimmed);
+        return ALLOWED_LOCAL_TEXT_EXT_RE.test(localPath);
       } catch {
         return false;
       }
     }
-    return !/^https?:\/\//i.test(input) && /\.(txt|md|markdown)$/i.test(input);
+    return !/^https?:\/\//i.test(trimmed) && ALLOWED_LOCAL_TEXT_EXT_RE.test(trimmed);
   }
 
   async fetchWork(input: string): Promise<NormalizedWork> {
-    const filePath = input.startsWith("file://")
-      ? new URL(input).pathname
-      : path.resolve(input);
-    const rawText = await fs.readFile(filePath, "utf-8");
+    const trimmed = input.trim();
+    let filePath: string;
+    if (trimmed.startsWith("file://")) {
+      try {
+        filePath = fileURLToPath(trimmed);
+      } catch {
+        throw new Error(`無効な file:// URL です: ${trimmed}`);
+      }
+    } else {
+      filePath = path.resolve(trimmed);
+    }
+
+    if (!ALLOWED_LOCAL_TEXT_EXT_RE.test(filePath)) {
+      throw new Error("対応ファイル形式は .md / .markdown / .txt のみです。");
+    }
+
+    const realPath = await assertPathInAllowedLocalDirs(filePath);
+    const st = await fs.stat(realPath);
+    if (!st.isFile()) {
+      throw new Error("指定されたパスは通常ファイルではありません。");
+    }
+    if (st.size > MAX_LOCAL_TEXT_BYTES) {
+      throw new Error(
+        `ファイルサイズが上限（${Math.round(MAX_LOCAL_TEXT_BYTES / (1024 * 1024))}MB）を超えています。`,
+      );
+    }
+
+    const rawText = await fs.readFile(realPath, "utf-8");
 
     return parseMarkdownNovel(rawText, {
-      fileName: path.basename(filePath),
-      sourceUrl: filePath,
+      fileName: path.basename(realPath),
+      sourceUrl: realPath,
       sourceId: this.id,
-      hashSeed: filePath,
+      hashSeed: realPath,
     });
   }
 }

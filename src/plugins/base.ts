@@ -42,6 +42,9 @@ export class PluginRegistry {
   }
 
   register(plugin: NovelSourcePlugin): void {
+    if (this.plugins.has(plugin.id)) {
+      throw new Error(`Plugin "${plugin.id}" is already registered`);
+    }
     this.plugins.set(plugin.id, plugin);
   }
 
@@ -64,6 +67,7 @@ export class PluginRegistry {
   }
 
   resolve(input: string, explicitSourceId?: string): NovelSourcePlugin {
+    const trimmed = input.trim();
     if (explicitSourceId) {
       const found = this.plugins.get(explicitSourceId);
       if (!found) {
@@ -71,19 +75,22 @@ export class PluginRegistry {
           `Unknown plugin "${explicitSourceId}". Available: ${[...this.plugins.keys()].join(", ")}`,
         );
       }
+      if (!found.canHandle(trimmed)) {
+        throw new Error(
+          `Plugin "${explicitSourceId}" cannot handle input: ${trimmed}`,
+        );
+      }
       return found;
     }
 
     for (const plugin of this.plugins.values()) {
-      if (plugin.canHandle(input)) {
+      if (plugin.canHandle(trimmed)) {
         return plugin;
       }
     }
 
-    const fallback = this.plugins.get(this.defaultId);
-    if (!fallback) {
-      throw new Error("No default plugin registered");
-    }
-    return fallback;
+    throw new Error(
+      `対応する小説ソースプラグインが見つかりません: ${trimmed}（対応: 青空文庫・カクヨム・小説家になろう URL、または .md/.txt/.pdf ファイル）`,
+    );
   }
 }
