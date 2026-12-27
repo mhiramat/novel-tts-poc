@@ -812,6 +812,220 @@ async function collectEpisodeAudioWithTimings(params: {
   };
 }
 
+export interface PlaybackTrackSegmentTiming {
+  id: number;
+  startMs: number;
+  endMs: number;
+}
+
+export interface EpisodePlaybackTrackResult {
+  workKey: string;
+  episodeId: string;
+  format: "mp3" | "wav";
+  mimeType: string;
+  audioUrl: string;
+  durationMs: number;
+  segmentCount: number;
+  totalSegments: number;
+  complete: boolean;
+  trackHash: string;
+  cached: boolean;
+  segments: PlaybackTrackSegmentTiming[];
+}
+
+interface CachedPlaybackTrackMeta {
+  trackHash: string;
+  format: "mp3" | "wav";
+  durationMs: number;
+  segmentCount: number;
+  totalSegments: number;
+  complete: boolean;
+  segments: PlaybackTrackSegmentTiming[];
+}
+
+const inFlightPlaybackTracks = new Map<string, Promise<EpisodePlaybackTrackResult>>();
+
+/**
+ * スマホ等のバックグラウンド連続再生向けに、1エピソード内の生成済みセグメントを
+ * pauseAfterMs 無音間隔付きで1本の連続音声ファイル (MP3、GStreamer不在時はWAV) へ結合し、
+ * 各セグメントのタイムスタンプ (startMs/endMs) とともにキャッシュ返却する。
+ */
+export async function buildEpisodePlaybackTrack(params: {
+  store: WorkStore;
+  workKey: string;
+  episodeId: string;
+}): Promise<EpisodePlaybackTrackResult> {
+  const inflightKey = `${params.workKey}::${params.episodeId}`;
+  const existingPromise = inFlightPlaybackTracks.get(inflightKey);
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const run = (async (): Promise<EpisodePlaybackTrackResult> => {
+    const { store, workKey, episodeId } = params;
+    const work = await store.loadWork(workKey);
+    const segments = await store.loadScript(workKey, episodeId);
+    const sorted = [...segments].sort((a, b) => a.id - b.id);
+    if (sorted.length === 0) {
+      throw new Error(`No script segments found for ${workKey}/${episodeId}`);
+    }
+
+    const epDir = store.getEpisodeDir(workKey, episodeId);
+    const hash = crypto.createHash("sha1");
+    let availableCount = 0;
+
+    for (const seg of sorted) {
+      const baseName = `seg_${String(seg.id).padStart(4, "0")}`;
+      const opusPath = path.join(epDir, `${baseName}.opus`);
+      const wavPath = path.join(epDir, `${baseName}.wav`);
+      const pauseMs = Math.max(0, Math.min(5000, seg.pauseAfterMs ?? 300));
+      let st = await fs.stat(opusPath).catch(() => null);
+      let ext = "opus";
+      if (!st || !st.isFile()) {
+        st = await fs.stat(wavPath).catch(() => null);
+        ext = "wav";
+      }
+      if (st && st.isFile()) {
+        availableCount++;
+        hash.update(`${seg.id}:${ext}:${st.size}:${Math.trunc(st.mtimeMs)}:${pauseMs}\n`);
+      } else {
+        hash.update(`${seg.id}:missing\n`);
+      }
+    }
+
+    if (availableCount === 0) {
+      throw new Error(
+        `No synthesized audio segments found for ${workKey}/${episodeId}. Run synthesize first.`,
+      );
+    }
+
+    const trackHash = hash.digest("hex").slice(0, 16);
+    const exportDir = path.join(epDir, "exports");
+    const metaPath = path.join(exportDir, "_bg_track.json");
+
+    // 既存キャッシュが最新であれば変換をスキップして即返却
+    try {
+      const rawMeta = await fs.readFile(metaPath, "utf-8");
+      const meta = JSON.parse(rawMeta) as CachedPlaybackTrackMeta;
+      if (
+        meta &&
+        meta.trackHash === trackHash &&
+        (meta.format === "mp3" || meta.format === "wav") &&
+        Array.isArray(meta.segments)
+      ) {
+        const audioFile = path.join(exportDir, `_bg_track.${meta.format}`);
+        const st = await fs.stat(audioFile).catch(() => null);
+        if (st && st.isFile() && st.size > 0) {
+          const relativePath = path.relative(store.dataRoot, audioFile).split(path.sep).join("/");
+          return {
+            workKey,
+            episodeId,
+            format: meta.format,
+            mimeType: mimeTypeForAudioExt(meta.format),
+            audioUrl: `/media/${relativePath}?v=${trackHash}`,
+            durationMs: meta.durationMs,
+            segmentCount: meta.segmentCount,
+            totalSegments: meta.totalSegments,
+            complete: meta.complete,
+            trackHash,
+            cached: true,
+            segments: meta.segments,
+          };
+        }
+      }
+    } catch {
+      // キャッシュ未作成・破損時は再生成
+    }
+
+    const epMeta = work.episodes.find((e) => e.episodeId === episodeId);
+    const episodeTitle = epMeta?.title ?? episodeId;
+    const speakers = await store.loadSpeakers(workKey);
+    const speakerNameMap = new Map(speakers.map((s) => [s.id, s.name]));
+
+    const collected = await collectEpisodeAudioWithTimings({
+      store,
+      workKey,
+      episodeId,
+      episodeTitle,
+      speakerNameMap,
+    });
+    if (!collected || collected.segments.length === 0) {
+      throw new Error(`No synthesized audio segments found for ${workKey}/${episodeId}.`);
+    }
+
+    const wavBuf = buildWavBuffer({ ...collected.baseFmt, pcmChunks: collected.pcmChunks });
+    let format: "mp3" | "wav" = "mp3";
+    let outBuf: Buffer;
+    try {
+      outBuf = await encodeWavToFormatBuffer({
+        wavBuf,
+        format: "mp3",
+        id3Tag: {
+          title: episodeTitle,
+          artist: work.author,
+          album: work.title,
+          genre: "Audiobook",
+        },
+      });
+    } catch (err) {
+      console.error(
+        `[audio] 背景再生用MP3生成に失敗したためWAVにフォールバックします: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      format = "wav";
+      outBuf = wavBuf;
+    }
+
+    await fs.mkdir(exportDir, { recursive: true });
+    const audioFile = path.join(exportDir, `_bg_track.${format}`);
+    const otherFile = path.join(exportDir, `_bg_track.${format === "mp3" ? "wav" : "mp3"}`);
+    await writeFileAtomic(audioFile, outBuf);
+    await fs.rm(otherFile, { force: true }).catch(() => {});
+
+    const timingList: PlaybackTrackSegmentTiming[] = collected.segments.map((s) => ({
+      id: s.id,
+      startMs: s.startMs,
+      endMs: s.endMs,
+    }));
+    const complete = collected.missingSegmentIds.length === 0 && timingList.length === sorted.length;
+    const meta: CachedPlaybackTrackMeta = {
+      trackHash,
+      format,
+      durationMs: collected.durationMs,
+      segmentCount: timingList.length,
+      totalSegments: sorted.length,
+      complete,
+      segments: timingList,
+    };
+    await writeFileAtomic(metaPath, JSON.stringify(meta, null, 2));
+    store.invalidateStorageCache();
+
+    const relativePath = path.relative(store.dataRoot, audioFile).split(path.sep).join("/");
+    return {
+      workKey,
+      episodeId,
+      format,
+      mimeType: mimeTypeForAudioExt(format),
+      audioUrl: `/media/${relativePath}?v=${trackHash}`,
+      durationMs: collected.durationMs,
+      segmentCount: timingList.length,
+      totalSegments: sorted.length,
+      complete,
+      trackHash,
+      cached: false,
+      segments: timingList,
+    };
+  })();
+
+  inFlightPlaybackTracks.set(inflightKey, run);
+  try {
+    return await run;
+  } finally {
+    if (inFlightPlaybackTracks.get(inflightKey) === run) {
+      inFlightPlaybackTracks.delete(inflightKey);
+    }
+  }
+}
+
 async function encodeWavToFormatBuffer(params: {
   wavBuf: Buffer;
   format: AudioExportFormat;

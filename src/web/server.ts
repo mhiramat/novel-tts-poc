@@ -7,6 +7,7 @@ import { streamSSE } from "hono/streaming";
 import { z } from "zod";
 import {
   AUDIO_EXPORT_FORMATS,
+  buildEpisodePlaybackTrack,
   compressExistingDataToOpus,
   exportEpisodeAudio,
   exportEpisodesAudio,
@@ -2348,6 +2349,23 @@ export function createWebApp(deps: {
     }
   });
 
+  // バックグラウンド連続再生用（スマホ向け）エピソード結合トラック＋タイムライン取得API
+  app.get("/api/works/:workKey/episodes/:epId/playback-track", async (c) => {
+    const { workKey, epId } = c.req.param();
+    try {
+      const track = await buildEpisodePlaybackTrack({
+        store,
+        workKey,
+        episodeId: epId,
+      });
+      return c.json(track);
+    } catch (err) {
+      const msg = errorMessageFor(err);
+      const status = /No synthesized|No script|ENOENT/i.test(msg) ? 404 : errorStatusFor(err);
+      return c.json({ error: msg }, status);
+    }
+  });
+
   // エピソード連結＆形式変換エクスポート / ダウンロードAPI
   app.get("/api/works/:workKey/episodes/:epId/export", async (c) => {
     const { workKey, epId } = c.req.param();
@@ -2446,8 +2464,11 @@ export function createWebApp(deps: {
     }
   });
 
-  // 生成済み音声ファイル配信（音声拡張子のみ許可・シンボリックリンク検証・非メディアファイル漏洩防止）
-  app.get("/media/*", async (c) => {
+  // 生成済み音声ファイル配信（音声拡張子のみ許可・シンボリックリンク検証・HTTP Range 206対応）
+  const serveMediaHandler = async (c: {
+    req: { path: string; method: string; header: (name: string) => string | undefined };
+    text: (body: string, status?: any) => Response;
+  }) => {
     let relPath: string;
     try {
       relPath = decodeURIComponent(c.req.path.replace(/^\/media\//, ""));
@@ -2481,12 +2502,125 @@ export function createWebApp(deps: {
       if (!st.isFile()) {
         return c.text("Not Found", 404);
       }
-      const buf = await fs.readFile(realTarget);
+      const totalSize = st.size;
       const mime = mimeTypeForAudioExt(ext);
+      const isHead = c.req.method.toUpperCase() === "HEAD";
+      const rangeHeader = c.req.header("range")?.trim();
+
+      if (rangeHeader) {
+        const match = rangeHeader.match(/^bytes=(\d*)-(\d*)$/i);
+        if (!match || (!match[1] && !match[2])) {
+          return new Response("Range Not Satisfiable", {
+            status: 416,
+            headers: {
+              "Content-Range": `bytes */${totalSize}`,
+              "Accept-Ranges": "bytes",
+            },
+          });
+        }
+        let start: number;
+        let end: number;
+        if (!match[1]) {
+          // suffix range: bytes=-500
+          const suffixLen = Number(match[2]);
+          if (!Number.isFinite(suffixLen) || suffixLen <= 0 || totalSize === 0) {
+            return new Response("Range Not Satisfiable", {
+              status: 416,
+              headers: {
+                "Content-Range": `bytes */${totalSize}`,
+                "Accept-Ranges": "bytes",
+              },
+            });
+          }
+          start = Math.max(0, totalSize - suffixLen);
+          end = totalSize - 1;
+        } else {
+          start = Number(match[1]);
+          end = match[2] ? Math.min(Number(match[2]), totalSize - 1) : totalSize - 1;
+        }
+
+        if (
+          !Number.isFinite(start) ||
+          !Number.isFinite(end) ||
+          start < 0 ||
+          start >= totalSize ||
+          end < start
+        ) {
+          return new Response("Range Not Satisfiable", {
+            status: 416,
+            headers: {
+              "Content-Range": `bytes */${totalSize}`,
+              "Accept-Ranges": "bytes",
+            },
+          });
+        }
+
+        const chunkLen = end - start + 1;
+        if (isHead) {
+          return new Response(null, {
+            status: 206,
+            headers: {
+              "Content-Type": mime,
+              "Content-Range": `bytes ${start}-${end}/${totalSize}`,
+              "Content-Length": String(chunkLen),
+              "Accept-Ranges": "bytes",
+              "Cache-Control": "no-store",
+              "X-Content-Type-Options": "nosniff",
+            },
+          });
+        }
+
+        const sliceBuf = Buffer.allocUnsafe(chunkLen);
+        const fh = await fs.open(realTarget, "r");
+        let bytesRead = 0;
+        try {
+          while (bytesRead < chunkLen) {
+            const { bytesRead: n } = await fh.read(
+              sliceBuf,
+              bytesRead,
+              chunkLen - bytesRead,
+              start + bytesRead,
+            );
+            if (n <= 0) break;
+            bytesRead += n;
+          }
+        } finally {
+          await fh.close();
+        }
+
+        return new Response(sliceBuf.subarray(0, bytesRead), {
+          status: 206,
+          headers: {
+            "Content-Type": mime,
+            "Content-Range": `bytes ${start}-${start + bytesRead - 1}/${totalSize}`,
+            "Content-Length": String(bytesRead),
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+          },
+        });
+      }
+
+      if (isHead) {
+        return new Response(null, {
+          status: 200,
+          headers: {
+            "Content-Type": mime,
+            "Content-Length": String(totalSize),
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+          },
+        });
+      }
+
+      const buf = await fs.readFile(realTarget);
       return new Response(buf, {
         status: 200,
         headers: {
           "Content-Type": mime,
+          "Content-Length": String(totalSize),
+          "Accept-Ranges": "bytes",
           "Cache-Control": "no-store",
           "X-Content-Type-Options": "nosniff",
         },
@@ -2494,7 +2628,10 @@ export function createWebApp(deps: {
     } catch {
       return c.text("Not Found", 404);
     }
-  });
+  };
+
+  app.get("/media/*", serveMediaHandler);
+  app.on("HEAD", "/media/*", serveMediaHandler);
 
   // リアルタイム更新通知 (Server-Sent Events)
   app.get("/api/events", (c) =>

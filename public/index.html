@@ -1154,6 +1154,11 @@
             <input id="autoNextEpChk" type="checkbox" checked />
             連続再生
           </label>
+          <label style="font-size:12px; display:flex; align-items:center; gap:4px;" title="スマホ検知時は自動でON。1話分を単一トラックに連結して再生し、画面ロック中やバックグラウンドでも再生を継続します">
+            <input id="bgPlayChk" type="checkbox" />
+            バックグラウンド再生
+            <span id="bgPlayBadge" class="badge" style="display:none; font-size:10px; padding:1px 6px;"></span>
+          </label>
           <button id="openMultiExportBtn" type="button" style="padding:5px 10px; font-size:12px;" title="1話または複数話を選んで音声ファイルをダウンロード（単一連結／エピソード別ZIP）">連結DL</button>
           <span id="progressText" class="progress-text">0 / 0 生成済み</span>
         </div>
@@ -1338,7 +1343,7 @@
   </div>
 
   <div id="toast" class="toast"></div>
-  <audio id="mainAudio" preload="auto"></audio>
+  <audio id="mainAudio" preload="auto" playsinline></audio>
   <audio id="previewAudio" preload="none"></audio>
 
   <script>
@@ -1350,10 +1355,13 @@
       exportFormat: "novelTts.pref.exportFormat",
       exportMode: "novelTts.pref.exportMode",
       playbackRate: "novelTts.pref.playbackRate",
+      bgPlayMode: "novelTts.pref.bgPlayMode",
       lastWorkKey: "novelTts.pref.lastWorkKey",
       bookmarks: "novelTts.bookmarks",
     };
     const EPISODE_TRANSITION_PAUSE_MS = 1500;
+    const SILENT_AUDIO_DATA_URI =
+      "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
 
     function readStorage(key) {
       try {
@@ -1414,11 +1422,69 @@
       return ` [🔖 ${short}]`;
     }
 
+    function detectMobileMode() {
+      try {
+        if (navigator.userAgentData && typeof navigator.userAgentData.mobile === "boolean") {
+          if (navigator.userAgentData.mobile) return true;
+        }
+      } catch {
+        // ignore
+      }
+      const ua = navigator.userAgent || "";
+      if (/Android|iPhone|iPad|iPod|Mobile|Windows Phone|Silk\//i.test(ua)) {
+        return true;
+      }
+      try {
+        if (window.matchMedia && window.matchMedia("(pointer: coarse) and (max-width: 900px)").matches) {
+          return true;
+        }
+      } catch {
+        // ignore
+      }
+      return false;
+    }
+
+    function updateBgPlayBadge() {
+      if (!els.bgPlayBadge || !els.bgPlayChk) return;
+      if (!els.bgPlayChk.checked) {
+        els.bgPlayBadge.style.display = "none";
+        els.bgPlayBadge.textContent = "";
+        els.bgPlayBadge.className = "badge";
+        return;
+      }
+      const curKey = state.workKey && state.episodeId ? `${state.workKey}::${state.episodeId}` : "";
+      els.bgPlayBadge.style.display = "inline-block";
+      if (curKey && state.bgTrackLoadingKey === curKey) {
+        els.bgPlayBadge.textContent = "準備中...";
+        els.bgPlayBadge.className = "badge";
+      } else if (curKey && state.bgTrack && state.bgTrackKey === curKey && !state.bgTrackStale) {
+        els.bgPlayBadge.textContent = state.isMobileMode ? "スマホ連続" : "連続トラック";
+        els.bgPlayBadge.className = "badge live";
+      } else if (state.isMobileMode) {
+        els.bgPlayBadge.textContent = "スマホ自動ON";
+        els.bgPlayBadge.className = "badge live";
+      } else {
+        els.bgPlayBadge.textContent = "連続ON";
+        els.bgPlayBadge.className = "badge";
+      }
+    }
+
     function restoreSavedPreferences() {
       const savedAutoNext = readStorage(AUTO_NEXT_STORAGE_KEY);
       if (savedAutoNext === "0") {
         els.autoNextEpChk.checked = false;
       }
+
+      state.isMobileMode = detectMobileMode();
+      const savedBgPlay = readStorage(PREF_STORAGE_KEYS.bgPlayMode);
+      if (savedBgPlay === "1") {
+        els.bgPlayChk.checked = true;
+      } else if (savedBgPlay === "0") {
+        els.bgPlayChk.checked = false;
+      } else {
+        els.bgPlayChk.checked = state.isMobileMode;
+      }
+      updateBgPlayBadge();
 
       const savedRate = readStorage(PREF_STORAGE_KEYS.playbackRate);
       if (savedRate && [...els.rateSelect.options].some((o) => o.value === savedRate)) {
@@ -1499,6 +1565,24 @@
       lastSpeakersWorkKey: "",
       currentIndex: -1,
       isPlaying: false,
+      isMobileMode: false,
+      playbackMode: "segment",
+      bgTrack: null,
+      bgTrackKey: "",
+      bgTrackLoadedHash: "",
+      bgTrackLoadingKey: "",
+      bgTrackLoadingPromise: null,
+      bgTrackStale: false,
+      bgTrackRefreshTimer: null,
+      nextEpPrefetch: null,
+      nextEpPrefetchKey: "",
+      nextEpPrefetchingKey: "",
+      pendingSeekSec: null,
+      isSwitchingAudioSrc: false,
+      currentWorkTitle: "",
+      currentWorkAuthor: "",
+      currentEpisodeTitle: "",
+      lastMediaPosUpdateAt: 0,
       playSessionId: 0,
       waitingForIndex: -1,
       pauseTimer: null,
@@ -1619,6 +1703,8 @@
       rateSelect: document.getElementById("rateSelect"),
       autoScrollChk: document.getElementById("autoScrollChk"),
       autoNextEpChk: document.getElementById("autoNextEpChk"),
+      bgPlayChk: document.getElementById("bgPlayChk"),
+      bgPlayBadge: document.getElementById("bgPlayBadge"),
       openMultiExportBtn: document.getElementById("openMultiExportBtn"),
       multiExportModal: document.getElementById("multiExportModal"),
       multiExportCountBadge: document.getElementById("multiExportCountBadge"),
@@ -3194,8 +3280,11 @@
         state.episodeFetchStatus = data.episodeFetchStatus ?? null;
       }
 
-      els.workTitle.textContent = data.title || "無題";
-      els.workAuthor.textContent = `${data.author || ""} / ${data.episodeTitle || ""}`;
+      state.currentWorkTitle = data.title || "無題";
+      state.currentWorkAuthor = data.author || "";
+      state.currentEpisodeTitle = data.episodeTitle || "";
+      els.workTitle.textContent = state.currentWorkTitle;
+      els.workAuthor.textContent = `${state.currentWorkAuthor} / ${state.currentEpisodeTitle}`;
 
       renderEpisodeOptions(data.episodes);
 
@@ -3208,6 +3297,25 @@
       renderJobStatus(data.currentJob ?? state.currentJob, data.jobQueue);
       saveBookmark(state.workKey, state.episodeId, data.episodeTitle);
       updateUrlParams();
+
+      const curKey = getEpisodeKey(state.workKey, state.episodeId);
+      const readySegCount = state.segments.filter((s) => Boolean(s?.audioUrl)).length;
+      if (state.bgTrackKey !== curKey) {
+        state.bgTrack = null;
+        state.bgTrackKey = "";
+        state.bgTrackStale = false;
+      } else if (state.bgTrack && state.bgTrack.segmentCount !== readySegCount) {
+        state.bgTrackStale = true;
+      }
+      if (state.nextEpPrefetchKey && state.nextEpPrefetchKey === curKey) {
+        state.nextEpPrefetch = null;
+        state.nextEpPrefetchKey = "";
+      }
+      updateBgPlayBadge();
+      updateMediaSessionMetadata();
+      if (els.bgPlayChk.checked && hasAnyReadyAudio(state.segments)) {
+        prefetchBgTrack(state.workKey, state.episodeId).catch(() => {});
+      }
     }
 
     function clearCurrentWorkView() {
@@ -3220,6 +3328,14 @@
       state.canFetchMore = false;
       state.totalEpisodes = 0;
       state.totalRemoteEpisodes = null;
+      state.currentWorkTitle = "";
+      state.currentWorkAuthor = "";
+      state.currentEpisodeTitle = "";
+      state.bgTrack = null;
+      state.bgTrackKey = "";
+      state.bgTrackStale = false;
+      state.nextEpPrefetch = null;
+      state.nextEpPrefetchKey = "";
       els.workTitle.textContent = "作品未選択";
       els.workAuthor.textContent = "";
       renderEpisodeOptions([]);
@@ -3230,6 +3346,8 @@
       renderReadingDict();
       renderSegments();
       renderJobStatus(state.currentJob);
+      updateBgPlayBadge();
+      updateMediaSessionMetadata();
       updateUrlParams();
     }
 
@@ -3239,6 +3357,12 @@
         clearTimeout(state.fetchMoreHideTimer);
         state.fetchMoreHideTimer = null;
       }
+      clearBgTrackRefreshTimer();
+      state.bgTrack = null;
+      state.bgTrackKey = "";
+      state.bgTrackStale = false;
+      state.nextEpPrefetch = null;
+      state.nextEpPrefetchKey = "";
       state.episodeFetchStatus = null;
       state.currentIndex = -1;
       state.editingSegmentId = null;
@@ -4577,11 +4701,367 @@
       nodes.forEach((el, i) => {
         el.classList.toggle("active", i === state.currentIndex);
       });
-      if (els.autoScrollChk.checked && state.currentIndex >= 0) {
+      if (els.autoScrollChk.checked && state.currentIndex >= 0 && !document.hidden) {
         const target = nodes[state.currentIndex];
         if (target) {
           target.scrollIntoView({ behavior: "smooth", block: "center" });
         }
+      }
+    }
+
+    function getEpisodeKey(workKey, episodeId) {
+      return workKey && episodeId ? `${workKey}::${episodeId}` : "";
+    }
+
+    function hasAnyReadyAudio(segments) {
+      return Array.isArray(segments) && segments.some((s) => Boolean(s?.audioUrl));
+    }
+
+    function clearBgTrackRefreshTimer() {
+      if (state.bgTrackRefreshTimer) {
+        clearTimeout(state.bgTrackRefreshTimer);
+        state.bgTrackRefreshTimer = null;
+      }
+    }
+
+    function scheduleBgTrackRefresh(delayMs = 1500) {
+      clearBgTrackRefreshTimer();
+      if (!els.bgPlayChk.checked) return;
+      const workKey = state.workKey;
+      const episodeId = state.episodeId;
+      if (!workKey || !episodeId) return;
+      state.bgTrackRefreshTimer = setTimeout(() => {
+        state.bgTrackRefreshTimer = null;
+        if (state.workKey !== workKey || state.episodeId !== episodeId) return;
+        if (!els.bgPlayChk.checked) return;
+        if (state.isPlaying && state.playbackMode === "track") return;
+        if (state.currentJob && state.currentJob.running) return;
+        if (!hasAnyReadyAudio(state.segments)) return;
+        prefetchBgTrack(workKey, episodeId, { force: true }).catch(() => {});
+      }, delayMs);
+    }
+
+    function updateMediaSessionMetadata() {
+      if (!("mediaSession" in navigator) || typeof MediaMetadata === "undefined") return;
+      try {
+        if (!state.workKey) {
+          navigator.mediaSession.metadata = null;
+          return;
+        }
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: state.currentEpisodeTitle || state.episodeId || "novel-tts",
+          artist: state.currentWorkAuthor || "novel-tts",
+          album: state.currentWorkTitle || state.workKey || "",
+        });
+      } catch {
+        // ignore unsupported metadata errors
+      }
+    }
+
+    function updateMediaSessionPlaybackState(playbackState) {
+      if (!("mediaSession" in navigator)) return;
+      try {
+        navigator.mediaSession.playbackState = playbackState;
+      } catch {
+        // ignore
+      }
+    }
+
+    function updateMediaSessionPosition(force = false) {
+      if (!("mediaSession" in navigator) || typeof navigator.mediaSession.setPositionState !== "function") {
+        return;
+      }
+      if (state.playbackMode !== "track") return;
+      const now = Date.now();
+      if (!force && now - state.lastMediaPosUpdateAt < 1000) return;
+      const duration = els.mainAudio.duration;
+      const position = els.mainAudio.currentTime;
+      const playbackRate = els.mainAudio.playbackRate || 1;
+      if (!Number.isFinite(duration) || duration <= 0 || !Number.isFinite(position)) return;
+      state.lastMediaPosUpdateAt = now;
+      try {
+        navigator.mediaSession.setPositionState({
+          duration,
+          playbackRate: playbackRate > 0 ? playbackRate : 1,
+          position: Math.max(0, Math.min(duration, position)),
+        });
+      } catch {
+        // ignore
+      }
+    }
+
+    function setupMediaSessionHandlers() {
+      if (!("mediaSession" in navigator)) return;
+      const setHandler = (action, handler) => {
+        try {
+          navigator.mediaSession.setActionHandler(action, handler);
+        } catch {
+          // unsupported action in this browser
+        }
+      };
+      setHandler("play", () => {
+        els.playBtn.click();
+      });
+      setHandler("pause", () => {
+        clearPauseTimer();
+        state.isPlaying = false;
+        els.mainAudio.pause();
+        updateMediaSessionPlaybackState("paused");
+      });
+      setHandler("stop", () => {
+        stopPlayback();
+      });
+      setHandler("previoustrack", () => {
+        if (state.segments.length === 0) return;
+        const targetIdx = Math.max(0, state.currentIndex > 0 ? state.currentIndex - 1 : 0);
+        window.playFrom(targetIdx);
+      });
+      setHandler("nexttrack", () => {
+        if (state.segments.length === 0) return;
+        const nextIdx = state.currentIndex + 1;
+        if (nextIdx < state.segments.length) {
+          window.playFrom(nextIdx);
+        } else if (els.autoNextEpChk.checked) {
+          advanceToNextEpisodeIfReady(state.playSessionId, 0).catch((err) => {
+            console.error("MediaSession nexttrack failed:", err);
+            stopPlayback();
+          });
+        }
+      });
+      setHandler("seekbackward", (details) => {
+        if (state.playbackMode !== "track" || !Number.isFinite(els.mainAudio.duration)) return;
+        const offset = Number(details?.seekOffset) || 10;
+        els.mainAudio.currentTime = Math.max(0, els.mainAudio.currentTime - offset);
+        syncActiveSegmentFromTrackTime();
+        updateMediaSessionPosition(true);
+      });
+      setHandler("seekforward", (details) => {
+        if (state.playbackMode !== "track" || !Number.isFinite(els.mainAudio.duration)) return;
+        const offset = Number(details?.seekOffset) || 10;
+        els.mainAudio.currentTime = Math.min(els.mainAudio.duration, els.mainAudio.currentTime + offset);
+        syncActiveSegmentFromTrackTime();
+        updateMediaSessionPosition(true);
+      });
+      setHandler("seekto", (details) => {
+        if (state.playbackMode !== "track" || typeof details?.seekTime !== "number") return;
+        const dur = Number.isFinite(els.mainAudio.duration) ? els.mainAudio.duration : details.seekTime;
+        els.mainAudio.currentTime = Math.max(0, Math.min(dur, details.seekTime));
+        syncActiveSegmentFromTrackTime();
+        updateMediaSessionPosition(true);
+      });
+    }
+
+    async function fetchPlaybackTrack(workKey, episodeId) {
+      const track = await apiJson(
+        `/api/works/${encodeURIComponent(workKey)}/episodes/${encodeURIComponent(episodeId)}/playback-track`,
+      );
+      if (!track || !isSafeSameOriginUrl(track.audioUrl) || !Array.isArray(track.segments)) {
+        throw new Error("連続再生トラックの応答が不正です");
+      }
+      return track;
+    }
+
+    function prefetchBgTrack(workKey = state.workKey, episodeId = state.episodeId, opts = {}) {
+      if (!els.bgPlayChk.checked && !opts.force) return Promise.resolve(null);
+      if (!workKey || !episodeId) return Promise.resolve(null);
+      if (
+        workKey === state.workKey &&
+        episodeId === state.episodeId &&
+        !hasAnyReadyAudio(state.segments)
+      ) {
+        return Promise.resolve(null);
+      }
+      const key = getEpisodeKey(workKey, episodeId);
+      if (!opts.force && state.bgTrack && state.bgTrackKey === key && !state.bgTrackStale) {
+        return Promise.resolve(state.bgTrack);
+      }
+      if (!opts.force && state.bgTrackLoadingPromise && state.bgTrackLoadingKey === key) {
+        return state.bgTrackLoadingPromise;
+      }
+
+      state.bgTrackLoadingKey = key;
+      updateBgPlayBadge();
+      const promise = fetchPlaybackTrack(workKey, episodeId)
+        .then((track) => {
+          if (getEpisodeKey(state.workKey, state.episodeId) === key) {
+            state.bgTrack = track;
+            state.bgTrackKey = key;
+            state.bgTrackStale = false;
+          }
+          return track;
+        })
+        .catch((err) => {
+          console.error("Background playback track fetch failed:", err);
+          return null;
+        })
+        .finally(() => {
+          if (state.bgTrackLoadingKey === key) {
+            state.bgTrackLoadingKey = "";
+            state.bgTrackLoadingPromise = null;
+          }
+          updateBgPlayBadge();
+        });
+      state.bgTrackLoadingPromise = promise;
+      return promise;
+    }
+
+    function maybePrefetchNextEpisodeForBg() {
+      if (!els.bgPlayChk.checked || !els.autoNextEpChk.checked) return;
+      if (state.playbackMode !== "track" || !state.workKey || !state.episodeId) return;
+      const dur = els.mainAudio.duration;
+      const cur = els.mainAudio.currentTime;
+      if (!Number.isFinite(dur) || dur <= 0) return;
+      const remainingSec = dur - cur;
+      if (remainingSec > 20 && cur / dur < 0.75) return;
+
+      const epIdx = state.episodes.findIndex((e) => e.episodeId === state.episodeId);
+      const nextEp = epIdx >= 0 ? state.episodes[epIdx + 1] : null;
+      if (!nextEp) return;
+      const nextKey = getEpisodeKey(state.workKey, nextEp.episodeId);
+      if (state.nextEpPrefetchKey === nextKey || state.nextEpPrefetchingKey === nextKey) return;
+
+      const workKey = state.workKey;
+      state.nextEpPrefetchingKey = nextKey;
+      (async () => {
+        try {
+          const nextData = await fetchEpisodePayload(nextEp.episodeId);
+          if (!nextData || state.workKey !== workKey || !hasAnyReadyAudio(nextData.segments)) {
+            return;
+          }
+          const nextTrack = await fetchPlaybackTrack(workKey, nextEp.episodeId);
+          if (state.workKey !== workKey) return;
+          state.nextEpPrefetch = {
+            workKey,
+            episodeId: nextEp.episodeId,
+            data: nextData,
+            track: nextTrack,
+          };
+          state.nextEpPrefetchKey = nextKey;
+        } catch {
+          // ignore prefetch failures; fallback handles transition on ended
+        } finally {
+          if (state.nextEpPrefetchingKey === nextKey) {
+            state.nextEpPrefetchingKey = "";
+          }
+        }
+      })();
+    }
+
+    function findTrackTimingForSegment(track, segId) {
+      if (!track || !Array.isArray(track.segments)) return null;
+      return track.segments.find((t) => t.id === segId) || null;
+    }
+
+    function syncActiveSegmentFromTrackTime() {
+      if (state.playbackMode !== "track" || !state.bgTrack || !Array.isArray(state.bgTrack.segments)) {
+        return;
+      }
+      const timings = state.bgTrack.segments;
+      if (timings.length === 0) return;
+      const posMs = els.mainAudio.currentTime * 1000;
+      let matched = timings[0];
+      for (let i = 0; i < timings.length; i++) {
+        if (timings[i].startMs <= posMs + 80) {
+          matched = timings[i];
+        } else {
+          break;
+        }
+      }
+      if (!matched) return;
+      const segIdx = state.segments.findIndex((s) => s.id === matched.id);
+      if (segIdx >= 0 && segIdx !== state.currentIndex) {
+        state.currentIndex = segIdx;
+        highlightActive();
+      }
+    }
+
+    function playSingleSegment(index, seg) {
+      if (!isSafeSameOriginUrl(seg.audioUrl)) {
+        stopPlayback();
+        showToast("音声URLが不正のため再生できません");
+        return;
+      }
+      state.playbackMode = "segment";
+      state.bgTrackLoadedHash = "";
+      state.pendingSeekSec = null;
+      state.waitingForIndex = -1;
+      const rate = Number(els.rateSelect.value || "1");
+      state.isSwitchingAudioSrc = true;
+      els.mainAudio.src = appendCacheBuster(seg.audioUrl);
+      els.mainAudio.defaultPlaybackRate = rate;
+      els.mainAudio.playbackRate = rate;
+      state.isSwitchingAudioSrc = false;
+      updateMediaSessionMetadata();
+      els.mainAudio.play().catch((err) => {
+        if (err?.name === "AbortError") return;
+        console.error("Playback failed:", err);
+        state.isPlaying = false;
+        updateMediaSessionPlaybackState("paused");
+        showToast(`再生に失敗しました: ${err?.message || "ブラウザの再生制限またはファイル欠損"}`);
+      });
+    }
+
+    function startBgTrackAtIndex(track, index, sessionId) {
+      if (sessionId !== state.playSessionId || !state.isPlaying) return false;
+      const seg = state.segments[index];
+      if (!seg) return false;
+      const timing = findTrackTimingForSegment(track, seg.id);
+      if (!timing || !isSafeSameOriginUrl(track.audioUrl)) {
+        return false;
+      }
+      const startSec = Math.max(0, (timing.startMs || 0) / 1000);
+      const rate = Number(els.rateSelect.value || "1");
+      state.playbackMode = "track";
+      state.waitingForIndex = -1;
+      state.currentIndex = index;
+      highlightActive();
+      updateMediaSessionMetadata();
+
+      const sameTrackLoaded =
+        state.bgTrackLoadedHash === track.trackHash &&
+        Boolean(els.mainAudio.getAttribute("src")) &&
+        els.mainAudio.readyState >= 1;
+
+      if (sameTrackLoaded) {
+        state.pendingSeekSec = null;
+        try {
+          els.mainAudio.currentTime = startSec;
+        } catch {
+          state.pendingSeekSec = startSec;
+        }
+        els.mainAudio.defaultPlaybackRate = rate;
+        els.mainAudio.playbackRate = rate;
+      } else {
+        state.isSwitchingAudioSrc = true;
+        state.bgTrackLoadedHash = track.trackHash;
+        state.pendingSeekSec = startSec > 0.05 ? startSec : null;
+        els.mainAudio.src = track.audioUrl;
+        els.mainAudio.defaultPlaybackRate = rate;
+        els.mainAudio.playbackRate = rate;
+        state.isSwitchingAudioSrc = false;
+      }
+
+      els.mainAudio.play().catch((err) => {
+        if (err?.name === "AbortError") return;
+        console.error("Background track playback failed:", err);
+        state.isPlaying = false;
+        updateMediaSessionPlaybackState("paused");
+        showToast(`再生に失敗しました: ${err?.message || "ブラウザの再生制限またはファイル欠損"}`);
+      });
+      return true;
+    }
+
+    function unlockAudioForAsyncBgPlay() {
+      try {
+        state.isSwitchingAudioSrc = true;
+        els.mainAudio.src = SILENT_AUDIO_DATA_URI;
+        state.isSwitchingAudioSrc = false;
+        const p = els.mainAudio.play();
+        if (p && typeof p.catch === "function") {
+          p.catch(() => {});
+        }
+      } catch {
+        state.isSwitchingAudioSrc = false;
       }
     }
 
@@ -4600,6 +5080,7 @@
     window.playFrom = function (index) {
       clearPauseTimer();
       state.playSessionId++;
+      const sessionId = state.playSessionId;
       if (index < 0 || index >= state.segments.length) {
         stopPlayback();
         return;
@@ -4613,22 +5094,32 @@
         state.waitingForIndex = index;
         return;
       }
-      if (!isSafeSameOriginUrl(seg.audioUrl)) {
-        stopPlayback();
-        showToast("音声URLが不正のため再生できません");
+
+      if (els.bgPlayChk.checked) {
+        const curKey = getEpisodeKey(state.workKey, state.episodeId);
+        if (
+          state.bgTrack &&
+          state.bgTrackKey === curKey &&
+          !state.bgTrackStale &&
+          findTrackTimingForSegment(state.bgTrack, seg.id)
+        ) {
+          if (startBgTrackAtIndex(state.bgTrack, index, sessionId)) {
+            return;
+          }
+        }
+        // トラック生成完了を待つ間にモバイルブラウザのユーザージェスチャ権限を保持する
+        unlockAudioForAsyncBgPlay();
+        prefetchBgTrack(state.workKey, state.episodeId, { force: state.bgTrackStale }).then((track) => {
+          if (sessionId !== state.playSessionId || !state.isPlaying) return;
+          if (track && startBgTrackAtIndex(track, index, sessionId)) {
+            return;
+          }
+          playSingleSegment(index, seg);
+        });
         return;
       }
-      state.waitingForIndex = -1;
-      const rate = Number(els.rateSelect.value || "1");
-      els.mainAudio.src = appendCacheBuster(seg.audioUrl);
-      els.mainAudio.defaultPlaybackRate = rate;
-      els.mainAudio.playbackRate = rate;
-      els.mainAudio.play().catch((err) => {
-        if (err?.name === "AbortError") return;
-        console.error("Playback failed:", err);
-        state.isPlaying = false;
-        showToast(`再生に失敗しました: ${err?.message || "ブラウザの再生制限またはファイル欠損"}`);
-      });
+
+      playSingleSegment(index, seg);
     };
 
     function stopPlayback() {
@@ -4636,9 +5127,15 @@
       state.playSessionId++;
       state.isPlaying = false;
       state.waitingForIndex = -1;
+      state.playbackMode = "segment";
+      state.bgTrackLoadedHash = "";
+      state.pendingSeekSec = null;
+      state.isSwitchingAudioSrc = true;
       els.mainAudio.pause();
       els.mainAudio.removeAttribute("src");
       els.mainAudio.load();
+      state.isSwitchingAudioSrc = false;
+      updateMediaSessionPlaybackState("none");
     }
 
     async function fetchEpisodePayload(episodeId) {
@@ -4658,20 +5155,27 @@
         return;
       }
 
-      // インターバル待機と並行して次エピソードのデータを先読み
+      const workKey = state.workKey;
+      const wantBgTrack = Boolean(els.bgPlayChk.checked);
+      // インターバル待機と並行して次エピソードのデータ（および必要なら連続トラック）を先読み
       const nextDataPromise = fetchEpisodePayload(nextEp.episodeId).catch(() => null);
-      const waitedOk = await new Promise((resolve) => {
-        state.pauseTimerResolve = resolve;
-        state.pauseTimer = setTimeout(() => {
-          state.pauseTimer = null;
-          state.pauseTimerResolve = null;
-          resolve(true);
-        }, delayMs);
-      });
+      const nextTrackPromise = wantBgTrack
+        ? fetchPlaybackTrack(workKey, nextEp.episodeId).catch(() => null)
+        : Promise.resolve(null);
 
-      if (!waitedOk || sessionId !== state.playSessionId || !state.isPlaying) return;
+      if (delayMs > 0) {
+        const waitedOk = await new Promise((resolve) => {
+          state.pauseTimerResolve = resolve;
+          state.pauseTimer = setTimeout(() => {
+            state.pauseTimer = null;
+            state.pauseTimerResolve = null;
+            resolve(true);
+          }, delayMs);
+        });
+        if (!waitedOk || sessionId !== state.playSessionId || !state.isPlaying) return;
+      }
 
-      const nextData = await nextDataPromise;
+      const [nextData, nextTrack] = await Promise.all([nextDataPromise, nextTrackPromise]);
       if (sessionId !== state.playSessionId || !state.isPlaying) return;
 
       if (!nextData || !Array.isArray(nextData.segments) || nextData.segments.length === 0 || !nextData.segments[0]?.audioUrl) {
@@ -4683,14 +5187,63 @@
       state.episodeId = nextEp.episodeId;
       state.currentIndex = -1;
       state.editingSegmentId = null;
+      if (nextTrack) {
+        state.bgTrack = nextTrack;
+        state.bgTrackKey = getEpisodeKey(workKey, nextEp.episodeId);
+        state.bgTrackStale = false;
+      }
       applyLoadedEpisodeData(nextData);
       showToast(`次の話へ移動: ${nextEp.title}`);
       window.playFrom(0);
     }
 
-    els.mainAudio.addEventListener("error", () => {
+    els.mainAudio.addEventListener("loadedmetadata", () => {
+      if (state.playbackMode === "track" && state.pendingSeekSec !== null) {
+        const target = state.pendingSeekSec;
+        state.pendingSeekSec = null;
+        if (Number.isFinite(els.mainAudio.duration) && els.mainAudio.duration > 0) {
+          els.mainAudio.currentTime = Math.max(0, Math.min(els.mainAudio.duration - 0.05, target));
+        } else {
+          els.mainAudio.currentTime = target;
+        }
+      }
+      updateMediaSessionPosition(true);
+    });
+
+    els.mainAudio.addEventListener("timeupdate", () => {
+      if (state.playbackMode !== "track" || !state.isPlaying) return;
+      syncActiveSegmentFromTrackTime();
+      updateMediaSessionPosition(false);
+      maybePrefetchNextEpisodeForBg();
+    });
+
+    els.mainAudio.addEventListener("play", () => {
+      if (state.isSwitchingAudioSrc) return;
+      if (els.mainAudio.getAttribute("src") === SILENT_AUDIO_DATA_URI) return;
+      state.isPlaying = true;
+      updateMediaSessionPlaybackState("playing");
+      updateMediaSessionPosition(true);
+    });
+
+    els.mainAudio.addEventListener("pause", () => {
+      if (state.isSwitchingAudioSrc || els.mainAudio.ended) return;
+      if (els.mainAudio.getAttribute("src") === SILENT_AUDIO_DATA_URI) return;
       if (!els.mainAudio.getAttribute("src")) return;
+      if (state.playbackMode === "track" || !state.pauseTimer) {
+        state.isPlaying = false;
+        updateMediaSessionPlaybackState("paused");
+      }
+    });
+
+    els.mainAudio.addEventListener("ratechange", () => {
+      updateMediaSessionPosition(true);
+    });
+
+    els.mainAudio.addEventListener("error", () => {
+      if (state.isSwitchingAudioSrc || !els.mainAudio.getAttribute("src")) return;
+      if (els.mainAudio.getAttribute("src") === SILENT_AUDIO_DATA_URI) return;
       state.isPlaying = false;
+      updateMediaSessionPlaybackState("paused");
       showToast("音声ファイルの読み込みに失敗しました（再合成をお試しください）");
     });
 
@@ -4700,24 +5253,75 @@
     });
 
     els.mainAudio.addEventListener("ended", () => {
+      if (els.mainAudio.getAttribute("src") === SILENT_AUDIO_DATA_URI) return;
       if (!state.isPlaying) return;
+      const sessionId = state.playSessionId;
+
+      if (state.playbackMode === "track") {
+        if (!els.autoNextEpChk.checked) {
+          state.isPlaying = false;
+          updateMediaSessionPlaybackState("paused");
+          return;
+        }
+        const epIdx = state.episodes.findIndex((e) => e.episodeId === state.episodeId);
+        const nextEp = epIdx >= 0 ? state.episodes[epIdx + 1] : null;
+        if (!nextEp) {
+          stopPlayback();
+          showToast("最終話まで再生を完了しました");
+          return;
+        }
+        const nextKey = getEpisodeKey(state.workKey, nextEp.episodeId);
+        if (
+          state.nextEpPrefetch &&
+          state.nextEpPrefetchKey === nextKey &&
+          state.nextEpPrefetch.track &&
+          isSafeSameOriginUrl(state.nextEpPrefetch.track.audioUrl)
+        ) {
+          // 画面ロック中でも途切れないよう、先読み済み次話トラックへ同期切替する
+          const pref = state.nextEpPrefetch;
+          state.nextEpPrefetch = null;
+          state.nextEpPrefetchKey = "";
+          state.episodeId = pref.episodeId;
+          state.bgTrack = pref.track;
+          state.bgTrackKey = nextKey;
+          state.bgTrackStale = false;
+          state.currentIndex = 0;
+          state.editingSegmentId = null;
+          applyLoadedEpisodeData(pref.data);
+          showToast(`次の話へ移動: ${pref.data.episodeTitle || nextEp.title}`);
+          if (!startBgTrackAtIndex(pref.track, 0, sessionId)) {
+            window.playFrom(0);
+          }
+          return;
+        }
+        advanceToNextEpisodeIfReady(sessionId, document.hidden ? 0 : EPISODE_TRANSITION_PAUSE_MS).catch((err) => {
+          console.error("Auto-next episode failed:", err);
+          stopPlayback();
+        });
+        return;
+      }
+
       const currentSeg = state.segments[state.currentIndex];
       const pauseMs = currentSeg?.pauseAfterMs ?? 300;
       const nextIdx = state.currentIndex + 1;
-      const sessionId = state.playSessionId;
 
       if (nextIdx >= state.segments.length) {
         if (els.autoNextEpChk.checked) {
-          advanceToNextEpisodeIfReady(sessionId, EPISODE_TRANSITION_PAUSE_MS).catch((err) => {
+          advanceToNextEpisodeIfReady(sessionId, document.hidden ? 0 : EPISODE_TRANSITION_PAUSE_MS).catch((err) => {
             console.error("Auto-next episode failed:", err);
             stopPlayback();
           });
         } else {
           state.isPlaying = false;
+          updateMediaSessionPlaybackState("paused");
         }
         return;
       }
       clearPauseTimer();
+      if (document.hidden) {
+        window.playFrom(nextIdx);
+        return;
+      }
       state.pauseTimer = setTimeout(() => {
         state.pauseTimer = null;
         if (state.isPlaying && sessionId === state.playSessionId) {
@@ -4730,13 +5334,29 @@
       if (state.isPlaying && !els.mainAudio.paused) return;
       clearPauseTimer();
       const curSeg = state.segments[state.currentIndex];
-      if (
+      const curSrc = els.mainAudio.getAttribute("src");
+      const canResumeTrack =
+        els.bgPlayChk.checked &&
+        state.playbackMode === "track" &&
+        state.bgTrack &&
+        state.bgTrackKey === getEpisodeKey(state.workKey, state.episodeId) &&
+        !state.bgTrackStale &&
+        els.mainAudio.paused &&
+        !els.mainAudio.ended &&
+        Boolean(curSrc) &&
+        curSrc !== SILENT_AUDIO_DATA_URI;
+      const canResumeSegment =
+        !els.bgPlayChk.checked &&
+        state.playbackMode === "segment" &&
         state.currentIndex >= 0 &&
         curSeg?.audioUrl &&
         els.mainAudio.paused &&
-        els.mainAudio.getAttribute("src") &&
-        state.waitingForIndex === -1
-      ) {
+        !els.mainAudio.ended &&
+        Boolean(curSrc) &&
+        curSrc !== SILENT_AUDIO_DATA_URI &&
+        state.waitingForIndex === -1;
+
+      if (canResumeTrack || canResumeSegment) {
         state.isPlaying = true;
         const rate = Number(els.rateSelect.value || "1");
         els.mainAudio.defaultPlaybackRate = rate;
@@ -4744,6 +5364,7 @@
         els.mainAudio.play().catch((err) => {
           if (err?.name === "AbortError") return;
           state.isPlaying = false;
+          updateMediaSessionPlaybackState("paused");
           showToast(`再生の再開に失敗しました: ${err?.message || err}`);
         });
       } else {
@@ -4762,7 +5383,31 @@
       } catch {
         // ignore storage errors
       }
+      if (els.autoNextEpChk.checked && state.playbackMode === "track" && state.isPlaying) {
+        maybePrefetchNextEpisodeForBg();
+      }
     });
+    els.bgPlayChk.addEventListener("change", () => {
+      writeStorage(PREF_STORAGE_KEYS.bgPlayMode, els.bgPlayChk.checked ? "1" : "0");
+      updateBgPlayBadge();
+      if (els.bgPlayChk.checked) {
+        showToast("バックグラウンド再生をONにしました（画面ロック中も1話連続トラックで再生します）");
+        if (state.workKey && state.episodeId && hasAnyReadyAudio(state.segments)) {
+          prefetchBgTrack(state.workKey, state.episodeId).catch(() => {});
+        }
+      } else {
+        showToast("バックグラウンド再生をOFFにしました（通常セグメント再生）");
+        if (state.isPlaying && state.playbackMode === "track") {
+          window.playFrom(Math.max(0, state.currentIndex));
+        }
+      }
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && state.currentIndex >= 0) {
+        highlightActive();
+      }
+    });
+    setupMediaSessionHandlers();
     els.rateSelect.addEventListener("change", () => {
       const rate = Number(els.rateSelect.value || "1");
       els.mainAudio.defaultPlaybackRate = rate;
@@ -4802,6 +5447,12 @@
 
     els.epSelect.addEventListener("change", async () => {
       stopPlayback();
+      clearBgTrackRefreshTimer();
+      state.bgTrack = null;
+      state.bgTrackKey = "";
+      state.bgTrackStale = false;
+      state.nextEpPrefetch = null;
+      state.nextEpPrefetchKey = "";
       state.episodeId = els.epSelect.value;
       state.currentIndex = -1;
       state.editingSegmentId = null;
@@ -4809,6 +5460,7 @@
     });
 
     els.reloadBtn.addEventListener("click", async () => {
+      state.bgTrackStale = true;
       await loadWorks(true);
       await loadEpisode();
     });
@@ -5908,12 +6560,16 @@
             ev.workKey === state.workKey &&
             ev.episodeId === state.episodeId
           ) {
+            state.bgTrackStale = true;
+            updateBgPlayBadge();
             if (!state.editingSegmentId) await loadEpisode();
           } else if (
             ev.type === "segment_ready" &&
             ev.workKey === state.workKey &&
             ev.episodeId === state.episodeId
           ) {
+            state.bgTrackStale = true;
+            updateBgPlayBadge();
             const idx = state.segments.findIndex((s) => s.id === ev.segmentId);
             if (idx >= 0) {
               const wasReady = Boolean(state.segments[idx].audioUrl);
@@ -5932,6 +6588,8 @@
               }
               if (state.isPlaying && state.waitingForIndex === idx) {
                 window.playFrom(idx);
+              } else if (!state.currentJob?.running) {
+                scheduleBgTrackRefresh(1500);
               }
             } else if (!state.editingSegmentId) {
               await loadEpisode();
