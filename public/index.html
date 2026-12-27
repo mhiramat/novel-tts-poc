@@ -78,6 +78,22 @@
       flex-wrap: wrap;
       gap: 8px;
       align-items: center;
+      max-width: 100%;
+    }
+    .selectors select {
+      max-width: 260px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    @media (max-width: 720px) {
+      header {
+        position: static;
+        padding: 10px 12px;
+      }
+      .selectors select {
+        max-width: 100%;
+        flex: 1 1 140px;
+      }
     }
     select, button, input[type="text"], input[type="number"], textarea {
       font-family: inherit;
@@ -391,7 +407,7 @@
     }
     .controls {
       position: sticky;
-      top: 58px;
+      top: calc(var(--header-height, 58px) + 8px);
       z-index: 10;
       background: var(--surface);
       border: 1px solid var(--border);
@@ -437,6 +453,7 @@
     .segment {
       border-left: 4px solid var(--narration-bar);
       padding: 10px 14px;
+      scroll-margin-top: calc(var(--header-height, 58px) + 80px);
       border-radius: 6px;
       background: #fcfbf9;
       cursor: pointer;
@@ -5618,7 +5635,22 @@
       };
     }
 
+    function syncStickyHeaderOffset() {
+      const headerEl = document.querySelector("header");
+      if (!headerEl) return;
+      const isSticky = window.getComputedStyle(headerEl).position === "sticky";
+      const h = isSticky ? Math.ceil(headerEl.getBoundingClientRect().height) : 0;
+      document.documentElement.style.setProperty("--header-height", `${h}px`);
+    }
+
     (async function init() {
+      syncStickyHeaderOffset();
+      const headerEl = document.querySelector("header");
+      if (headerEl && typeof ResizeObserver !== "undefined") {
+        new ResizeObserver(syncStickyHeaderOffset).observe(headerEl);
+      }
+      window.addEventListener("resize", syncStickyHeaderOffset);
+
       restoreSavedPreferences();
       const params = new URLSearchParams(window.location.search);
       const hasExplicitEpParam = Boolean(params.get("ep"));
