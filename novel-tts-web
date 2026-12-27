@@ -17,10 +17,6 @@ while [[ -L "$SOURCE_PATH" ]]; do
 done
 ROOT_DIR="$(cd -P "$(dirname "$SOURCE_PATH")" && pwd)"
 
-DATA_DIR="${NOVEL_DATA_DIR:-$ROOT_DIR/data}"
-PID_FILE="${NOVEL_WEB_PID_FILE:-$DATA_DIR/web-player.pid}"
-LOG_FILE="${NOVEL_WEB_LOG_FILE:-$DATA_DIR/web-player.log}"
-
 ACTION="start"
 DO_BUILD=0
 OPT_LAN=0
@@ -94,7 +90,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# .env があれば読み込む（既に設定済みの環境変数は上書きしない）
+# .env があれば読み込む（既に設定済みの環境変数は上書きしない・危険なシステム変数は無視）
 load_dotenv() {
   local env_file="$ROOT_DIR/.env"
   [[ -f "$env_file" ]] || return 0
@@ -104,19 +100,38 @@ load_dotenv() {
     if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
       local key="${BASH_REMATCH[2]}"
       local val="${BASH_REMATCH[3]}"
+      # セキュリティ上危険な実行環境変数は .env から取り込まない
+      case "$key" in
+        PATH|LD_PRELOAD|LD_LIBRARY_PATH|NODE_OPTIONS|BASH_ENV|ENV|IFS|SHELLOPTS|BASHOPTS|CDPATH|GLOBIGNORE|PERL5OPT|PYTHONSTARTUP|PYTHONPATH)
+          continue
+          ;;
+      esac
       # 既に環境変数として与えられていればそちらを優先
       if [[ -z "${!key+x}" ]]; then
-        # 前後の単一・二重引用符を軽く剥がす
-        if [[ "$val" =~ ^\"(.*)\"$ ]]; then
+        # 前後空白トリム
+        val="${val#"${val%%[![:space:]]*}"}"
+        val="${val%"${val##*[![:space:]]}"}"
+        # 引用符付きなら中身を抽出、引用符なしならインラインコメント (# ...) を除去
+        if [[ "$val" =~ ^\"([^\"]*)\"([[:space:]]*#.*)?$ ]]; then
           val="${BASH_REMATCH[1]}"
-        elif [[ "$val" =~ ^\'(.*)\'$ ]]; then
+        elif [[ "$val" =~ ^\'([^\']*)\'([[:space:]]*#.*)?$ ]]; then
           val="${BASH_REMATCH[1]}"
+        else
+          val="${val%%[[:space:]]#*}"
+          val="${val%"${val##*[![:space:]]}"}"
         fi
         export "$key=$val"
       fi
     fi
   done < "$env_file"
 }
+
+# 全アクション共通で .env を先に読み込み、DATA_DIR / PID_FILE / LOG_FILE を Node 側と一致させる
+load_dotenv
+DATA_DIR="${NOVEL_DATA_DIR:-$ROOT_DIR/data}"
+PID_FILE="${NOVEL_WEB_PID_FILE:-$DATA_DIR/web-player.pid}"
+LOG_FILE="${NOVEL_WEB_LOG_FILE:-$DATA_DIR/web-player.log}"
+LOCK_FILE="$DATA_DIR/.web-player.lock"
 
 is_target_pid() {
   local pid="$1"
@@ -132,9 +147,9 @@ is_target_pid() {
   [[ "$cmdline" == *"--web-only"* ]] || return 1
   [[ "$cmdline" == *"dist/index.js"* || "$cmdline" == *"src/index.ts"* ]] || return 1
 
-  # このリポジトリに属するプロセスのみ対象にする
+  # このリポジトリに属するプロセスのみ対象にする（前方一致する別チェックアウトの誤検知を防ぐ）
   cwd="$(readlink -f "/proc/$pid/cwd" 2>/dev/null || true)"
-  if [[ "$cmdline" == *"$ROOT_DIR"* || "$cwd" == "$ROOT_DIR" ]]; then
+  if [[ "$cmdline" == *"$ROOT_DIR/"* || "$cwd" == "$ROOT_DIR" ]]; then
     return 0
   fi
   return 1
@@ -175,12 +190,15 @@ detect_url_for_pid() {
     addr="$(ss -tlnp 2>/dev/null | awk -v p="pid=$pid," '$0 ~ p {print $4; exit}')"
   fi
   if [[ -n "$addr" ]]; then
+    addr="${addr/#\*:/127.0.0.1:}"
+    addr="${addr/#0.0.0.0:/127.0.0.1:}"
+    addr="${addr/#\[::\]:/127.0.0.1:}"
     echo "http://$addr"
     return 0
   fi
   if [[ -f "$LOG_FILE" ]]; then
     local logged
-    logged="$(grep -oE 'http://[^[:space:]]+' "$LOG_FILE" | tail -n 1 || true)"
+    logged="$(grep -E '^\[novel-tts-mcp\] Web Player running at http://[^[:space:]]+' "$LOG_FILE" | tail -n 1 | awk '{print $NF}' || true)"
     if [[ -n "$logged" ]]; then
       echo "$logged"
       return 0
@@ -235,6 +253,15 @@ stop_server() {
 }
 
 start_server() {
+  mkdir -p "$DATA_DIR"
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+      echo "エラー: 別の novel-tts-web 起動処理が実行中です。" >&2
+      exit 1
+    fi
+  fi
+
   local -a pids=()
   mapfile -t pids < <(find_running_pids)
 
@@ -246,19 +273,33 @@ start_server() {
     exit 1
   fi
 
-  load_dotenv
   if [[ "$OPT_LAN" -eq 1 ]]; then
     export PLAYER_HOST="0.0.0.0"
+  fi
+  # ループバック以外で公開する場合は、明示オプトアウトがない限り一時トークン認証を自動有効化
+  local effective_host="${PLAYER_HOST:-127.0.0.1}"
+  if [[ "$effective_host" != "127.0.0.1" && "$effective_host" != "localhost" && "$effective_host" != "::1" ]]; then
+    if [[ -z "${PLAYER_AUTH_TOKEN:-}" && "${PLAYER_ALLOW_UNAUTHENTICATED_LAN:-0}" != "1" ]]; then
+      echo "情報: ループバック以外 ($effective_host) で待ち受けるため、一時トークン認証を自動有効化します。" >&2
+      export PLAYER_AUTH_TOKEN="auto"
+    fi
   fi
   if [[ "$OPT_TOKEN" -eq 1 && -z "${PLAYER_AUTH_TOKEN:-}" ]]; then
     export PLAYER_AUTH_TOKEN="auto"
   fi
-  mkdir -p "$DATA_DIR"
 
   if [[ "$DO_BUILD" -eq 1 || ! -f "$ROOT_DIR/dist/index.js" ]]; then
     echo "ビルドを実行しています..."
     (cd "$ROOT_DIR" && npm run build)
   fi
+
+  if [[ -L "$LOG_FILE" ]]; then
+    echo "エラー: ログファイルがシンボリックリンクのため起動を中止します: $LOG_FILE" >&2
+    exit 1
+  fi
+  # TOCTOU を防ぐため作成前から umask 077 で保護し、既存ログも 600 を強制
+  (umask 077 && touch "$LOG_FILE")
+  chmod 600 "$LOG_FILE"
 
   local start_line=1
   if [[ -f "$LOG_FILE" ]]; then
@@ -269,9 +310,6 @@ start_server() {
     echo ""
     echo "=== [$(date '+%Y-%m-%d %H:%M:%S')] Starting novel-tts-mcp Web Player ==="
   } >> "$LOG_FILE"
-  if [[ -n "${PLAYER_AUTH_TOKEN:-}" ]]; then
-    chmod 600 "$LOG_FILE" 2>/dev/null || true
-  fi
 
   local pid
   (
@@ -295,8 +333,8 @@ start_server() {
       rm -f "$PID_FILE"
       exit 1
     fi
-    url="$(tail -n +$start_line "$LOG_FILE" | grep -oE 'Web Player running at http://[^[:space:]]+' | tail -n 1 | awk '{print $NF}' || true)"
-    if [[ -n "$url" ]] && tail -n +$start_line "$LOG_FILE" | grep -q 'Data directory:'; then
+    url="$(tail -n +$start_line "$LOG_FILE" | awk '/^\[novel-tts-mcp\] Web Player running at http:\/\// {u=$NF} END {print u}')"
+    if [[ -n "$url" ]] && tail -n +$start_line "$LOG_FILE" | awk '/^\[novel-tts-mcp\] Data directory:/ {found=1} END {exit !found}'; then
       break
     fi
     sleep 0.2
@@ -310,16 +348,16 @@ start_server() {
   echo "Webプレイヤーを起動しました (PID: $pid, URL: $url)"
   if [[ -f "$LOG_FILE" ]]; then
     local auth_lines
-    auth_lines="$(tail -n +$start_line "$LOG_FILE" | grep -E 'Auth token|LAN URL:|Access URL:' || true)"
+    auth_lines="$(tail -n +$start_line "$LOG_FILE" | grep -E '^\[novel-tts-mcp\] (Auth token|LAN URL:|Access URL:)' || true)"
     if [[ -n "$auth_lines" ]]; then
       echo "$auth_lines" | sed 's/^\[novel-tts-mcp\] /  /'
     fi
     local lan_url
-    lan_url="$(tail -n +$start_line "$LOG_FILE" | grep -oE 'LAN URL: http://[^[:space:]]+' | head -n 1 | awk '{print $NF}' || true)"
+    lan_url="$(tail -n +$start_line "$LOG_FILE" | grep -E '^\[novel-tts-mcp\] LAN URL: http://[^[:space:]]+' | head -n 1 | awk '{print $NF}' || true)"
     if [[ -n "$lan_url" && -f "$ROOT_DIR/dist/cli/qr.js" ]]; then
       echo ""
       echo "スマホ接続用 QRコード ($lan_url):"
-      node "$ROOT_DIR/dist/cli/qr.js" "$lan_url"
+      printf '%s' "$lan_url" | node "$ROOT_DIR/dist/cli/qr.js" --stdin || echo "警告: QRコードの表示に失敗しました。" >&2
       echo ""
     fi
   fi
@@ -330,9 +368,9 @@ print_qr_for_lines() {
   local auth_lines="$1"
   local fallback_url="${2:-}"
   local target_url
-  target_url="$(printf '%s\n' "$auth_lines" | grep -oE 'LAN URL: http://[^[:space:]]+' | head -n 1 | awk '{print $NF}' || true)"
+  target_url="$(printf '%s\n' "$auth_lines" | grep -E '^\[novel-tts-mcp\] LAN URL: http://[^[:space:]]+' | head -n 1 | awk '{print $NF}' || true)"
   if [[ -z "$target_url" ]]; then
-    target_url="$(printf '%s\n' "$auth_lines" | grep -oE 'Access URL: http://[^[:space:]]+' | head -n 1 | awk '{print $NF}' || true)"
+    target_url="$(printf '%s\n' "$auth_lines" | grep -E '^\[novel-tts-mcp\] Access URL: http://[^[:space:]]+' | head -n 1 | awk '{print $NF}' || true)"
   fi
   if [[ -z "$target_url" ]]; then
     target_url="$fallback_url"
@@ -340,9 +378,17 @@ print_qr_for_lines() {
   if [[ -n "$target_url" && -f "$ROOT_DIR/dist/cli/qr.js" ]]; then
     echo ""
     echo "QRコード ($target_url):"
-    node "$ROOT_DIR/dist/cli/qr.js" "$target_url"
+    printf '%s' "$target_url" | node "$ROOT_DIR/dist/cli/qr.js" --stdin || echo "警告: QRコードの表示に失敗しました。" >&2
     echo ""
   fi
+}
+
+is_managed_pid() {
+  local target_pid="$1"
+  [[ -f "$PID_FILE" ]] || return 1
+  local recorded
+  recorded="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"
+  [[ -n "$recorded" && "$recorded" == "$target_pid" ]]
 }
 
 show_status() {
@@ -360,11 +406,11 @@ show_status() {
   echo "状態: 起動中 (PID: ${pids[*]})"
   echo "URL : $url"
   local auth_lines=""
-  if [[ -f "$LOG_FILE" ]]; then
+  if is_managed_pid "${pids[0]}" && [[ -f "$LOG_FILE" ]]; then
     local last_boot_line
     last_boot_line="$(grep -n '=== .* Starting novel-tts-mcp Web Player ===' "$LOG_FILE" | tail -n 1 | cut -d: -f1 || true)"
     if [[ -n "$last_boot_line" ]]; then
-      auth_lines="$(tail -n +$last_boot_line "$LOG_FILE" | grep -E 'Auth token|LAN URL:|Access URL:' || true)"
+      auth_lines="$(tail -n +$last_boot_line "$LOG_FILE" | grep -E '^\[novel-tts-mcp\] (Auth token|LAN URL:|Access URL:)' || true)"
       if [[ -n "$auth_lines" ]]; then
         echo "$auth_lines" | sed 's/^\[novel-tts-mcp\] /  /'
       fi
@@ -387,11 +433,11 @@ show_qr() {
 
   local url auth_lines=""
   url="$(detect_url_for_pid "${pids[0]}")"
-  if [[ -f "$LOG_FILE" ]]; then
+  if is_managed_pid "${pids[0]}" && [[ -f "$LOG_FILE" ]]; then
     local last_boot_line
     last_boot_line="$(grep -n '=== .* Starting novel-tts-mcp Web Player ===' "$LOG_FILE" | tail -n 1 | cut -d: -f1 || true)"
     if [[ -n "$last_boot_line" ]]; then
-      auth_lines="$(tail -n +$last_boot_line "$LOG_FILE" | grep -E 'Auth token|LAN URL:|Access URL:' || true)"
+      auth_lines="$(tail -n +$last_boot_line "$LOG_FILE" | grep -E '^\[novel-tts-mcp\] (Auth token|LAN URL:|Access URL:)' || true)"
     fi
   fi
   print_qr_for_lines "$auth_lines" "$url"

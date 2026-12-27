@@ -22,8 +22,13 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PACKAGE_ROOT = path.resolve(__dirname, "..");
 
-const PREFERRED_PORT = Number(process.env.PLAYER_PORT ?? 3456);
-const HOST = process.env.PLAYER_HOST ?? "127.0.0.1";
+const RAW_PORT = process.env.PLAYER_PORT?.trim();
+const PARSED_PORT = RAW_PORT ? Number(RAW_PORT) : 3456;
+const PREFERRED_PORT =
+  Number.isInteger(PARSED_PORT) && PARSED_PORT >= 0 && PARSED_PORT <= 65535
+    ? PARSED_PORT
+    : 3456;
+const HOST = (process.env.PLAYER_HOST ?? "127.0.0.1").trim() || "127.0.0.1";
 const STRICT_PORT =
   process.env.PLAYER_PORT_STRICT === "1" ||
   process.env.PLAYER_PORT_STRICT === "true";

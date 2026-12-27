@@ -84,9 +84,7 @@ async function main(): Promise<void> {
   }
 
   let annotationMode: "speaker_only" | "expressive" | undefined;
-  if (values["speaker-only"]) {
-    annotationMode = "speaker_only";
-  } else if (values["annotation-mode"]) {
+  if (values["annotation-mode"]) {
     if (
       values["annotation-mode"] !== "speaker_only" &&
       values["annotation-mode"] !== "expressive"
@@ -97,12 +95,49 @@ async function main(): Promise<void> {
     }
     annotationMode = values["annotation-mode"];
   }
+  if (values["speaker-only"]) {
+    if (annotationMode === "expressive") {
+      throw new Error("--speaker-only と --annotation-mode expressive は同時に指定できません。");
+    }
+    annotationMode = "speaker_only";
+  }
+
+  let initialSegmentLimit: number | undefined;
+  if (values.limit !== undefined) {
+    const parsedLimit = Number(values.limit);
+    if (!Number.isInteger(parsedLimit) || parsedLimit <= 0) {
+      throw new Error(`不正な --limit 指定です: "${values.limit}" (1以上の整数を指定してください)`);
+    }
+    initialSegmentLimit = parsedLimit;
+  }
+
+  let chunkSize: number | undefined;
+  if (values["chunk-size"] !== undefined) {
+    const parsedChunk = Number(values["chunk-size"]);
+    if (!Number.isInteger(parsedChunk) || parsedChunk <= 0 || parsedChunk > 100) {
+      throw new Error(
+        `不正な --chunk-size 指定です: "${values["chunk-size"]}" (1〜100の整数を指定してください)`,
+      );
+    }
+    chunkSize = parsedChunk;
+  }
 
   const dataDir = process.env.NOVEL_DATA_DIR
     ? path.resolve(process.env.NOVEL_DATA_DIR)
     : path.join(PACKAGE_ROOT, "data");
-  const playerPort = Number(process.env.PLAYER_PORT ?? 3456);
-  const playerHost = process.env.PLAYER_HOST ?? "127.0.0.1";
+  const rawPort = process.env.PLAYER_PORT?.trim();
+  const parsedPort = rawPort ? Number(rawPort) : 3456;
+  const playerPort =
+    Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535
+      ? parsedPort
+      : 3456;
+  const rawHost = (process.env.PLAYER_HOST ?? "127.0.0.1").trim() || "127.0.0.1";
+  const displayHost =
+    rawHost === "0.0.0.0" || rawHost === "::"
+      ? "127.0.0.1"
+      : rawHost.includes(":") && !rawHost.startsWith("[")
+        ? `[${rawHost}]`
+        : rawHost;
 
   const store = new WorkStore(dataDir);
   const plugins = new PluginRegistry(new AozoraPlugin());
@@ -131,13 +166,13 @@ async function main(): Promise<void> {
       episodeId: values.ep,
       step: stepRaw as "prepare" | "cast" | "script" | "synthesize",
       annotationMode,
-      initialSegmentLimit: values.limit ? Number(values.limit) : undefined,
+      initialSegmentLimit,
       synthesizeAll: values.all,
       overwriteAudio: values.overwrite,
       model: values.model,
       castModel: values["cast-model"],
       scriptModel: values["script-model"],
-      chunkSize: values["chunk-size"] ? Number(values["chunk-size"]) : undefined,
+      chunkSize,
       autoApproveWorkDict: values["approve-work-dict"],
       signal: abortController.signal,
       onProgress: (info) => {
@@ -165,7 +200,7 @@ async function main(): Promise<void> {
           readyAudioCount: result.readyAudioCount,
           readingSuggestionsCount: result.readingSuggestions.length,
           warnings: result.warnings,
-          playerUrl: `http://${playerHost}:${playerPort}/?work=${result.workKey}&ep=${result.episodeId}`,
+          playerUrl: `http://${displayHost}:${playerPort}/?work=${encodeURIComponent(result.workKey)}&ep=${encodeURIComponent(result.episodeId)}`,
         },
         null,
         2,

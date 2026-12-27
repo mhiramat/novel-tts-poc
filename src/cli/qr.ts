@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 
 /**
@@ -511,16 +512,42 @@ export function renderQrToTerminal(
   return lines.join("\n");
 }
 
-// CLI 直接実行: node dist/cli/qr.js "<url>"
-const isMain =
-  process.argv[1] !== undefined &&
-  fileURLToPath(import.meta.url) === process.argv[1];
+// CLI 直接実行: node dist/cli/qr.js "<url>" または printf '%s' "<url>" | node dist/cli/qr.js --stdin
+const isMain = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return (
+      fs.realpathSync(fileURLToPath(import.meta.url)) ===
+      fs.realpathSync(process.argv[1])
+    );
+  } catch {
+    return fileURLToPath(import.meta.url) === process.argv[1];
+  }
+})();
 
 if (isMain) {
-  const target = process.argv.slice(2).join(" ").trim();
+  const cliArgs = process.argv.slice(2);
+  let target = "";
+  if (cliArgs.length === 0 || (cliArgs.length === 1 && cliArgs[0] === "--stdin")) {
+    if (!process.stdin.isTTY) {
+      try {
+        target = fs.readFileSync(0, "utf-8").trim();
+      } catch {
+        target = "";
+      }
+    }
+  } else {
+    target = cliArgs.join(" ").trim();
+  }
+
   if (!target) {
-    console.error("Usage: node dist/cli/qr.js <text-or-url>");
+    console.error("Usage: node dist/cli/qr.js <text-or-url> (or pipe via stdin with --stdin)");
     process.exit(2);
   }
-  process.stdout.write(`${renderQrToTerminal(target)}\n`);
+  try {
+    process.stdout.write(`${renderQrToTerminal(target)}\n`);
+  } catch (err) {
+    console.error(`[qr] エラー: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
 }
