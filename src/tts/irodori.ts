@@ -82,11 +82,34 @@ function encodePcm16MonoToWav(pcm: Buffer, sampleRate: number): Buffer {
   return Buffer.concat([header, pcm]);
 }
 
+const DEFAULT_WORKER_READY_TIMEOUT_MS = 120_000;
+const DEFAULT_SYNTH_TIMEOUT_MS = 180_000;
+const MAX_KNOWN_VOICES = 64;
+
+function parsePositiveIntEnv(raw: string | undefined, fallback: number): number {
+  if (!raw || !raw.trim()) return fallback;
+  const n = Number(raw.trim());
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+}
+
+function requireSanitizedText(raw: string, label = "text"): string {
+  const safe = sanitizeIrodoriText(raw);
+  if (!safe) {
+    throw new Error(`読み上げ可能なテキストが空です (${label})`);
+  }
+  return safe;
+}
+
 async function writeFileAtomic(filePath: string, data: Buffer): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  await fs.writeFile(tmpPath, data);
-  await fs.rename(tmpPath, filePath);
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+  try {
+    await fs.writeFile(tmpPath, data);
+    await fs.rename(tmpPath, filePath);
+  } catch (err) {
+    await fs.rm(tmpPath, { force: true }).catch(() => {});
+    throw err;
+  }
 }
 
 export class IrodoriClient {
@@ -96,9 +119,13 @@ export class IrodoriClient {
   private readonly precision?: string;
   private readonly threads?: string;
   private readonly mode: "worker" | "say";
+  private readonly workerReadyTimeoutMs: number;
+  private readonly synthTimeoutMs: number;
 
   private queue: Promise<unknown> = Promise.resolve();
   private worker: ActiveWorker | null = null;
+  private startingWorker: ActiveWorker | null = null;
+  private disposed = false;
   private knownVoices = new Map<string, RegisteredVoice>();
   private nextRequestId = 1;
 
@@ -120,6 +147,14 @@ export class IrodoriClient {
     this.threads = config?.threads ?? process.env.IRODORI_THREADS;
     this.mode =
       config?.mode ?? (process.env.IRODORI_MODE === "say" ? "say" : "worker");
+    this.workerReadyTimeoutMs = parsePositiveIntEnv(
+      process.env.IRODORI_WORKER_READY_TIMEOUT_MS,
+      DEFAULT_WORKER_READY_TIMEOUT_MS,
+    );
+    this.synthTimeoutMs = parsePositiveIntEnv(
+      process.env.IRODORI_SYNTH_TIMEOUT_MS,
+      DEFAULT_SYNTH_TIMEOUT_MS,
+    );
   }
 
   /**
@@ -155,6 +190,8 @@ export class IrodoriClient {
     try {
       const { stderr } = await execFileAsync(this.bin, args, {
         maxBuffer: 10 * 1024 * 1024,
+        timeout: this.synthTimeoutMs,
+        killSignal: "SIGKILL",
       });
       if (stderr.trim()) {
         console.error(`[irodori-cpu] ${stderr.trim()}`);
@@ -170,15 +207,28 @@ export class IrodoriClient {
   }
 
   private async registerVoiceFile(voicePath: string): Promise<RegisteredVoice> {
+    if (!voicePath || !voicePath.trim()) {
+      throw new Error("声モデルファイルパスが空です。");
+    }
     const absPath = path.resolve(voicePath);
     const stat = await fs.stat(absPath);
+    if (!stat.isFile()) {
+      throw new Error(`声モデルファイルは通常ファイルではありません: ${path.basename(absPath)}`);
+    }
     const name = voiceNameForPath(absPath);
     const entry: RegisteredVoice = {
       name,
       filePath: absPath,
       signature: `${stat.size}:${Math.trunc(stat.mtimeMs)}`,
     };
+    // LRU 順序を維持するため再挿入し、上限超過時は最古エントリを削除
+    this.knownVoices.delete(name);
     this.knownVoices.set(name, entry);
+    while (this.knownVoices.size > MAX_KNOWN_VOICES) {
+      const oldestKey = this.knownVoices.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.knownVoices.delete(oldestKey);
+    }
     return entry;
   }
 
@@ -186,6 +236,10 @@ export class IrodoriClient {
     for (const [name, entry] of [...this.knownVoices.entries()]) {
       try {
         const stat = await fs.stat(entry.filePath);
+        if (!stat.isFile()) {
+          this.knownVoices.delete(name);
+          continue;
+        }
         entry.signature = `${stat.size}:${Math.trunc(stat.mtimeMs)}`;
       } catch {
         this.knownVoices.delete(name);
@@ -193,35 +247,59 @@ export class IrodoriClient {
     }
   }
 
-  private stopWorker(): void {
-    const current = this.worker;
-    this.worker = null;
-    if (!current) return;
+  private terminateWorkerInstance(target: ActiveWorker | null, reason: string): void {
+    if (!target) return;
+    target.exited = true;
+    if (this.worker === target) this.worker = null;
+    if (this.startingWorker === target) this.startingWorker = null;
 
-    current.exited = true;
+    if (target.pendingRequest) {
+      const req = target.pendingRequest;
+      target.pendingRequest = null;
+      req.reject(new Error(reason));
+    }
     try {
-      current.rl.close();
+      target.rl.close();
     } catch {
       // ignore
     }
     try {
-      current.proc.stdin.end();
+      target.proc.stdin.end();
     } catch {
       // ignore
     }
-    if (current.proc.exitCode === null && !current.proc.killed) {
-      current.proc.kill("SIGTERM");
+    if (target.proc.exitCode === null && !target.proc.killed) {
+      target.proc.kill("SIGTERM");
+      const killTimer = setTimeout(() => {
+        if (target.proc.exitCode === null) {
+          try {
+            target.proc.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+      }, 3000);
+      killTimer.unref?.();
     }
+  }
+
+  private stopWorker(reason = "irodori-cpu worker が停止されました"): void {
+    this.terminateWorkerInstance(this.worker, reason);
+    this.terminateWorkerInstance(this.startingWorker, reason);
   }
 
   /**
    * 常駐 worker のプロセスを終了する
    */
   dispose(): void {
-    this.stopWorker();
+    this.disposed = true;
+    this.stopWorker("IrodoriClient が破棄されました");
   }
 
   private async ensureWorkerReady(requiredVoices: RegisteredVoice[]): Promise<ActiveWorker> {
+    if (this.disposed) {
+      throw new Error("IrodoriClient は既に終了しています。");
+    }
     if (this.worker && !this.worker.exited) {
       const allLoaded = requiredVoices.every(
         (v) => this.worker?.loadedVoices.get(v.name) === v.signature,
@@ -237,7 +315,14 @@ export class IrodoriClient {
 
     await this.pruneMissingVoices();
     for (const v of requiredVoices) {
+      this.knownVoices.delete(v.name);
       this.knownVoices.set(v.name, v);
+    }
+    while (this.knownVoices.size > MAX_KNOWN_VOICES) {
+      const oldestKey = this.knownVoices.keys().next().value;
+      if (oldestKey === undefined) break;
+      if (requiredVoices.some((rv) => rv.name === oldestKey)) break;
+      this.knownVoices.delete(oldestKey);
     }
 
     const args: string[] = ["worker", this.model, ...this.commonRuntimeFlags()];
@@ -270,6 +355,7 @@ export class IrodoriClient {
       pendingRequest: null,
       exited: false,
     };
+    this.startingWorker = active;
 
     const stderrChunks: string[] = [];
     proc.stderr.on("data", (chunk: Buffer) => {
@@ -283,18 +369,36 @@ export class IrodoriClient {
 
     await new Promise<void>((resolveReady, rejectReady) => {
       let settled = false;
+      const readyTimer = setTimeout(() => {
+        const err = new Error(
+          `irodori-cpu worker の起動がタイムアウトしました (${this.workerReadyTimeoutMs}ms)`,
+        );
+        failActive(err);
+        this.terminateWorkerInstance(active, err.message);
+      }, this.workerReadyTimeoutMs);
+      readyTimer.unref?.();
+
+      const clearReadyTimer = () => clearTimeout(readyTimer);
 
       const failStartup = (err: Error) => {
+        clearReadyTimer();
         if (!settled) {
           settled = true;
+          if (this.startingWorker === active) {
+            this.startingWorker = null;
+          }
           rejectReady(err);
         }
       };
 
       const failActive = (err: Error) => {
+        clearReadyTimer();
         active.exited = true;
         if (this.worker === active) {
           this.worker = null;
+        }
+        if (this.startingWorker === active) {
+          this.startingWorker = null;
         }
         try {
           rl.close();
@@ -341,32 +445,42 @@ export class IrodoriClient {
 
         if (!settled) {
           if (msg.type === "ready") {
+            clearReadyTimer();
+            if (this.disposed || active.exited) {
+              this.terminateWorkerInstance(active, "IrodoriClient が終了されました");
+              failStartup(new Error("IrodoriClient は既に終了しています。"));
+              return;
+            }
             if (typeof msg.model?.sample_rate === "number" && msg.model.sample_rate > 0) {
               active.sampleRate = msg.model.sample_rate;
             }
             settled = true;
+            if (this.startingWorker === active) {
+              this.startingWorker = null;
+            }
             this.worker = active;
             resolveReady();
             return;
           }
           if (msg.type === "fatal" || msg.type === "error") {
             const errText = msg.error?.message || trimmed;
-            failStartup(new Error(`irodori-cpu worker 初期化エラー: ${errText}`));
-            active.exited = true;
-            try {
-              rl.close();
-            } catch {
-              // ignore
-            }
-            if (proc.exitCode === null && !proc.killed) {
-              proc.kill("SIGTERM");
-            }
+            const err = new Error(`irodori-cpu worker 初期化エラー: ${errText}`);
+            failStartup(err);
+            this.terminateWorkerInstance(active, err.message);
             return;
           }
         }
 
         const req = active.pendingRequest;
-        if (!req) return;
+        if (!req) {
+          if (msg.type === "fatal") {
+            this.terminateWorkerInstance(
+              active,
+              `irodori-cpu worker 致命的エラー: ${msg.error?.message ?? trimmed}`,
+            );
+          }
+          return;
+        }
 
         if (msg.type === "chunk" && msg.id === req.id && typeof msg.pcm === "string") {
           req.chunks.push(Buffer.from(msg.pcm, "base64"));
@@ -386,9 +500,13 @@ export class IrodoriClient {
           active.pendingRequest = null;
           const optionPart = msg.error?.option ? ` (${msg.error.option})` : "";
           const codePart = msg.error?.code ? `[${msg.error.code}${optionPart}] ` : "";
-          req.reject(
-            new Error(`irodori-cpu worker 合成エラー: ${codePart}${msg.error?.message ?? trimmed}`),
+          const err = new Error(
+            `irodori-cpu worker 合成エラー: ${codePart}${msg.error?.message ?? trimmed}`,
           );
+          req.reject(err);
+          if (msg.type === "fatal") {
+            this.terminateWorkerInstance(active, err.message);
+          }
         }
       });
     });
@@ -408,7 +526,7 @@ export class IrodoriClient {
     const worker = await this.ensureWorkerReady(params.requiredVoices);
     const id = String(this.nextRequestId++);
 
-    const safeText = sanitizeIrodoriText(params.text) || params.text.trim();
+    const safeText = requireSanitizedText(params.text);
     const payload: Record<string, unknown> = {
       type: "synthesize",
       id,
@@ -426,19 +544,42 @@ export class IrodoriClient {
     }
 
     const pcm = await new Promise<Buffer>((resolve, reject) => {
+      const synthTimer = setTimeout(() => {
+        if (worker.pendingRequest?.id === id) {
+          const err = new Error(
+            `irodori-cpu worker の音声合成がタイムアウトしました (${this.synthTimeoutMs}ms)`,
+          );
+          this.terminateWorkerInstance(worker, err.message);
+        }
+      }, this.synthTimeoutMs);
+      synthTimer.unref?.();
+
       worker.pendingRequest = {
         id,
         chunks: [],
-        resolve,
-        reject,
+        resolve: (buf) => {
+          clearTimeout(synthTimer);
+          resolve(buf);
+        },
+        reject: (err) => {
+          clearTimeout(synthTimer);
+          reject(err);
+        },
       };
       worker.proc.stdin.write(`${JSON.stringify(payload)}\n`, (err) => {
         if (err && worker.pendingRequest?.id === id) {
+          clearTimeout(synthTimer);
           worker.pendingRequest = null;
           reject(new Error(`irodori-cpu worker への書き込みに失敗しました: ${err.message}`));
         }
       });
     });
+
+    if (pcm.length === 0 || pcm.length % 2 !== 0) {
+      throw new Error(
+        `irodori-cpu worker が不正なPCMデータ(${pcm.length} bytes)を返しました。`,
+      );
+    }
 
     const wav = encodePcm16MonoToWav(pcm, worker.sampleRate);
     await writeFileAtomic(params.outputWavPath, wav);
@@ -472,8 +613,7 @@ export class IrodoriClient {
   }): Promise<void> {
     return this.enqueue(async () => {
       await fs.mkdir(path.dirname(params.outputWavPath), { recursive: true });
-      const safeSampleText =
-        sanitizeIrodoriText(params.sampleText) || params.sampleText.trim();
+      const safeSampleText = requireSanitizedText(params.sampleText, "sampleText");
       const instructions = params.defaultInstructions?.trim() || undefined;
 
       if (this.mode === "worker") {
@@ -523,8 +663,7 @@ export class IrodoriClient {
   }): Promise<void> {
     return this.enqueue(async () => {
       await fs.mkdir(path.dirname(params.outputWavPath), { recursive: true });
-      const safeSampleText =
-        sanitizeIrodoriText(params.sampleText) || params.sampleText.trim();
+      const safeSampleText = requireSanitizedText(params.sampleText, "sampleText");
       const instructions = params.instructions.trim() || undefined;
 
       if (this.mode === "worker") {
@@ -575,8 +714,7 @@ export class IrodoriClient {
       await fs.mkdir(path.dirname(params.sampleWavPath), { recursive: true });
       await fs.mkdir(path.dirname(params.voiceGgufPath), { recursive: true });
 
-      const safeSampleText =
-        sanitizeIrodoriText(params.sampleText) || params.sampleText.trim();
+      const safeSampleText = requireSanitizedText(params.sampleText, "sampleText");
       const instructions = params.instructions.trim() || undefined;
 
       if (this.mode === "worker") {
@@ -656,8 +794,7 @@ export class IrodoriClient {
       await fs.mkdir(path.dirname(params.sampleWavPath), { recursive: true });
       await fs.mkdir(path.dirname(params.voiceGgufPath), { recursive: true });
 
-      const safeSampleText =
-        sanitizeIrodoriText(params.sampleText) || params.sampleText.trim();
+      const safeSampleText = requireSanitizedText(params.sampleText, "sampleText");
 
       if (this.mode === "worker") {
         await this.synthesizeViaWorker({
@@ -717,7 +854,7 @@ export class IrodoriClient {
     return this.enqueue(async () => {
       await fs.mkdir(path.dirname(params.outputWavPath), { recursive: true });
 
-      const safeText = sanitizeIrodoriText(params.text) || params.text.trim();
+      const safeText = requireSanitizedText(params.text, "text");
 
       if (this.mode === "worker") {
         const voiceEntry = await this.registerVoiceFile(params.voiceGgufPath);

@@ -96,11 +96,33 @@ function deriveOllamaOrigin(baseUrl: string): string {
  */
 export function extractJsonFromLlmText(rawText: string): unknown {
   let cleaned = rawText.trim();
+  // 完全な <think>...</think> ブロックを除去
   cleaned = cleaned.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+  // プロンプト側で <think> が開かれて応答が "...推論...</think>\n{...}" の形になった場合に対応
+  const lastCloseThink = cleaned.toLowerCase().lastIndexOf("</think>");
+  if (lastCloseThink >= 0) {
+    cleaned = cleaned.slice(lastCloseThink + "</think>".length).trim();
+  }
+  // 末尾に未閉じ <think> が残っている場合は除去
+  const strayOpenThink = cleaned.toLowerCase().indexOf("<think>");
+  if (strayOpenThink >= 0 && cleaned.indexOf("{") > strayOpenThink) {
+    cleaned = cleaned.slice(cleaned.indexOf("{")).trim();
+  }
+
+  // まずそのまま生 JSON としてパースを試みる（値内にコードフェンスを含む正常 JSON を破壊しないため）
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    // fall through
+  }
 
   const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
   if (fenceMatch) {
-    cleaned = fenceMatch[1].trim();
+    try {
+      return JSON.parse(fenceMatch[1].trim());
+    } catch {
+      cleaned = fenceMatch[1].trim();
+    }
   }
 
   try {
@@ -145,6 +167,7 @@ export class LocalLlmClient {
   private readonly numGpu?: number;
   private readonly numThread?: number;
   private lastLoadedModel: string | null = null;
+  private activeChatCount = 0;
   private noThinkParamModels = new Set<string>();
 
   constructor(config?: LocalLlmConfig) {
@@ -163,7 +186,7 @@ export class LocalLlmClient {
       this.backend = /:11434(\/|$)/.test(this.baseUrl) ? "ollama" : "openai";
     }
 
-    this.apiKey = config?.apiKey ?? process.env.LOCAL_LLM_API_KEY ?? "ollama";
+    this.apiKey = (config?.apiKey ?? process.env.LOCAL_LLM_API_KEY ?? "").trim();
     this.defaultModel =
       (config?.defaultModel ?? process.env.LOCAL_LLM_MODEL ?? "qwen3:8b").trim();
     this.castModel =
@@ -172,9 +195,22 @@ export class LocalLlmClient {
       (config?.scriptModel ?? process.env.LOCAL_LLM_MODEL_SCRIPT)?.trim() || undefined;
     this.think = config?.think ?? parseBoolEnv(process.env.LOCAL_LLM_THINK, false);
     this.timeoutMs =
-      config?.timeoutMs ?? Number(process.env.LOCAL_LLM_TIMEOUT_MS ?? 300000);
+      (typeof config?.timeoutMs === "number" &&
+      Number.isFinite(config.timeoutMs) &&
+      config.timeoutMs >= 1000
+        ? Math.round(config.timeoutMs)
+        : undefined) ??
+      parseOptionalIntEnv(process.env.LOCAL_LLM_TIMEOUT_MS, 1000) ??
+      300000;
     this.keepAlive = config?.keepAlive ?? process.env.LOCAL_LLM_KEEP_ALIVE ?? "5m";
-    this.numCtx = config?.numCtx ?? Number(process.env.LOCAL_LLM_NUM_CTX ?? 4096);
+    this.numCtx =
+      (typeof config?.numCtx === "number" &&
+      Number.isFinite(config.numCtx) &&
+      config.numCtx >= 256
+        ? Math.round(config.numCtx)
+        : undefined) ??
+      parseOptionalIntEnv(process.env.LOCAL_LLM_NUM_CTX, 256) ??
+      4096;
     this.numGpu = config?.numGpu ?? parseOptionalIntEnv(process.env.LOCAL_LLM_NUM_GPU, 0);
     this.numThread = config?.numThread ?? parseOptionalIntEnv(process.env.LOCAL_LLM_NUM_THREAD, 1);
   }
@@ -301,8 +337,9 @@ export class LocalLlmClient {
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 10000);
+      let res: Response;
       try {
-        await fetch(`${this.ollamaOrigin}/api/generate`, {
+        res = await fetch(`${this.ollamaOrigin}/api/generate`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -316,6 +353,14 @@ export class LocalLlmClient {
       } finally {
         clearTimeout(timer);
       }
+      if (!res.ok) {
+        const errText = await res.text().catch(() => "");
+        console.error(
+          `[novel-tts-mcp] Failed to unload model "${target}" (HTTP ${res.status}): ${errText.slice(0, 200)}`,
+        );
+        return;
+      }
+      await res.body?.cancel().catch(() => {});
       if (this.lastLoadedModel === target) {
         this.lastLoadedModel = null;
       }
@@ -332,18 +377,28 @@ export class LocalLlmClient {
   async chatJson<T = unknown>(req: ChatJsonRequest): Promise<ChatJsonResult<T>> {
     const model = this.resolveModel(req.task ?? "default", req.model);
 
-    if (this.backend === "ollama" && this.lastLoadedModel && this.lastLoadedModel !== model) {
+    if (
+      this.backend === "ollama" &&
+      this.activeChatCount === 0 &&
+      this.lastLoadedModel &&
+      this.lastLoadedModel !== model
+    ) {
       await this.unloadModel(this.lastLoadedModel);
     }
 
-    const rawText =
-      this.backend === "ollama"
-        ? await this.callOllamaChatStream(model, req)
-        : await this.callOpenAiChatStream(model, req);
+    this.activeChatCount++;
+    try {
+      const rawText =
+        this.backend === "ollama"
+          ? await this.callOllamaChatStream(model, req)
+          : await this.callOpenAiChatStream(model, req);
 
-    this.lastLoadedModel = model;
-    const data = extractJsonFromLlmText(rawText) as T;
-    return { model, rawText, data };
+      this.lastLoadedModel = model;
+      const data = extractJsonFromLlmText(rawText) as T;
+      return { model, rawText, data };
+    } finally {
+      this.activeChatCount = Math.max(0, this.activeChatCount - 1);
+    }
   }
 
   private createStreamTracker(onProgress?: (info: LlmStreamProgress) => void) {
@@ -383,6 +438,7 @@ export class LocalLlmClient {
         const now = Date.now();
         if (firstTokenAt === null) {
           firstTokenAt = now;
+          if (prefillTicker) clearInterval(prefillTicker);
         }
         chunks++;
         accumulated += delta;
@@ -460,7 +516,7 @@ export class LocalLlmClient {
 
       if (tryWithThink && res.status === 400) {
         const errText = await res.text().catch(() => "");
-        if (/think/i.test(errText)) {
+        if (/(?:unknown|invalid|unsupported).*think|think.*(?:not supported|unsupported|invalid|unknown)/i.test(errText)) {
           this.noThinkParamModels.add(model);
           console.error(
             `[novel-tts-mcp] Model "${model}" does not support Ollama think parameter; retrying without think.`,
@@ -509,22 +565,27 @@ export class LocalLlmClient {
         }
       };
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        idle.touch();
-        lineBuf += decoder.decode(value, { stream: true });
-        let nlIdx = lineBuf.indexOf("\n");
-        while (nlIdx >= 0) {
-          const line = lineBuf.slice(0, nlIdx);
-          lineBuf = lineBuf.slice(nlIdx + 1);
-          handleLine(line);
-          nlIdx = lineBuf.indexOf("\n");
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          idle.touch();
+          lineBuf += decoder.decode(value, { stream: true });
+          let nlIdx = lineBuf.indexOf("\n");
+          while (nlIdx >= 0) {
+            const line = lineBuf.slice(0, nlIdx);
+            lineBuf = lineBuf.slice(nlIdx + 1);
+            handleLine(line);
+            nlIdx = lineBuf.indexOf("\n");
+          }
         }
-      }
-      lineBuf += decoder.decode();
-      if (lineBuf.trim()) {
-        handleLine(lineBuf);
+        lineBuf += decoder.decode();
+        if (lineBuf.trim()) {
+          handleLine(lineBuf);
+        }
+      } finally {
+        await reader.cancel().catch(() => {});
+        reader.releaseLock();
       }
 
       const final = tracker.finish();
@@ -584,6 +645,8 @@ export class LocalLlmClient {
     try {
       let res = await startFetch(true, idle);
       if (res.status === 400 || res.status === 422) {
+        await res.body?.cancel().catch(() => {});
+        idle.touch();
         res = await startFetch(false, idle);
       }
 
@@ -618,11 +681,19 @@ export class LocalLlmClient {
         const payload = trimmed.slice(5).trim();
         if (!payload || payload === "[DONE]") return;
         const parsed = JSON.parse(payload) as {
+          error?: { message?: string } | string;
           choices?: Array<{
             delta?: { content?: string };
             message?: { content?: string };
           }>;
         };
+        if (parsed.error) {
+          const errMsg =
+            typeof parsed.error === "string"
+              ? parsed.error
+              : parsed.error.message || JSON.stringify(parsed.error);
+          throw new Error(`OpenAI互換APIストリームエラー (${model}): ${errMsg}`);
+        }
         const delta =
           parsed.choices?.[0]?.delta?.content ??
           parsed.choices?.[0]?.message?.content ??
@@ -630,22 +701,27 @@ export class LocalLlmClient {
         if (delta) tracker.pushDelta(delta);
       };
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        idle.touch();
-        lineBuf += decoder.decode(value, { stream: true });
-        let nlIdx = lineBuf.indexOf("\n");
-        while (nlIdx >= 0) {
-          const line = lineBuf.slice(0, nlIdx);
-          lineBuf = lineBuf.slice(nlIdx + 1);
-          handleSseLine(line);
-          nlIdx = lineBuf.indexOf("\n");
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          idle.touch();
+          lineBuf += decoder.decode(value, { stream: true });
+          let nlIdx = lineBuf.indexOf("\n");
+          while (nlIdx >= 0) {
+            const line = lineBuf.slice(0, nlIdx);
+            lineBuf = lineBuf.slice(nlIdx + 1);
+            handleSseLine(line);
+            nlIdx = lineBuf.indexOf("\n");
+          }
         }
-      }
-      lineBuf += decoder.decode();
-      if (lineBuf.trim()) {
-        handleSseLine(lineBuf);
+        lineBuf += decoder.decode();
+        if (lineBuf.trim()) {
+          handleSseLine(lineBuf);
+        }
+      } finally {
+        await reader.cancel().catch(() => {});
+        reader.releaseLock();
       }
 
       const final = tracker.finish();

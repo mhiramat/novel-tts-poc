@@ -35,7 +35,18 @@ export function resolveCanonicalSpeaker(
   const visited = new Set<string>([speaker.id]);
   let current = speaker;
   while (current.aliasOf) {
-    if (visited.has(current.aliasOf)) break;
+    if (visited.has(current.aliasOf)) {
+      // 循環参照時は訪問済み集合から決定的（voiceFileを持つ最小ID優先）に代表を選ぶ
+      const cycleCandidates = [...visited]
+        .map((id) => byId.get(id))
+        .filter((s): s is SpeakerProfile => Boolean(s))
+        .sort((a, b) => {
+          const aHasVoice = a.voiceFile?.trim() ? 0 : 1;
+          const bHasVoice = b.voiceFile?.trim() ? 0 : 1;
+          return aHasVoice - bHasVoice || a.id.localeCompare(b.id);
+        });
+      return cycleCandidates[0] ?? current;
+    }
     const next = byId.get(current.aliasOf);
     if (!next) break;
     visited.add(next.id);
@@ -69,25 +80,35 @@ export function resolveEffectiveSpeechForSynthesis(params: {
 
   const canonicalSpeaker = resolveCanonicalSpeaker(baseSpeaker, params.speakers);
 
-  const epEntry =
-    params.episodeCast?.speakers.find((s) => s.speakerId === baseSpeaker.id) ??
-    (canonicalSpeaker.id !== baseSpeaker.id
+  const baseEpEntry = params.episodeCast?.speakers.find((s) => s.speakerId === baseSpeaker.id);
+  const canonicalEpEntry =
+    canonicalSpeaker.id !== baseSpeaker.id
       ? params.episodeCast?.speakers.find((s) => s.speakerId === canonicalSpeaker.id)
-      : undefined);
-  const activeVariantId = params.segment.variantId ?? epEntry?.variantId;
+      : undefined;
+  const activeVariantId =
+    params.segment.variantId ?? baseEpEntry?.variantId ?? canonicalEpEntry?.variantId;
   const activeVariant = activeVariantId
     ? (canonicalSpeaker.variants?.find((v) => v.id === activeVariantId) ??
         baseSpeaker.variants?.find((v) => v.id === activeVariantId))
     : undefined;
 
-  const voiceFile =
-    activeVariant?.kind === "evolution" && activeVariant.voiceFile
+  const voiceFile = (
+    activeVariant?.kind === "evolution" && activeVariant.voiceFile?.trim()
       ? activeVariant.voiceFile
-      : canonicalSpeaker.voiceFile;
+      : canonicalSpeaker.voiceFile
+  )?.trim();
+
+  if (!voiceFile) {
+    throw new Error(
+      `話者 "${canonicalSpeaker.name}" (${canonicalSpeaker.id}) の声モデルファイル (voiceFile) が未設定です。声モデルを再生成してください。`,
+    );
+  }
 
   const segCustom = params.segment.customInstructions?.trim() || undefined;
   const segDirection = normalizeSpeechDirection(params.segment.direction);
-  const epDirection = normalizeSpeechDirection(epEntry?.defaultDirection);
+  const epDirection =
+    normalizeSpeechDirection(baseEpEntry?.defaultDirection) ??
+    normalizeSpeechDirection(canonicalEpEntry?.defaultDirection);
   const variantDirection = normalizeSpeechDirection(activeVariant?.defaultDirection);
 
   let effectiveDirection: SpeechDirection | undefined;

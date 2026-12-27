@@ -45,14 +45,17 @@ export function cleanUnsupportedTagsFromTtsText(rawText: string): string {
     return `[${inner.toLowerCase().replace(/\s+/g, " ")}]`;
   });
 
-  // 2. <...> タグの検査: 固定7種以外のタグ記号を除去（内部テキストは残す）
-  out = out.replace(/<\s*(\/?)\s*([A-Za-z0-9_\u3040-\u9FFF-]+)\s*(\/?)>/g, (_full, slash: string, rawName: string, selfClose: string) => {
-    const name = rawName.toLowerCase();
-    if (!VALID_SCOPED_TAG_SET.has(name) || selfClose === "/") {
-      return "";
-    }
-    return slash === "/" ? `</${name}>` : `<${name}>`;
-  });
+  // 2. <...> タグの検査: 属性付き SSML 擬似タグ (<break time="500ms"/> 等) も含め固定7種以外は除去
+  out = out.replace(
+    /<\s*(\/?)\s*([A-Za-z0-9_\u3040-\u9FFF-]+)(?:\s+[^<>]*?)?\s*(\/?)>/g,
+    (_full, slash: string, rawName: string, selfClose: string) => {
+      const name = rawName.toLowerCase();
+      if (!VALID_SCOPED_TAG_SET.has(name) || selfClose === "/") {
+        return "";
+      }
+      return slash === "/" ? `</${name}>` : `<${name}>`;
+    },
+  );
 
   return out.trim();
 }
@@ -80,6 +83,10 @@ export function sanitizeIrodoriText(rawText: string): string {
     const tagName = match[2] as IrodoriScopedTag;
 
     if (!isClosing) {
+      // 同一 Scoped tag の重複ネストを抑制
+      if (openStack.includes(tagName)) {
+        continue;
+      }
       openStack.push(tagName);
       result += `<${tagName}>`;
     } else {
@@ -111,6 +118,13 @@ export function sanitizeIrodoriText(rawText: string): string {
     const unclosed = openStack.pop()!;
     result += `</${unclosed}>`;
   }
+
+  // 空の Scoped tag ペア (<whisper></whisper> 等) を除去
+  let prev: string;
+  do {
+    prev = result;
+    result = result.replace(/<(soft|whisper|slow|fast|forceful|emphasis|stress)>\s*<\/\1>/g, "");
+  } while (result !== prev);
 
   return result.trim();
 }

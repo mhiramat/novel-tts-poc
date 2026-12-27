@@ -30,12 +30,15 @@ export interface JobRunContext {
   setContext: (ctxPatch: { workKey?: string; episodeId?: string }) => void;
 }
 
+const MAX_QUEUE_SIZE = 100;
+
 interface InternalQueuedEntry<T = unknown> {
   id: string;
   meta: StartJobMeta;
   label: string;
   enqueuedAt: string;
   runner: (ctx: JobRunContext) => Promise<T>;
+  promise: Promise<T>;
   resolve: (value: T) => void;
   reject: (err: unknown) => void;
 }
@@ -155,6 +158,12 @@ export class JobManager {
     });
 
     const report: ProgressReporter = (update) => {
+      if (this.currentJob?.id !== id || this.activeAbortController !== controller) {
+        return;
+      }
+      if (controller.signal.aborted) {
+        return;
+      }
       this.updateJob({
         phase: update.phase,
         message: update.message,
@@ -164,21 +173,34 @@ export class JobManager {
     };
 
     const setContext = (ctxPatch: { workKey?: string; episodeId?: string }) => {
+      if (this.currentJob?.id !== id || this.activeAbortController !== controller) {
+        return;
+      }
       this.updateJob(ctxPatch);
     };
 
     const promise = (async () => {
+      // runner が同期的に例外を投げた場合も activePromise 代入完了後に実行されるよう必ず非同期化する
+      await Promise.resolve();
       try {
         const result = await runner({
           signal: controller.signal,
           report,
           setContext,
         });
-        this.updateJob({
-          phase: "done",
-          running: false,
-          message: "完了しました",
-        });
+        if (controller.signal.aborted) {
+          this.updateJob({
+            phase: "cancelled",
+            running: false,
+            message: "キャンセルされました",
+          });
+        } else {
+          this.updateJob({
+            phase: "done",
+            running: false,
+            message: "完了しました",
+          });
+        }
         return result;
       } catch (err: unknown) {
         const isCancelled = controller.signal.aborted;
@@ -196,7 +218,7 @@ export class JobManager {
           this.activePromise = null;
           this.currentDedupeKey = null;
         }
-        this.drainNext();
+        queueMicrotask(() => this.drainNext());
       }
     })();
 
@@ -239,7 +261,7 @@ export class JobManager {
         if (this.currentDedupeKey === meta.dedupeKey) {
           return {
             job: { ...this.currentJob },
-            promise: Promise.resolve(undefined as T),
+            promise: (this.activePromise ?? Promise.resolve(undefined)) as Promise<T>,
             queued: false,
             queuePosition: 0,
             queue: this.getQueue(),
@@ -262,12 +284,16 @@ export class JobManager {
               startedAt: existing.enqueuedAt,
               updatedAt: existing.enqueuedAt,
             },
-            promise: Promise.resolve(undefined as T),
+            promise: existing.promise as Promise<T>,
             queued: true,
             queuePosition: existingIdx + 1,
             queue: this.getQueue(),
           };
         }
+      }
+
+      if (this.queue.length >= MAX_QUEUE_SIZE) {
+        throw new Error(`待機キューの上限（${MAX_QUEUE_SIZE}件）に達しているため追加できません。`);
       }
 
       const id = crypto.randomBytes(6).toString("hex");
@@ -288,6 +314,7 @@ export class JobManager {
         label,
         enqueuedAt,
         runner,
+        promise,
         resolve: resolveFn,
         reject: rejectFn,
       });

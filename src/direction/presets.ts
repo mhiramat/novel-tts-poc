@@ -459,13 +459,21 @@ export function normalizeSpeechDirection(
       : "medium"
     : undefined;
 
+  const EXCLUSIVE_STATE_GROUPS: ReadonlyArray<ReadonlySet<DeliveryState>> = [
+    new Set<DeliveryState>(["whisper", "soft_voice", "shout"]),
+    new Set<DeliveryState>(["slow", "fast"]),
+  ];
+
   const states: DeliveryState[] = [];
   if (Array.isArray(raw.states)) {
     for (const st of raw.states) {
-      if (VALID_STATE_SET.has(st) && !states.includes(st)) {
-        states.push(st);
-        if (states.length >= MAX_DELIVERY_STATES) break;
-      }
+      if (!VALID_STATE_SET.has(st) || states.includes(st)) continue;
+      const conflicts = EXCLUSIVE_STATE_GROUPS.some(
+        (group) => group.has(st) && states.some((existing) => group.has(existing)),
+      );
+      if (conflicts) continue;
+      states.push(st);
+      if (states.length >= MAX_DELIVERY_STATES) break;
     }
   }
 
@@ -569,6 +577,12 @@ export function compileSpeechForIrodori(params: {
   instructions?: string;
 } {
   const cleanBaseText = sanitizeIrodoriText(params.ttsText);
+  if (!cleanBaseText) {
+    return {
+      text: "",
+      instructions: undefined,
+    };
+  }
   const dir = normalizeSpeechDirection(params.direction);
   const customInst = params.customInstructions?.trim() || undefined;
 
@@ -610,13 +624,32 @@ export function compileSpeechForIrodori(params: {
       }
     }
 
-    // すでに先頭に英語タグ [...] が手動記述されていなければ Delivery タグを先頭に付与
-    if (enTagList.length > 0 && !/^\[[a-z]/.test(outText)) {
-      outText = `[${enTagList.join(", ")}]${outText}`;
+    // すでに全体が単一の <chosenScopedTag>...</chosenScopedTag> で囲まれているかを判定
+    const isFullyWrappedWith = (text: string, tag: IrodoriScopedTag): boolean => {
+      const open = `<${tag}>`;
+      const close = `</${tag}>`;
+      if (!text.startsWith(open) || !text.endsWith(close)) return false;
+      const inner = text.slice(open.length, text.length - close.length);
+      return !inner.includes(close);
+    };
+
+    const alreadyWrapped = chosenScopedTag ? isFullyWrappedWith(outText, chosenScopedTag) : false;
+
+    // すでに先頭（または外側タグ直後）に英語タグ [...] が手動記述されていなければ Delivery タグを付与
+    const textForTagCheck = alreadyWrapped && chosenScopedTag
+      ? outText.slice(`<${chosenScopedTag}>`.length)
+      : outText;
+    if (enTagList.length > 0 && !/^\[[a-z]/.test(textForTagCheck)) {
+      if (alreadyWrapped && chosenScopedTag) {
+        const open = `<${chosenScopedTag}>`;
+        outText = `${open}[${enTagList.join(", ")}]${outText.slice(open.length)}`;
+      } else {
+        outText = `[${enTagList.join(", ")}]${outText}`;
+      }
     }
 
     // 全体を囲む Scoped tag (<whisper> 等) がまだ付いていなければ包む
-    if (chosenScopedTag && !outText.startsWith(`<${chosenScopedTag}>`)) {
+    if (chosenScopedTag && !alreadyWrapped) {
       outText = `<${chosenScopedTag}>${outText}</${chosenScopedTag}>`;
     }
   }
