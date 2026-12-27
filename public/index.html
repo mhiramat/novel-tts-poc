@@ -1303,6 +1303,10 @@
               <input id="multiExportModeHtmlZip" type="radio" name="multiExportMode" value="html_zip" />
               <span><strong>独立式HTMLプレイヤー（HTML＋音声フォルダ ZIP）</strong>（長編・PC解凍向け）</span>
             </label>
+            <label style="font-size:12px; display:inline-flex; align-items:center; gap:6px; cursor:pointer;">
+              <input id="multiExportModeEpub3" type="radio" name="multiExportMode" value="epub3" />
+              <span><strong>オーディオブック EPUB3（.epub）</strong>（W3C Media Overlays 準拠・Thorium/Apple Books等対応）</span>
+            </label>
           </div>
           <div id="multiExportModeHint" style="font-size:11px; color:var(--muted);"></div>
         </div>
@@ -1626,6 +1630,7 @@
       multiExportModeZip: document.getElementById("multiExportModeZip"),
       multiExportModeHtmlSingle: document.getElementById("multiExportModeHtmlSingle"),
       multiExportModeHtmlZip: document.getElementById("multiExportModeHtmlZip"),
+      multiExportModeEpub3: document.getElementById("multiExportModeEpub3"),
       multiExportModeHint: document.getElementById("multiExportModeHint"),
       multiExportPauseWrap: document.getElementById("multiExportPauseWrap"),
       multiExportSummary: document.getElementById("multiExportSummary"),
@@ -5292,8 +5297,14 @@
       if (els.multiExportPauseWrap) {
         els.multiExportPauseWrap.style.display = mode === "merged" ? "inline-flex" : "none";
       }
+      if (els.multiExportFormatSelect) {
+        els.multiExportFormatSelect.disabled = mode === "epub3";
+      }
       if (els.multiExportModeHint) {
-        if (mode === "html_single" && (fmt === "wav" || fmt === "flac")) {
+        if (mode === "epub3") {
+          els.multiExportModeHint.textContent =
+            "※ EPUB 3.3 公式仕様 (Core Media Type) に準拠するため、内部音声は自動で MP3 (audio/mpeg) として格納されます。";
+        } else if (mode === "html_single" && (fmt === "wav" || fmt === "flac")) {
           els.multiExportModeHint.textContent =
             "※ 単一HTMLファイルでは WAV / FLAC は非常に大きくなるため、MP3 または Opus の選択をおすすめします。";
         } else if (mode === "merged" && fmt === "mp3") {
@@ -5304,7 +5315,9 @@
         }
       }
       if (!els.runMultiExportBtn.dataset.busy) {
-        if (mode === "html_single") {
+        if (mode === "epub3") {
+          els.runMultiExportBtn.textContent = "EPUB3をダウンロード";
+        } else if (mode === "html_single") {
           els.runMultiExportBtn.textContent = "HTMLをダウンロード";
         } else if (mode === "html_zip") {
           els.runMultiExportBtn.textContent = "プレイヤーZIPをダウンロード";
@@ -5507,11 +5520,13 @@
       els.runMultiExportBtn.dataset.busy = "1";
       els.runMultiExportBtn.disabled = true;
       els.runMultiExportBtn.textContent =
-        mode === "html_single" || mode === "html_zip"
-          ? "HTMLプレイヤー生成中..."
-          : mode === "zip"
-            ? "ZIP作成中..."
-            : "連結・変換中...";
+        mode === "epub3"
+          ? "EPUB3生成中..."
+          : mode === "html_single" || mode === "html_zip"
+            ? "HTMLプレイヤー生成中..."
+            : mode === "zip"
+              ? "ZIP作成中..."
+              : "連結・変換中...";
       try {
         const res = await apiJson(
           `/api/works/${encodeURIComponent(state.workKey)}/export`,
@@ -5530,13 +5545,15 @@
             ? `（未生成 ${res.skippedEpisodeIds.length}話スキップ）`
             : "";
         const doneMsg =
-          res.mode === "html_single"
-            ? `独立式HTMLプレイヤーを作成しました (${res.includedEpisodeIds.length}話, 計${res.totalDurationSec}秒)${skippedNote}`
-            : res.mode === "html_zip"
-              ? `独立式HTMLプレイヤーZIPを作成しました (${res.includedEpisodeIds.length}話, 計${res.totalDurationSec}秒)${skippedNote}`
-              : res.mode === "zip"
-                ? `${res.fileCount}話分の ${res.format.toUpperCase()} をZIP化しました (計${res.totalDurationSec}秒)${skippedNote}`
-                : `${res.includedEpisodeIds.length}話連結 ${res.format.toUpperCase()} を作成しました (${res.segmentCount}件, ${res.totalDurationSec}秒)${skippedNote}`;
+          res.mode === "epub3"
+            ? `オーディオ EPUB3 を作成しました (${res.includedEpisodeIds.length}話, 計${res.totalDurationSec}秒)${skippedNote}`
+            : res.mode === "html_single"
+              ? `独立式HTMLプレイヤーを作成しました (${res.includedEpisodeIds.length}話, 計${res.totalDurationSec}秒)${skippedNote}`
+              : res.mode === "html_zip"
+                ? `独立式HTMLプレイヤーZIPを作成しました (${res.includedEpisodeIds.length}話, 計${res.totalDurationSec}秒)${skippedNote}`
+                : res.mode === "zip"
+                  ? `${res.fileCount}話分の ${res.format.toUpperCase()} をZIP化しました (計${res.totalDurationSec}秒)${skippedNote}`
+                  : `${res.includedEpisodeIds.length}話連結 ${res.format.toUpperCase()} を作成しました (${res.segmentCount}件, ${res.totalDurationSec}秒)${skippedNote}`;
         showToast(doneMsg);
         const a = document.createElement("a");
         a.href = res.downloadUrl;

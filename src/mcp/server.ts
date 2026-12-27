@@ -1274,10 +1274,10 @@ export function createNovelMcpServer(deps: {
     },
   );
 
-  // 15.5.5. 複数エピソード音声の連結＆形式変換エクスポート（単一結合 / エピソード別ZIP / 独立HTML）
+  // 15.5.5. 複数エピソード音声の連結＆形式変換エクスポート（単一結合 / エピソード別ZIP / 独立HTML / オーディオEPUB3）
   server.tool(
     "export_episodes_audio",
-    "複数のエピソードを選んで、単一音声ファイル（MP3はチャプター付きオーディオブック）、エピソード別ZIP、または独立式HTMLプレイヤー（単一/ZIP）として出力する",
+    "複数のエピソードを選んで、単一音声ファイル（MP3はチャプター付きオーディオブック）、エピソード別ZIP、独立式HTMLプレイヤー（単一/ZIP）、またはW3C準拠オーディオEPUB3(.epub)として出力する",
     {
       workKey: z.string().min(1),
       episodeIds: z
@@ -1297,11 +1297,11 @@ export function createNovelMcpServer(deps: {
       format: z
         .enum(["mp3", "opus", "wav", "ogg", "flac"])
         .default("mp3")
-        .describe("音声フォーマット (mp3 / opus / wav / ogg / flac)"),
+        .describe("音声フォーマット (mp3 / opus / wav / ogg / flac)。epub3 モード時は仕様準拠のため mp3 固定"),
       mode: z
-        .enum(["merged", "zip", "html_single", "html_zip"])
+        .enum(["merged", "zip", "html_single", "html_zip", "epub3"])
         .default("merged")
-        .describe("出力方式: merged=1本連結(MP3はID3チャプター付) / zip=話別ZIP / html_single=単一HTMLプレイヤー / html_zip=HTML+音声ZIP"),
+        .describe("出力方式: merged=1本連結(MP3はID3チャプター付) / zip=話別ZIP / html_single=単一HTMLプレイヤー / html_zip=HTML+音声ZIP / epub3=オーディオEPUB3(Media Overlays)"),
       episodePauseMs: z
         .number()
         .int()

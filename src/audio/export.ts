@@ -8,6 +8,7 @@ import zlib from "node:zlib";
 import type { JobPhase } from "../types.js";
 import type { WorkStore } from "../store.js";
 import { applyId3v23TagToMp3, type Id3ChapterInput } from "./id3.js";
+import { buildEpub3Entries, type EpubEpisodeInput } from "./epub3.js";
 import {
   buildStandaloneHtmlPlayer,
   type StandalonePlayerEpisode,
@@ -39,6 +40,8 @@ export function mimeTypeForAudioExt(ext: string): string {
       return "audio/flac";
     case "zip":
       return "application/zip";
+    case "epub":
+      return "application/epub+zip";
     case "html":
       return "text/html; charset=utf-8";
     case "wav":
@@ -47,7 +50,12 @@ export function mimeTypeForAudioExt(ext: string): string {
   }
 }
 
-export type MultiEpisodeExportMode = "merged" | "zip" | "html_single" | "html_zip";
+export type MultiEpisodeExportMode =
+  | "merged"
+  | "zip"
+  | "html_single"
+  | "html_zip"
+  | "epub3";
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -87,7 +95,7 @@ function toDosTimeDate(date: Date): { dosTime: number; dosDate: number } {
  * 非圧縮 WAV のみ DEFLATE で圧縮する。
  */
 function buildZipBuffer(
-  entries: Array<{ name: string; data: Buffer; compress?: boolean }>,
+  entries: Array<{ name: string; data: Buffer; compress?: boolean; forceRawName?: boolean }>,
 ): Buffer {
   const { dosTime, dosDate } = toDosTimeDate(new Date());
   const localParts: Buffer[] = [];
@@ -101,7 +109,7 @@ function buildZipBuffer(
     const useDeflate = Boolean(entry.compress);
     const payload = useDeflate ? zlib.deflateRawSync(uncompressed, { level: 6 }) : uncompressed;
     const method = useDeflate ? 8 : 0;
-    const flags = 0x0800; // UTF-8 filename encoding
+    const flags = entry.forceRawName ? 0x0000 : 0x0800; // UTF-8 filename encoding (EPUB mimetype uses 0x0000)
 
     const localHeader = Buffer.alloc(30);
     localHeader.writeUInt32LE(0x04034b50, 0); // local file header signature
@@ -766,10 +774,12 @@ export async function exportEpisodesAudio(params: {
   const mode: MultiEpisodeExportMode =
     params.mode === "zip" ||
     params.mode === "html_single" ||
-    params.mode === "html_zip"
+    params.mode === "html_zip" ||
+    params.mode === "epub3"
       ? params.mode
       : "merged";
-  const format: AudioExportFormat = params.format ?? "mp3";
+  // EPUB 3.3 Core Media Type 準拠のため epub3 モードは MP3 (audio/mpeg) 固定
+  const format: AudioExportFormat = mode === "epub3" ? "mp3" : (params.format ?? "mp3");
   const episodePauseMs = Math.max(
     0,
     Math.min(10000, Math.trunc(params.episodePauseMs ?? 1500)),
@@ -1023,7 +1033,56 @@ export async function exportEpisodesAudio(params: {
     });
   }
 
-  // --- 3. 単一連結モード (merged): MP3選択時は ID3v2.3 CHAP/CTOC チャプターを自動埋め込み ---
+  // --- 3. オーディオ EPUB3 (W3C EPUB 3.3 Media Overlays / SMIL 3.0 + MP3) ---
+  if (mode === "epub3") {
+    const epubEpisodes: EpubEpisodeInput[] = [];
+    let totalDurationMs = 0;
+
+    for (let i = 0; i < collected.length; i++) {
+      const ep = collected[i];
+      const wavBuf = buildWavBuffer({ ...ep.baseFmt, pcmChunks: ep.pcmChunks });
+      const mp3Data = await encodeWavToFormatBuffer({
+        wavBuf,
+        format: "mp3",
+        id3Tag: {
+          title: ep.title,
+          artist: work.author,
+          album: work.title,
+          genre: "Audiobook",
+          track: `${i + 1}/${collected.length}`,
+        },
+      });
+      epubEpisodes.push({
+        episodeId: ep.episodeId,
+        title: ep.title,
+        durationMs: ep.durationMs,
+        mp3Data,
+        segments: ep.segments,
+      });
+      totalDurationMs += ep.durationMs;
+    }
+
+    const bookUuid = crypto.randomUUID();
+    const epubEntries = buildEpub3Entries({
+      bookUuid,
+      title: collected.length === work.episodes.length ? work.title : `${work.title} (${rangeTag})`,
+      author: work.author,
+      episodes: epubEpisodes,
+    });
+
+    const fileName = `${workKey}_${rangeTag}.epub`;
+    const finalPath = path.join(exportDir, fileName);
+    await fs.writeFile(finalPath, buildZipBuffer(epubEntries));
+    return finalizeResult({
+      fileName,
+      finalPath,
+      mimeType: "application/epub+zip",
+      fileCount: collected.length,
+      totalDurationSec: totalDurationMs / 1000,
+    });
+  }
+
+  // --- 4. 単一連結モード (merged): MP3選択時は ID3v2.3 CHAP/CTOC チャプターを自動埋め込み ---
   const baseFmt = collected[0].baseFmt;
   const bytesPerSec = baseFmt.sampleRate * baseFmt.blockAlign;
   const allPcmChunks: Buffer[] = [];
