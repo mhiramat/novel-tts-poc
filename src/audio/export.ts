@@ -449,7 +449,9 @@ async function transcodeWithGstreamer(params: {
   ];
 
   if (format === "mp3") {
-    args.push("lamemp3enc", "target=quality", "quality=4");
+    // ブラウザや電子書籍リーダーでのシーク位置ズレ（ヘッダなしVBR / Xing TOC 粗粒度）を防ぐため
+    // 固定ビットレート (CBR 96kbps・モノラル音声) でエンコードする
+    args.push("lamemp3enc", "target=bitrate", "bitrate=96", "cbr=true");
   } else if (format === "opus") {
     args.push("opusenc", "bitrate=64000", "!", "oggmux");
   } else if (format === "ogg") {
@@ -872,6 +874,7 @@ export async function buildEpisodePlaybackTrack(params: {
 
     const epDir = store.getEpisodeDir(workKey, episodeId);
     const hash = crypto.createHash("sha1");
+    hash.update("bgtrack-v2:mp3-cbr96\n");
     let availableCount = 0;
 
     for (const seg of sorted) {
